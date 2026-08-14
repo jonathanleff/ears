@@ -10,6 +10,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", exact: "1.1.0"),
+        .package(url: "https://github.com/google/GoogleSignIn-iOS.git", exact: "9.0.0"),
     ],
     targets: [
         .target(name: "EarsCore"),
@@ -18,10 +19,12 @@ let package = Package(
             dependencies: [
                 "EarsCore",
                 .product(name: "WhisperKit", package: "WhisperKit"),
+                .product(name: "GoogleSignIn", package: "GoogleSignIn-iOS"),
             ],
             swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]
         ),
         .testTarget(name: "EarsTests", dependencies: ["Ears"]),
         .testTarget(name: "EarsCoreTests", dependencies: ["EarsCore"]),
+        .testTarget(name: "EarsAppTests", dependencies: ["Ears"]),
     ]
 )

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import EarsCore
 import Foundation
 
 @MainActor
@@ -20,18 +21,66 @@ final class FrontmostApplicationTracker {
               app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
         target = app
     }
+
+    var suggestedDestination: InsertionDestination? {
+        target.flatMap(destination(for:))
+    }
+
+    var availableDestinations: [InsertionDestination] {
+        InsertionDestinationCatalog.eligibleDestinations(
+            from: NSWorkspace.shared.runningApplications.map(descriptor(for:)),
+            ownBundleIdentifier: Bundle.main.bundleIdentifier
+        )
+    }
+
+    func application(for destination: InsertionDestination) -> NSRunningApplication? {
+        guard let application = NSRunningApplication(processIdentifier: destination.processIdentifier),
+              InsertionDestinationCatalog.isValid(destination, for: descriptor(for: application)) else {
+            return nil
+        }
+        return application
+    }
+
+    private func destination(for application: NSRunningApplication) -> InsertionDestination? {
+        InsertionDestinationCatalog.eligibleDestinations(
+            from: [descriptor(for: application)],
+            ownBundleIdentifier: Bundle.main.bundleIdentifier
+        ).first
+    }
+
+    private func descriptor(for application: NSRunningApplication) -> RunningApplicationDescriptor {
+        RunningApplicationDescriptor(
+            processIdentifier: application.processIdentifier,
+            bundleIdentifier: application.bundleIdentifier,
+            name: application.localizedName,
+            isRegular: application.activationPolicy == .regular,
+            isTerminated: application.isTerminated
+        )
+    }
 }
 
 @MainActor
 enum TextInsertionService {
-    static func insert(_ text: String, into application: NSRunningApplication?) async throws {
+    static func insert(
+        _ text: String,
+        into destination: InsertionDestination,
+        using tracker: FrontmostApplicationTracker
+    ) async throws {
         guard !text.isEmpty else { return }
-        guard let application else { throw insertionError("No previous application is available.") }
+        guard let application = tracker.application(for: destination) else {
+            throw insertionError("\(destination.name) is no longer available. Choose another destination.")
+        }
         application.activate()
         try await Task.sleep(for: .milliseconds(250))
 
         if PermissionManager.hasAccessibilityPermission, setFocusedValue(text, pid: application.processIdentifier) {
             return
+        }
+        guard tracker.application(for: destination) != nil,
+              let frontmost = NSWorkspace.shared.frontmostApplication,
+              frontmost.processIdentifier == destination.processIdentifier,
+              frontmost.bundleIdentifier == destination.bundleIdentifier else {
+            throw insertionError("\(destination.name) is no longer the active destination. The transcript remains copied.")
         }
         try pasteWithClipboardFallback(text)
     }
@@ -48,7 +97,10 @@ enum TextInsertionService {
         let pasteboard = NSPasteboard.general
         let previous = pasteboard.pasteboardItems?.compactMap { $0.copy() as? NSPasteboardItem } ?? []
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        guard pasteboard.setString(text, forType: .string) else {
+            throw insertionError("Could not copy the transcript for insertion.")
+        }
+        let stagedChangeCount = pasteboard.changeCount
 
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
@@ -62,6 +114,7 @@ enum TextInsertionService {
 
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(750))
+            guard pasteboard.changeCount == stagedChangeCount else { return }
             pasteboard.clearContents()
             if !previous.isEmpty { pasteboard.writeObjects(previous) }
         }
