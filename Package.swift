@@ -21,6 +21,7 @@ let package = Package(
             ],
             swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]
         ),
+        .testTarget(name: "EarsTests", dependencies: ["Ears"]),
         .testTarget(name: "EarsCoreTests", dependencies: ["EarsCore"]),
     ]
 )

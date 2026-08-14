@@ -24,6 +24,13 @@ import Testing
     #expect(TranscriptFormatter.format([segment]) == "[00:07] Me: Hello.")
 }
 
+// TSK-51: punctuation-only Whisper artifacts must never become transcript segments.
+@Test func punctuationOnlyWhisperArtifactsAreRemoved() {
+    #expect(TranscriptSanitizer.clean(#" \" "#).isEmpty)
+    #expect(TranscriptSanitizer.clean("... — …").isEmpty)
+    #expect(TranscriptSanitizer.clean("Wait—really?") == "Wait—really?")
+}
+
 @Test func nearSilentAudioIsRejectedBeforeTranscription() {
     #expect(!AudioActivityDetector.hasAudibleSignal(Array(repeating: 0, count: 16_000)))
     #expect(!AudioActivityDetector.hasAudibleSignal(Array(repeating: 0.0001, count: 16_000)))
@@ -63,4 +70,17 @@ import Testing
     }
     #expect(window.samples.count == 20)
     #expect(window.startTime == 7_198)
+}
+
+@Test func timeBasedWindowTrimPreservesSamplesThatArrivedDuringDecode() {
+    var window = RollingAudioWindow(sampleRate: 10)
+    window.append(Array(repeating: 0.1, count: 100), at: 0)
+    let decodedThrough = 10.0
+    window.append(Array(repeating: 0.2, count: 20), at: 10)
+
+    window.trim(before: decodedThrough - 2)
+
+    #expect(window.startTime == 8)
+    #expect(window.samples.count == 40)
+    #expect(window.samples.suffix(20).allSatisfy { $0 == 0.2 })
 }
