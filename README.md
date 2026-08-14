@@ -26,8 +26,9 @@ The build script uses a stable designated requirement for local ad-hoc signing, 
 - Keep the transcript window open to see live, timestamped hypotheses. Dim text is still unstable.
 - Press `⌥⌘R` or **Stop** to finalize.
 - Edit the transcript, then choose **Insert into …** or **Copy**.
+- Rename saved sessions from the sidebar, or Command/Shift-select completed and interrupted sessions to delete them together. Ears always confirms whether deletion removes saved transcript files, temporary recovery audio, or both.
 
-Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save. If the app stops unexpectedly, Ears offers recovery on the next launch and expires abandoned recovery files after 24 hours.
+Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save. If the app stops unexpectedly, Ears shows the recovery state, audio age, expiry time, and any known failure reason on the next launch. Empty interrupted recordings are discarded automatically, and abandoned recovery files expire after 24 hours. Recovery is idempotent: retrying a session that was already saved will not create a duplicate history entry.
 
 ## Tests
 

@@ -85,10 +85,15 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func stop() async throws {
+        defer { clearCaptureState() }
         if let stream { try await stream.stopCapture() }
+    }
+
+    private func clearCaptureState() {
         lock.withLock {
             self.stream = nil
             self.handler = nil
+            self.failureHandler = nil
             self.converters.removeAll()
             self.recoveryFiles.removeAll()
             self.startedAt = nil

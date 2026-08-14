@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import EarsCore
@@ -39,4 +40,361 @@ import Testing
 
     try await store.purgeExpiredRecoveries(now: Date(timeIntervalSince1970: 90_000), maxAge: 86_400)
     #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+@Test func legacyModelsDecodeWithoutTitlesOrRecoveryMetadata() throws {
+    let sessionJSON = #"{"id":"00000000-0000-0000-0000-000000000001","startedAt":0,"status":"ready","segments":[]}"#.data(using: .utf8)!
+    let recoveryJSON = #"{"session":{"id":"00000000-0000-0000-0000-000000000001","startedAt":0,"status":"interrupted","segments":[]},"microphoneAudioPath":"/tmp/mic.caf","systemAudioPath":"/tmp/system.caf","updatedAt":100}"#.data(using: .utf8)!
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+
+    let session = try decoder.decode(TranscriptSession.self, from: sessionJSON)
+    let recovery = try decoder.decode(RecoveryRecord.self, from: recoveryJSON)
+
+    #expect(session.title == nil)
+    #expect(recovery.audioActivityState == .unknown)
+    #expect(recovery.failureReason == nil)
+    #expect(recovery.expiresAt == Date(timeIntervalSince1970: 86_500))
+}
+
+@Test func generatedSessionTitleUsesDateAndCleanOpeningText() {
+    let session = TranscriptSession(
+        startedAt: Date(timeIntervalSince1970: 0),
+        status: .ready,
+        segments: [
+            TranscriptSegment(source: .me, startOffset: 2, endOffset: 3, text: "second", isFinal: true),
+            TranscriptSegment(source: .others, startOffset: 0, endOffset: 1, text: "<|0.00|> Opening   words", isFinal: true),
+        ]
+    )
+
+    #expect(SessionTitleGenerator.generate(for: session, dateText: "Jan 1, 1970, 12:00 AM") == "Jan 1, 1970, 12:00 AM — Opening words second")
+    #expect(SessionTitleGenerator.generate(for: TranscriptSession(status: .ready), dateText: "Jan 1") == "Session — Jan 1")
+
+    let longText = String(repeating: "word ", count: 30)
+    let longSession = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: longText, isFinal: true),
+    ])
+    let title = SessionTitleGenerator.generate(for: longSession, dateText: "Jan 1")
+    #expect(title.hasSuffix("…"))
+    #expect(title.dropFirst("Jan 1 — ".count).count <= 60)
+
+    let longWord = String(repeating: "x", count: 80)
+    let longWordSession = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: longWord, isFinal: true),
+    ])
+    let longWordTitle = SessionTitleGenerator.generate(for: longWordSession, dateText: "Jan 1")
+    #expect(longWordTitle == "Jan 1 — \(String(repeating: "x", count: 59))…")
+}
+
+@Test func sessionRenameAndDeletionPersistAcrossBothFiles() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready, userEdits: "Transcript")
+
+    try await store.save(session)
+    let renamed = try await store.renameSession(id: session.id, title: "  Weekly sync  ")
+    #expect(renamed.title == "Weekly sync")
+    #expect(try await store.session(id: session.id)?.title == "Weekly sync")
+
+    try await store.deleteSessions(ids: [session.id])
+    try await store.deleteSessions(ids: [session.id])
+    #expect(try await store.session(id: session.id) == nil)
+    #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Sessions/\(session.id.uuidString).json").path))
+    #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt").path))
+}
+
+@Test func mixedBulkDeletionRemovesOnlySelectedData() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let deletedSession = TranscriptSession(status: .ready, userEdits: "Delete")
+    let keptSession = TranscriptSession(status: .ready, userEdits: "Keep")
+    let recoverySession = TranscriptSession(status: .interrupted)
+
+    try await store.save(deletedSession)
+    try await store.save(keptSession)
+    let recoveryURLs = try await store.audioURLs(for: recoverySession.id)
+    try await store.writeRecovery(RecoveryRecord(
+        session: recoverySession,
+        microphoneAudioPath: recoveryURLs.microphone.path,
+        systemAudioPath: recoveryURLs.system.path,
+        audioActivityState: .meaningful
+    ))
+
+    try await store.delete(sessionIDs: [deletedSession.id], recoveryIDs: [recoverySession.id])
+    try await store.delete(sessionIDs: [deletedSession.id], recoveryIDs: [recoverySession.id])
+
+    #expect(try await store.session(id: deletedSession.id) == nil)
+    #expect(try await store.session(id: keptSession.id) != nil)
+    #expect(!FileManager.default.fileExists(atPath: recoveryURLs.microphone.deletingLastPathComponent().path))
+}
+
+@Test func recoveryLoadingCleansEmptyExpiredAndAlreadyCompletedRecords() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let now = Date(timeIntervalSince1970: 200_000)
+
+    func write(_ state: RecoveryAudioActivityState, updatedAt: Date, alsoSave: Bool = false) async throws -> TranscriptSession {
+        let session = TranscriptSession(status: .interrupted)
+        let urls = try await store.audioURLs(for: session.id)
+        try await store.writeRecovery(RecoveryRecord(
+            session: session,
+            microphoneAudioPath: urls.microphone.path,
+            systemAudioPath: urls.system.path,
+            updatedAt: updatedAt,
+            audioActivityState: state
+        ))
+        if alsoSave {
+            var completed = session
+            completed.status = .ready
+            try await store.save(completed)
+        }
+        return session
+    }
+
+    let empty = try await write(.empty, updatedAt: now)
+    let expired = try await write(.meaningful, updatedAt: now.addingTimeInterval(-86_401))
+    let duplicate = try await write(.meaningful, updatedAt: now, alsoSave: true)
+    let meaningful = try await write(.meaningful, updatedAt: now)
+    let unknown = try await write(.unknown, updatedAt: now)
+
+    let loaded = try await store.loadRecoveries(now: now)
+    let loadedIDs = Set(loaded.map(\.session.id))
+
+    #expect(loadedIDs == [meaningful.id, unknown.id])
+    for removed in [empty, expired, duplicate] {
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Recovery/\(removed.id.uuidString)").path))
+    }
+}
+
+@Test func recoveryFailureReasonAndExpiryRoundTrip() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .interrupted)
+    let urls = try await store.audioURLs(for: session.id)
+    let updatedAt = Date(timeIntervalSince1970: 1_000)
+    try await store.writeRecovery(RecoveryRecord(
+        session: session,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        updatedAt: updatedAt,
+        audioActivityState: .meaningful,
+        failureReason: "Decoder failed"
+    ))
+
+    let loaded = try #require(await store.loadRecoveries(now: updatedAt).first)
+    #expect(loaded.failureReason == "Decoder failed")
+    #expect(loaded.expiresAt == updatedAt.addingTimeInterval(86_400))
+}
+
+@Test func retryFailureDoesNotMakeOldRecoveryAudioLookNewer() {
+    let capturedAt = Date(timeIntervalSince1970: 1_000)
+    var record = RecoveryRecord(
+        session: TranscriptSession(status: .interrupted),
+        microphoneAudioPath: "/tmp/mic.caf",
+        systemAudioPath: "/tmp/system.caf",
+        updatedAt: capturedAt,
+        audioActivityState: .meaningful
+    )
+
+    record.markRecoveryFailed("Decoder failed")
+
+    #expect(record.updatedAt == capturedAt)
+    #expect(record.expiresAt == capturedAt.addingTimeInterval(86_400))
+    #expect(record.failureReason == "Decoder failed")
+}
+
+@Test func deletionSummaryNamesEveryDataTypeBeingRemoved() {
+    #expect(LibraryDeletionSummary(sessionCount: 1, recoveryCount: 0).confirmationMessage == "This permanently removes 1 saved transcript. This cannot be undone.")
+    #expect(LibraryDeletionSummary(sessionCount: 0, recoveryCount: 2).confirmationMessage == "This permanently removes temporary audio for 2 interrupted sessions. This cannot be undone.")
+    #expect(LibraryDeletionSummary(sessionCount: 2, recoveryCount: 1).confirmationMessage == "This permanently removes 2 saved transcripts and temporary audio for 1 interrupted session. This cannot be undone.")
+}
+
+@Test func fieldSpecificTranscriptUpdatePreservesRenameAndCannotResurrectDeletion() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(title: "Original", status: .ready, userEdits: "Old text")
+    try await store.save(session)
+
+    _ = try await store.renameSession(id: session.id, title: "Renamed")
+    let edited = try await store.updateTranscript(id: session.id, userEdits: "New text")
+    #expect(edited.title == "Renamed")
+    #expect(edited.userEdits == "New text")
+
+    try await store.deleteSessions(ids: [session.id])
+    do {
+        _ = try await store.updateTranscript(id: session.id, userEdits: "Stale text")
+        Issue.record("A delayed edit recreated a deleted session")
+    } catch let error as SessionStoreError {
+        #expect(error == .sessionNotFound(session.id))
+    }
+    #expect(try await store.session(id: session.id) == nil)
+}
+
+@Test func staleEmptyManifestWithAudibleAudioIsRecoveredInsteadOfDeleted() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .interrupted)
+    let urls = try await store.audioURLs(for: session.id)
+    try writeAudio(samples: Array(repeating: 0.01, count: 16_000), to: urls.microphone)
+    try await store.writeRecovery(RecoveryRecord(
+        session: session,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .empty
+    ))
+
+    let loaded = try await store.loadRecoveries()
+
+    #expect(loaded.map(\.session.id) == [session.id])
+    #expect(loaded[0].audioActivityState == .meaningful)
+    #expect(FileManager.default.fileExists(atPath: urls.microphone.path))
+}
+
+@Test func shortDetectorPositiveBurstCannotBeDilutedDuringRecoveryInspection() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .interrupted)
+    let urls = try await store.audioURLs(for: session.id)
+    let burst = Array(repeating: Float(0.0011), count: 1_024)
+    #expect(AudioActivityDetector.hasAudibleSignal(burst))
+    try writeAudio(samples: burst + Array(repeating: 0, count: 14_976), to: urls.microphone)
+    try await store.writeRecovery(RecoveryRecord(
+        session: session,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .empty
+    ))
+
+    let loaded = try await store.loadRecoveries()
+
+    #expect(loaded.map(\.session.id) == [session.id])
+    #expect(loaded[0].audioActivityState == .meaningful)
+}
+
+@Test func activeRecoveryIsExcludedWithoutCleanupOrExpiry() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .recording)
+    let urls = try await store.audioURLs(for: session.id)
+    let oldDate = Date(timeIntervalSince1970: 0)
+    try await store.writeRecovery(RecoveryRecord(
+        session: session,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        updatedAt: oldDate,
+        audioActivityState: .empty
+    ))
+
+    let loaded = try await store.loadRecoveries(now: Date(timeIntervalSince1970: 200_000), excluding: [session.id])
+
+    #expect(loaded.isEmpty)
+    #expect(FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+@Test func corruptCompletedSessionDoesNotHideOrDestroyRecovery() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .interrupted)
+    let urls = try await store.audioURLs(for: session.id)
+    try await store.writeRecovery(RecoveryRecord(
+        session: session,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .meaningful
+    ))
+    try await store.prepareDirectories()
+    try Data("not json".utf8).write(to: root.appendingPathComponent("Sessions/\(session.id.uuidString).json"))
+
+    let loaded = try await store.loadRecoveries()
+
+    #expect(loaded.map(\.session.id) == [session.id])
+    #expect(FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+@Test func completedSessionRepairsTextBeforeRecoveryAudioIsDiscarded() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready, userEdits: "Recovered text")
+    try await store.save(session)
+    let textURL = root.appendingPathComponent("Sessions/\(session.id.uuidString).txt")
+    try FileManager.default.removeItem(at: textURL)
+    let urls = try await store.audioURLs(for: session.id)
+    try await store.writeRecovery(RecoveryRecord(
+        session: session,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .meaningful
+    ))
+
+    #expect(try await store.loadRecoveries().isEmpty)
+    #expect(try String(contentsOf: textURL, encoding: .utf8) == "Recovered text")
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+@Test func appStateBlocksHistorySelectionDuringActiveWork() {
+    #expect(AppSessionState.idle.allowsHistorySelection)
+    #expect(AppSessionState.ready.allowsHistorySelection)
+    #expect(!AppSessionState.preparing.allowsHistorySelection)
+    #expect(!AppSessionState.recording.allowsHistorySelection)
+    #expect(!AppSessionState.finalizing.allowsHistorySelection)
+}
+
+@Test func recoveryOperationRegistrySerializesRecoveryAndDeletion() {
+    let recoveryID = UUID()
+    var operations = RecoveryOperationRegistry()
+
+    let firstRecovery = operations.beginRecovery(recoveryID)
+    let duplicateRecovery = operations.beginRecovery(recoveryID)
+    let deletionDuringRecovery = operations.beginDeletion([recoveryID])
+    #expect(firstRecovery)
+    #expect(!duplicateRecovery)
+    #expect(!deletionDuringRecovery)
+    operations.endRecovery(recoveryID)
+
+    let firstDeletion = operations.beginDeletion([recoveryID])
+    let duplicateDeletion = operations.beginDeletion([recoveryID])
+    let recoveryDuringDeletion = operations.beginRecovery(recoveryID)
+    #expect(firstDeletion)
+    #expect(!duplicateDeletion)
+    #expect(!recoveryDuringDeletion)
+    operations.endDeletion([recoveryID])
+
+    let recoveryAfterDeletion = operations.beginRecovery(recoveryID)
+    #expect(recoveryAfterDeletion)
+}
+
+@Test func loadSessionsDeduplicatesMatchingIDsAcrossFiles() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready, userEdits: "One")
+    try await store.save(session)
+    let originalURL = root.appendingPathComponent("Sessions/\(session.id.uuidString).json")
+    let duplicateURL = root.appendingPathComponent("Sessions/duplicate.json")
+    try FileManager.default.copyItem(at: originalURL, to: duplicateURL)
+
+    let loaded = try await store.loadSessions()
+
+    #expect(loaded.filter { $0.id == session.id }.count == 1)
+}
+
+private func writeAudio(samples: [Float], to url: URL) throws {
+    let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
+    let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: false)
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))!
+    buffer.frameLength = AVAudioFrameCount(samples.count)
+    for index in samples.indices {
+        buffer.int16ChannelData![0][index] = Int16(clamping: Int(samples[index] * Float(Int16.max)))
+    }
+    try file.write(from: buffer)
 }
