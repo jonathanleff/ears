@@ -31,6 +31,15 @@ public struct RollingAudioWindow: Sendable {
         startTime += Double(dropped) / Double(sampleRate)
     }
 
+    public mutating func trim(before cutoff: TimeInterval) {
+        guard cutoff > startTime else { return }
+        let requestedDrop = Int((cutoff - startTime) * Double(sampleRate))
+        let dropped = min(samples.count, max(0, requestedDrop))
+        guard dropped > 0 else { return }
+        samples.removeFirst(dropped)
+        startTime += Double(dropped) / Double(sampleRate)
+    }
+
     public mutating func removeAll() {
         samples.removeAll(keepingCapacity: false)
         startTime = 0

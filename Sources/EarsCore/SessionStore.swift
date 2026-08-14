@@ -68,6 +68,19 @@ public actor SessionStore {
         return try decoder.decode(TranscriptSession.self, from: Data(contentsOf: url))
     }
 
+    public func saveDiagnostics(_ diagnostics: [SegmentDiagnostics], for id: UUID) throws {
+        try prepareDirectories()
+        try atomicWrite(diagnostics, to: diagnosticsURL(for: id))
+    }
+
+    public func diagnostics(for id: UUID) throws -> [SegmentDiagnostics]? {
+        let url = diagnosticsURL(for: id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return try decoder.decode([SegmentDiagnostics].self, from: Data(contentsOf: url))
+    }
+
     @discardableResult
     public func renameSession(id: UUID, title: String) throws -> TranscriptSession {
         let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -89,7 +102,7 @@ public actor SessionStore {
     public func loadSessions() throws -> [TranscriptSession] {
         try prepareDirectories()
         let urls = try FileManager.default.contentsOfDirectory(at: sessionsURL, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "json" }
+            .filter { $0.pathExtension == "json" && !$0.lastPathComponent.hasSuffix(".diagnostics.json") }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         let decoded = urls.compactMap { try? decoder.decode(TranscriptSession.self, from: Data(contentsOf: $0)) }
@@ -144,6 +157,7 @@ public actor SessionStore {
             let stem = id.uuidString
             try removeIfPresent(sessionsURL.appendingPathComponent("\(stem).json"))
             try removeIfPresent(sessionsURL.appendingPathComponent("\(stem).txt"))
+            try removeIfPresent(diagnosticsURL(for: id))
         }
     }
 
@@ -187,6 +201,10 @@ public actor SessionStore {
             .appendingPathComponent("recovery.json")
     }
 
+    private func diagnosticsURL(for id: UUID) -> URL {
+        sessionsURL.appendingPathComponent("\(id.uuidString).diagnostics.json")
+    }
+
     private func removeIfPresent(_ url: URL) throws {
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
@@ -207,6 +225,38 @@ public actor SessionStore {
 
 
 public enum RecoveryAudioInspector {
+    public static func rms(at url: URL, startOffset: TimeInterval, endOffset: TimeInterval) -> Float {
+        guard endOffset > startOffset,
+              let file = try? AVAudioFile(forReading: url) else { return 0 }
+        let sampleRate = file.processingFormat.sampleRate
+        let startFrame = max(0, min(file.length, AVAudioFramePosition(startOffset * sampleRate)))
+        let endFrame = max(startFrame, min(file.length, AVAudioFramePosition(endOffset * sampleRate)))
+        guard endFrame > startFrame else { return 0 }
+        file.framePosition = startFrame
+
+        let capacity: AVAudioFrameCount = 16_384
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity) else { return 0 }
+        var sumOfSquares = Double.zero
+        var sampleCount = 0
+        while file.framePosition < endFrame {
+            let remaining = AVAudioFrameCount(min(Int64(capacity), endFrame - file.framePosition))
+            do {
+                try file.read(into: buffer, frameCount: remaining)
+            } catch {
+                return 0
+            }
+            guard let channels = buffer.floatChannelData else { return 0 }
+            for channelIndex in 0..<Int(buffer.format.channelCount) {
+                for sample in UnsafeBufferPointer(start: channels[channelIndex], count: Int(buffer.frameLength)) {
+                    sumOfSquares += Double(sample) * Double(sample)
+                    sampleCount += 1
+                }
+            }
+        }
+        guard sampleCount > 0 else { return 0 }
+        return Float(sqrt(sumOfSquares / Double(sampleCount)))
+    }
+
     public static func hasMeaningfulAudio(_ record: RecoveryRecord) -> Bool {
         [record.microphoneAudioPath, record.systemAudioPath]
             .contains { hasMeaningfulAudio(at: URL(fileURLWithPath: $0)) }
