@@ -1,0 +1,36 @@
+# Ears
+
+Ears is a private, local-first macOS call transcription app. It captures system audio and the microphone as separate channels, transcribes both with WhisperKit, labels the result as **Me** and **Others**, and lets you review the final transcript before inserting it into another app.
+
+## Requirements
+
+- Apple-silicon Mac running macOS 15 or newer
+- Full Xcode 16 or newer (the standalone Command Line Tools are insufficient for a macOS 15 app)
+- Approximately 1 GB of free disk space for the default Core ML model and app data
+
+## Build and run
+
+1. Install Xcode from the Mac App Store, launch it once, and accept its license.
+2. Select it: `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`.
+3. From this directory, run `./Scripts/build-app.sh`.
+4. Open `dist/Ears.app`.
+5. In Settings, download the local model and grant Microphone, Screen & System Audio Recording, and Accessibility permissions.
+
+The model download is the only required network-backed operation. After installation, call audio and transcript text stay on the Mac.
+
+The build script uses a stable designated requirement for local ad-hoc signing, so macOS privacy grants survive normal rebuilds. If a development certificate is installed, set `CODE_SIGN_IDENTITY` to its name when building instead.
+
+## Usage
+
+- Press `⌥⌘R` or choose **Start Recording** from the menu bar.
+- Keep the transcript window open to see live, timestamped hypotheses. Dim text is still unstable.
+- Press `⌥⌘R` or **Stop** to finalize.
+- Edit the transcript, then choose **Insert into …** or **Copy**.
+
+Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save. If the app stops unexpectedly, Ears offers recovery on the next launch and expires abandoned recovery files after 24 hours.
+
+## Tests
+
+Run `swift test` after selecting full Xcode. Tests cover timestamps, ordering, overlap stabilization, deduplication, post-processing, atomic persistence, edits, and recovery retention.
+
+Live acceptance testing requires real macOS permissions and call applications. Validate Zoom, browser-based Google Meet, headphones, microphone switching, sleep/wake, revoked permissions, and long-running calls before relying on Ears for important meetings.
