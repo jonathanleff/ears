@@ -13,16 +13,18 @@ public enum TranscriptSanitizer {
             withoutTokens = text
         }
 
-        return withoutTokens
+        let cleaned = withoutTokens
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map { line in line.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) else { return "" }
+        return cleaned
     }
 }
 
 public enum AudioActivityDetector {
-    public static let minimumRMS: Float = 0.001
+    public static let minimumRMS: Float = AdaptiveAudioGate.minimumActivityThreshold
 
     /// A conservative gate that rejects digital silence and extremely quiet
     /// background noise before Whisper can invent text for it.

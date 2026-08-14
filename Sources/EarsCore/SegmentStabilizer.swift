@@ -20,9 +20,18 @@ public struct SegmentStabilizer: Sendable {
         var nextUnstable: [TranscriptSegment] = []
 
         if forceFinal {
-            for var pending in old {
+            for var pending in old where pending.confidence == .high {
                 pending.isFinal = true
                 appendIfUnique(pending)
+            }
+        } else if candidates.isEmpty {
+            for var pending in old where pending.confidence == .high {
+                if pending.endOffset <= cutoff {
+                    pending.isFinal = true
+                    appendIfUnique(pending)
+                } else {
+                    nextUnstable.append(pending)
+                }
             }
         }
 
@@ -31,7 +40,11 @@ public struct SegmentStabilizer: Sendable {
                 normalized($0.text) == normalized(candidate.text)
                     && abs($0.startOffset - candidate.startOffset) < 0.75
             }
-            candidate.isFinal = forceFinal || unchanged || candidate.endOffset <= cutoff
+            if candidate.confidence == .low {
+                candidate.isFinal = unchanged
+            } else {
+                candidate.isFinal = forceFinal || unchanged || candidate.endOffset <= cutoff
+            }
             if candidate.isFinal {
                 appendIfUnique(candidate)
             } else {
@@ -50,6 +63,21 @@ public struct SegmentStabilizer: Sendable {
 
     public var finalSegments: [TranscriptSegment] {
         committed.sorted { $0.startOffset < $1.startOffset }
+    }
+
+    public mutating func removeDiagnostics() {
+        committed = committed.map { segment in
+            var cleaned = segment
+            cleaned.diagnostics = nil
+            return cleaned
+        }
+        previous = previous.mapValues { segments in
+            segments.map { segment in
+                var cleaned = segment
+                cleaned.diagnostics = nil
+                return cleaned
+            }
+        }
     }
 
     private mutating func appendIfUnique(_ candidate: TranscriptSegment) {
