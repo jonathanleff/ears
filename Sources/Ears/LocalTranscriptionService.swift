@@ -79,6 +79,7 @@ actor LocalTranscriptionService {
 
     func recover(microphoneURL: URL, systemURL: URL) async throws -> [TranscriptSegment] {
         var recovered: [TranscriptSegment] = []
+        var readableSourceCount = 0
         let options = DecodingOptions(
             language: "en",
             temperatureFallbackCount: 2,
@@ -91,6 +92,7 @@ actor LocalTranscriptionService {
         )
         for (source, url) in [(AudioSource.me, microphoneURL), (.others, systemURL)] {
             guard FileManager.default.fileExists(atPath: url.path), let engine = engines[source] else { continue }
+            readableSourceCount += 1
             let results = try await engine.transcribe(audioPath: url.path, decodeOptions: options)
             recovered.append(contentsOf: results.flatMap(\.segments).filter {
                 $0.noSpeechProb < 0.5 && !TranscriptSanitizer.clean($0.text).isEmpty
@@ -104,6 +106,7 @@ actor LocalTranscriptionService {
                 )
             })
         }
+        guard readableSourceCount > 0 else { throw LocalTranscriptionError.noRecoveryAudio }
         return recovered.sorted { $0.startOffset < $1.startOffset }
     }
 
@@ -153,5 +156,13 @@ actor LocalTranscriptionService {
 
     private func trimToOverlap(source: AudioSource) {
         windows[source]?.trim(keeping: 2)
+    }
+}
+
+private enum LocalTranscriptionError: LocalizedError {
+    case noRecoveryAudio
+
+    var errorDescription: String? {
+        "The temporary recovery audio is missing or unreadable."
     }
 }

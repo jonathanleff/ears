@@ -46,6 +46,7 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
 
 public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
+    public var title: String?
     public var startedAt: Date
     public var endedAt: Date?
     public var status: SessionStatus
@@ -54,6 +55,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
 
     public init(
         id: UUID = UUID(),
+        title: String? = nil,
         startedAt: Date = Date(),
         endedAt: Date? = nil,
         status: SessionStatus,
@@ -61,11 +63,69 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         userEdits: String? = nil
     ) {
         self.id = id
+        self.title = title
         self.startedAt = startedAt
         self.endedAt = endedAt
         self.status = status
         self.segments = segments
         self.userEdits = userEdits
+    }
+}
+
+public enum RecoveryAudioActivityState: String, Codable, Sendable {
+    case unknown
+    case empty
+    case meaningful
+}
+
+public struct LibraryDeletionSummary: Equatable, Sendable {
+    public let sessionCount: Int
+    public let recoveryCount: Int
+
+    public init(sessionCount: Int, recoveryCount: Int) {
+        self.sessionCount = sessionCount
+        self.recoveryCount = recoveryCount
+    }
+
+    public var confirmationMessage: String {
+        let consequence: String
+        switch (sessionCount, recoveryCount) {
+        case (let sessions, 0):
+            consequence = "\(sessions) saved transcript\(sessions == 1 ? "" : "s")"
+        case (0, let recoveries):
+            consequence = "temporary audio for \(recoveries) interrupted session\(recoveries == 1 ? "" : "s")"
+        case let (sessions, recoveries):
+            consequence = "\(sessions) saved transcript\(sessions == 1 ? "" : "s") and temporary audio for \(recoveries) interrupted session\(recoveries == 1 ? "" : "s")"
+        }
+        return "This permanently removes \(consequence). This cannot be undone."
+    }
+}
+
+public struct RecoveryOperationRegistry: Equatable, Sendable {
+    public private(set) var recoveringSessionID: UUID?
+    public private(set) var deletingRecoveryIDs: Set<UUID> = []
+
+    public init() {}
+
+    public mutating func beginRecovery(_ id: UUID) -> Bool {
+        guard recoveringSessionID == nil, !deletingRecoveryIDs.contains(id) else { return false }
+        recoveringSessionID = id
+        return true
+    }
+
+    public mutating func endRecovery(_ id: UUID) {
+        if recoveringSessionID == id { recoveringSessionID = nil }
+    }
+
+    public mutating func beginDeletion(_ ids: Set<UUID>) -> Bool {
+        guard deletingRecoveryIDs.isDisjoint(with: ids),
+              recoveringSessionID.map({ !ids.contains($0) }) ?? true else { return false }
+        deletingRecoveryIDs.formUnion(ids)
+        return true
+    }
+
+    public mutating func endDeletion(_ ids: Set<UUID>) {
+        deletingRecoveryIDs.subtract(ids)
     }
 }
 
@@ -91,18 +151,65 @@ public enum AppSessionState: Equatable, Sendable {
         case .failed: "Failed"
         }
     }
+
+    public var allowsHistorySelection: Bool {
+        switch self {
+        case .preparing, .recording, .finalizing: false
+        default: true
+        }
+    }
 }
 
 public struct RecoveryRecord: Codable, Sendable {
+    public static let retentionInterval: TimeInterval = 86_400
+
     public var session: TranscriptSession
     public var microphoneAudioPath: String
     public var systemAudioPath: String
     public var updatedAt: Date
+    public var audioActivityState: RecoveryAudioActivityState
+    public var failureReason: String?
 
-    public init(session: TranscriptSession, microphoneAudioPath: String, systemAudioPath: String, updatedAt: Date = Date()) {
+    public var expiresAt: Date {
+        updatedAt.addingTimeInterval(Self.retentionInterval)
+    }
+
+    public mutating func markRecoveryFailed(_ reason: String) {
+        failureReason = reason
+    }
+
+    public init(
+        session: TranscriptSession,
+        microphoneAudioPath: String,
+        systemAudioPath: String,
+        updatedAt: Date = Date(),
+        audioActivityState: RecoveryAudioActivityState = .unknown,
+        failureReason: String? = nil
+    ) {
         self.session = session
         self.microphoneAudioPath = microphoneAudioPath
         self.systemAudioPath = systemAudioPath
         self.updatedAt = updatedAt
+        self.audioActivityState = audioActivityState
+        self.failureReason = failureReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case session
+        case microphoneAudioPath
+        case systemAudioPath
+        case updatedAt
+        case audioActivityState
+        case failureReason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        session = try container.decode(TranscriptSession.self, forKey: .session)
+        microphoneAudioPath = try container.decode(String.self, forKey: .microphoneAudioPath)
+        systemAudioPath = try container.decode(String.self, forKey: .systemAudioPath)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        audioActivityState = try container.decodeIfPresent(RecoveryAudioActivityState.self, forKey: .audioActivityState) ?? .unknown
+        failureReason = try container.decodeIfPresent(String.self, forKey: .failureReason)
     }
 }

@@ -22,9 +22,11 @@ public enum TranscriptSanitizer {
 }
 
 public enum AudioActivityDetector {
+    public static let minimumRMS: Float = 0.001
+
     /// A conservative gate that rejects digital silence and extremely quiet
     /// background noise before Whisper can invent text for it.
-    public static func hasAudibleSignal(_ samples: [Float], minimumRMS: Float = 0.001) -> Bool {
+    public static func hasAudibleSignal(_ samples: [Float], minimumRMS: Float = AudioActivityDetector.minimumRMS) -> Bool {
         guard !samples.isEmpty else { return false }
         let sumOfSquares = samples.reduce(into: Double.zero) { total, sample in
             total += Double(sample) * Double(sample)
@@ -57,6 +59,37 @@ public enum TranscriptFormatter {
                 return "[\(timestamp(segment.startOffset))] \(segment.source.displayName): \(text)"
             }
             .joined(separator: "\n")
+    }
+}
+
+public enum SessionTitleGenerator {
+    public static let maximumOpeningTextLength = 60
+
+    public static func generate(for session: TranscriptSession, dateText: String) -> String {
+        let openingText = session.segments
+            .sorted { lhs, rhs in
+                if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
+                return lhs.startOffset < rhs.startOffset
+            }
+            .map(\.text)
+            .map(TranscriptSanitizer.clean)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+
+        guard !openingText.isEmpty else { return "Session — \(dateText)" }
+        return "\(dateText) — \(truncated(openingText))"
+    }
+
+    private static func truncated(_ text: String) -> String {
+        guard text.count > maximumOpeningTextLength else { return text }
+        let available = maximumOpeningTextLength - 1
+        var prefix = String(text.prefix(available)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let lastSpace = prefix.lastIndex(of: " ") {
+            prefix = String(prefix[..<lastSpace])
+        }
+        return prefix + "…"
     }
 }
 
