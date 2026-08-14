@@ -53,40 +53,99 @@ private struct MenuContent: View {
 
 private struct MainWindow: View {
     @ObservedObject var model: AppModel
+    @State private var selection: Set<SidebarItemID> = []
+    @State private var deletionRequest: DeletionRequest?
+    @State private var renameRequest: RenameRequest?
 
     var body: some View {
         NavigationSplitView {
-            List(selection: Binding<UUID?>(
-                get: { model.currentSession?.id },
-                set: { id in
-                    if let session = model.history.first(where: { $0.id == id }) { model.selectHistory(session) }
-                }
-            )) {
-                Section("History") {
-                    ForEach(model.history) { session in
-                        VStack(alignment: .leading) {
-                            Text(session.startedAt.formatted(date: .abbreviated, time: .shortened))
-                            Text("\(session.segments.count) segments")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .tag(session.id)
-                    }
-                }
-                if !model.recoveries.isEmpty {
-                    Section("Interrupted") {
-                        ForEach(model.recoveries, id: \.session.id) { record in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(record.session.startedAt.formatted(date: .abbreviated, time: .shortened))
-                                HStack {
-                                    Button("Recover") { model.recover(record) }
-                                    Button("Delete", role: .destructive) { model.deleteRecovery(record) }
+            VStack(spacing: 0) {
+                List(selection: $selection) {
+                    Section("History") {
+                        ForEach(model.history) { session in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(model.title(for: session)).lineLimit(2)
+                                Text("\(session.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(session.segments.count) segments")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .tag(SidebarItemID.session(session.id))
+                            .contextMenu {
+                                Button("Rename…") { renameRequest = RenameRequest(session: session) }
+                                    .disabled(!model.canSelectHistory)
+                                Divider()
+                                Button("Delete…", role: .destructive) {
+                                    deletionRequest = DeletionRequest(sessionIDs: [session.id], recoveryIDs: [])
                                 }
-                                .buttonStyle(.borderless)
+                                .disabled(!model.canSelectHistory)
+                            }
+                        }
+                    }
+
+                    if !model.recoveries.isEmpty {
+                        Section("Interrupted") {
+                            ForEach(model.recoveries, id: \.session.id) { record in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(model.title(for: record.session)).lineLimit(2)
+                                    recoveryState(for: record)
+                                    TimelineView(.periodic(from: .now, by: 60)) { context in
+                                        Text("Audio updated \(relativeAge(record.updatedAt, relativeTo: context.date))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text("Expires \(record.expiresAt.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    if let reason = record.failureReason, !reason.isEmpty {
+                                        Text(reason)
+                                            .font(.caption)
+                                            .foregroundStyle(.red)
+                                            .lineLimit(3)
+                                    }
+                                    Button(model.isRecovering(record) ? "Recovering…" : "Recover") {
+                                        model.recover(record)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(!model.canRecover(record))
+                                }
+                                .tag(SidebarItemID.recovery(record.session.id))
+                                .contextMenu {
+                                    Button("Recover") { model.recover(record) }
+                                        .disabled(!model.canRecover(record))
+                                    Divider()
+                                    Button("Delete Temporary Audio…", role: .destructive) {
+                                        deletionRequest = DeletionRequest(sessionIDs: [], recoveryIDs: [record.session.id])
+                                    }
+                                    .disabled(model.isRecovering(record) || model.isDeleting(record))
+                                }
                             }
                         }
                     }
                 }
+                .onChange(of: selection) { _, newSelection in
+                    let historySelections = Set(newSelection.filter { item in
+                        if case .session = item { return true }
+                        return false
+                    })
+                    guard model.canSelectHistory else {
+                        selection.subtract(historySelections)
+                        return
+                    }
+                    guard newSelection.count == 1,
+                          case let .session(id) = newSelection.first,
+                          let session = model.history.first(where: { $0.id == id }) else { return }
+                    model.selectHistory(session)
+                }
+                .onChange(of: model.state) { _, _ in
+                    guard !model.canSelectHistory else { return }
+                    selection = Set(selection.filter { item in
+                        if case .session = item { return false }
+                        return true
+                    })
+                }
+
+                Divider()
+                sidebarActions
             }
             .navigationSplitViewColumnWidth(min: 210, ideal: 240)
         } detail: {
@@ -98,6 +157,103 @@ private struct MainWindow: View {
                 actionBar
             }
         }
+        .alert("Delete selected items?", isPresented: Binding(
+            get: { deletionRequest != nil },
+            set: { if !$0 { deletionRequest = nil } }
+        ), presenting: deletionRequest) { request in
+            Button("Delete", role: .destructive) {
+                if model.delete(sessionIDs: request.sessionIDs, recoveryIDs: request.recoveryIDs) {
+                    selection.subtract(request.sidebarIDs)
+                }
+                deletionRequest = nil
+            }
+            Button("Cancel", role: .cancel) { deletionRequest = nil }
+        } message: { request in
+            Text(request.summary.confirmationMessage)
+        }
+        .sheet(item: $renameRequest) { request in
+            RenameSessionSheet(session: request.session, currentTitle: model.title(for: request.session)) { title in
+                model.renameSession(request.session, to: title)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sidebarActions: some View {
+        HStack {
+            if let session = singleSelectedSession {
+                Button("Rename") { renameRequest = RenameRequest(session: session) }
+            } else if let recovery = singleSelectedRecovery {
+                Button("Recover") { model.recover(recovery) }
+                    .disabled(!model.canRecover(recovery))
+            }
+            Spacer()
+            Button(role: .destructive) {
+                deletionRequest = DeletionRequest(sessionIDs: selectedSessionIDs, recoveryIDs: selectedRecoveryIDs)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .disabled(selection.isEmpty || selectionContainsActiveRecovery || selectionContainsDeletingRecovery)
+        }
+        .padding(8)
+    }
+
+    @ViewBuilder
+    private func recoveryState(for record: RecoveryRecord) -> some View {
+        if model.isRecovering(record) {
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.small)
+                Text("Recovering")
+            }
+            .font(.caption)
+        } else if record.failureReason != nil {
+            Label("Recovery failed — ready to retry", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        } else {
+            Label("Available to recover", systemImage: "arrow.clockwise.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var selectedSessionIDs: Set<UUID> {
+        Set(selection.compactMap { item in
+            guard case let .session(id) = item else { return nil }
+            return id
+        })
+    }
+
+    private var selectedRecoveryIDs: Set<UUID> {
+        Set(selection.compactMap { item in
+            guard case let .recovery(id) = item else { return nil }
+            return id
+        })
+    }
+
+    private var singleSelectedSession: TranscriptSession? {
+        guard selection.count == 1, let id = selectedSessionIDs.first else { return nil }
+        return model.history.first { $0.id == id }
+    }
+
+    private var singleSelectedRecovery: RecoveryRecord? {
+        guard selection.count == 1, let id = selectedRecoveryIDs.first else { return nil }
+        return model.recoveries.first { $0.session.id == id }
+    }
+
+    private var selectionContainsActiveRecovery: Bool {
+        guard let recoveringSessionID = model.recoveringSessionID else { return false }
+        return selectedRecoveryIDs.contains(recoveringSessionID)
+    }
+
+    private var selectionContainsDeletingRecovery: Bool {
+        !selectedRecoveryIDs.isDisjoint(with: model.recoveryOperations.deletingRecoveryIDs)
+    }
+
+    private func relativeAge(_ date: Date, relativeTo now: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return formatter.localizedString(for: date, relativeTo: now)
     }
 
     private var statusBar: some View {
@@ -184,6 +340,71 @@ private struct MainWindow: View {
         case .failed, .permissionRequired, .modelUnavailable: .red
         default: .secondary
         }
+    }
+}
+
+private enum SidebarItemID: Hashable {
+    case session(UUID)
+    case recovery(UUID)
+}
+
+private struct DeletionRequest: Identifiable {
+    let id = UUID()
+    let sessionIDs: Set<UUID>
+    let recoveryIDs: Set<UUID>
+
+    var summary: LibraryDeletionSummary {
+        LibraryDeletionSummary(sessionCount: sessionIDs.count, recoveryCount: recoveryIDs.count)
+    }
+
+    var sidebarIDs: Set<SidebarItemID> {
+        Set(sessionIDs.map(SidebarItemID.session)).union(recoveryIDs.map(SidebarItemID.recovery))
+    }
+}
+
+private struct RenameRequest: Identifiable {
+    let session: TranscriptSession
+    var id: UUID { session.id }
+}
+
+private struct RenameSessionSheet: View {
+    let session: TranscriptSession
+    let onSave: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+
+    init(session: TranscriptSession, currentTitle: String, onSave: @escaping (String) -> Void) {
+        self.session = session
+        self.onSave = onSave
+        _title = State(initialValue: currentTitle)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Rename Session").font(.headline)
+            TextField("Session title", text: $title)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(save)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Save", action: save)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(cleanedTitle.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private var cleanedTitle: String {
+        title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func save() {
+        guard !cleanedTitle.isEmpty else { return }
+        onSave(cleanedTitle)
+        dismiss()
     }
 }
 
