@@ -180,6 +180,9 @@ private struct MainWindow: View {
         } detail: {
             VStack(spacing: 0) {
                 statusBar
+                if model.isRecording {
+                    inputMeters
+                }
                 Divider()
                 transcriptContent
                 Divider()
@@ -334,6 +337,33 @@ private struct MainWindow: View {
         .padding()
     }
 
+    private var inputMeters: some View {
+        HStack(spacing: 20) {
+            inputMeter(for: .me)
+            inputMeter(for: .others)
+            Spacer()
+            Text("Input levels")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal)
+        .padding(.bottom, 10)
+    }
+
+    private func inputMeter(for source: AudioSource) -> some View {
+        let level = Double(model.inputLevels[source] ?? 0)
+        return HStack(spacing: 8) {
+            Text(source.displayName)
+                .font(.caption.weight(.semibold))
+                .frame(width: 46, alignment: .leading)
+            ProgressView(value: level, total: 1)
+                .progressViewStyle(.linear)
+                .frame(width: 110)
+                .accessibilityLabel("\(source.displayName) input level")
+                .accessibilityValue("\(Int(level * 100)) percent")
+        }
+    }
+
     @ViewBuilder
     private var transcriptContent: some View {
         if model.state == .ready {
@@ -357,7 +387,15 @@ private struct MainWindow: View {
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
                                 Text(segment.source.displayName).fontWeight(.semibold).frame(width: 54, alignment: .leading)
-                                Text(segment.text).foregroundStyle(segment.isFinal ? .primary : .tertiary)
+                                if segment.confidence == .low {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                        .accessibilityLabel("Low confidence")
+                                    Text(segment.text)
+                                        .foregroundStyle(.orange)
+                                } else {
+                                    Text(segment.text).foregroundStyle(segment.isFinal ? .primary : .tertiary)
+                                }
                                 Spacer()
                             }
                             .id(segment.id)
@@ -615,6 +653,15 @@ private struct SettingsView: View {
             )
             Section("Shortcut") {
                 LabeledContent("Start / Stop", value: "⌥⌘R")
+            }
+            Section("Diagnostics") {
+                Toggle("Save local transcription diagnostics", isOn: $model.diagnosticsEnabled)
+                Text("When enabled, Ears saves candidate text, confidence metrics, channel, and processing latency beside the session. Successful-session audio is still deleted.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("~/Library/Application Support/Ears/Sessions/*.diagnostics.json")
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
             }
         }
         .formStyle(.grouped)

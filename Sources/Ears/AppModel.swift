@@ -21,6 +21,14 @@ final class AppModel: ObservableObject {
     @Published var statusMessage = "Local model not installed"
     @Published var elapsed: TimeInterval = 0
     @Published var searchQuery = ""
+    @Published private(set) var inputLevels: [AudioSource: Float] = [.me: 0, .others: 0]
+    @Published var diagnosticsEnabled = UserDefaults.standard.bool(forKey: "EarsDiagnosticsEnabled") {
+        didSet {
+            UserDefaults.standard.set(diagnosticsEnabled, forKey: "EarsDiagnosticsEnabled")
+            let enabled = diagnosticsEnabled
+            Task { await transcriber.setDiagnosticsEnabled(enabled) }
+        }
+    }
     @Published private(set) var recoveryOperations = RecoveryOperationRegistry()
     @Published private(set) var actionFeedback: TranscriptActionFeedback?
     @Published private(set) var isTranscriptActionInProgress = false
@@ -35,6 +43,13 @@ final class AppModel: ObservableObject {
     private var transcriber: LocalTranscriptionService
     private var modelFolder: URL?
     private var timer: Timer?
+    private var meterTimer: Timer?
+    private var meterTargets: [AudioSource: Float] = [.me: 0, .others: 0]
+    private var meterUpdatedAt: [AudioSource: TimeInterval] = [.me: 0, .others: 0]
+    private var meterSmoothers: [AudioSource: AudioMeterSmoother] = [
+        .me: AudioMeterSmoother(),
+        .others: AudioMeterSmoother(),
+    ]
     private var editSaveTask: Task<Void, Never>?
     private var actionFeedbackTask: Task<Void, Never>?
     private var audioURLs: (microphone: URL, system: URL)?
@@ -146,11 +161,13 @@ final class AppModel: ObservableObject {
         visibleSegments = []
         editedTranscript = ""
         elapsed = 0
+        resetMeters()
 
         Task {
             do {
                 try await transcriber.load(modelFolder: modelFolder)
                 await transcriber.reset()
+                await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 let urls = try await store.audioURLs(for: session.id)
                 audioURLs = urls
                 let recovery = RecoveryRecord(
@@ -206,6 +223,7 @@ final class AppModel: ObservableObject {
                 session.userEdits = processed
                 session.title = generatedTitle(for: session)
                 try await store.save(session)
+                let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
                 try await store.removeRecovery(for: session.id)
                 activeRecovery = nil
                 currentSession = session
@@ -214,7 +232,7 @@ final class AppModel: ObservableObject {
                 try await refreshLibrary()
                 audioURLs = nil
                 state = .ready
-                statusMessage = "Review, edit, then insert"
+                statusMessage = diagnosticsWarning ?? "Review, edit, then insert"
             } catch {
                 state = .failed(error.localizedDescription)
                 statusMessage = "Finalization failed; recovery audio was retained"
@@ -466,6 +484,8 @@ final class AppModel: ObservableObject {
                     throw RecoveryOperationError.noReadableAudio
                 }
                 try await transcriber.load(modelFolder: modelFolder)
+                await transcriber.reset()
+                await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 let segments = try await transcriber.recover(
                     microphoneURL: URL(fileURLWithPath: record.microphoneAudioPath),
                     systemURL: URL(fileURLWithPath: record.systemAudioPath)
@@ -477,13 +497,14 @@ final class AppModel: ObservableObject {
                 session.userEdits = TranscriptFormatter.format(segments)
                 session.title = generatedTitle(for: session)
                 try await store.save(session)
+                let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
                 try await store.removeRecovery(for: session.id)
                 currentSession = session
                 visibleSegments = segments
                 editedTranscript = session.userEdits ?? ""
                 try await refreshLibrary()
                 state = .ready
-                statusMessage = "Recovered transcript ready for review"
+                statusMessage = diagnosticsWarning ?? "Recovered transcript ready for review"
             } catch {
                 var failedRecord = record
                 failedRecord.markRecoveryFailed(error.localizedDescription)
@@ -506,13 +527,16 @@ final class AppModel: ObservableObject {
 
     private func ingest(_ chunk: AudioChunk) async {
         do {
+            let metrics = AudioSignalMetrics(samples: chunk.samples)
+            meterTargets[chunk.source] = metrics.meterLevel
+            meterUpdatedAt[chunk.source] = Date.timeIntervalSinceReferenceDate
             if AudioActivityDetector.hasAudibleSignal(chunk.samples), activeRecovery?.audioActivityState != .meaningful {
                 activeRecovery?.audioActivityState = .meaningful
                 activeRecovery?.updatedAt = Date()
                 if let activeRecovery { try await store.writeRecovery(activeRecovery) }
             }
             if let segments = try await transcriber.ingest(chunk) {
-                visibleSegments = segments
+                if state == .recording { visibleSegments = segments }
             }
         } catch {
             statusMessage = "Live transcription delayed: \(error.localizedDescription)"
@@ -528,11 +552,47 @@ final class AppModel: ObservableObject {
                 await self.checkpointRecovery()
             }
         }
+        meterTimer?.invalidate()
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshMeters() }
+        }
     }
 
     private func stopTimer() {
         timer?.invalidate()
         timer = nil
+        meterTimer?.invalidate()
+        meterTimer = nil
+        resetMeters()
+    }
+
+    private func refreshMeters() {
+        let now = Date.timeIntervalSinceReferenceDate
+        for source in AudioSource.allCases {
+            let isStale = now - (meterUpdatedAt[source] ?? 0) > 0.2
+            let target = isStale ? 0 : (meterTargets[source] ?? 0)
+            var smoother = meterSmoothers[source] ?? AudioMeterSmoother()
+            inputLevels[source] = smoother.update(target: target)
+            meterSmoothers[source] = smoother
+        }
+    }
+
+    private func resetMeters() {
+        meterTargets = [.me: 0, .others: 0]
+        meterUpdatedAt = [.me: 0, .others: 0]
+        meterSmoothers = [.me: AudioMeterSmoother(), .others: AudioMeterSmoother()]
+        inputLevels = [.me: 0, .others: 0]
+    }
+
+    private func persistDiagnosticsIfEnabled(for sessionID: UUID) async -> String? {
+        guard diagnosticsEnabled else { return nil }
+        let diagnostics = await transcriber.diagnosticsReport()
+        do {
+            try await store.saveDiagnostics(diagnostics, for: sessionID)
+            return nil
+        } catch {
+            return "Transcript saved, but diagnostics could not be written: \(error.localizedDescription)"
+        }
     }
 
     private func permissionOrFailure(_ error: Error) -> AppSessionState {

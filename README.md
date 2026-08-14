@@ -40,11 +40,18 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 
 - Press `⌥⌘R` or choose **Start Recording** from the menu bar.
 - Keep the transcript window open to see live, timestamped hypotheses. Dim text is still unstable.
+- Watch the independent **Me** and **Others** meters to confirm that both inputs are arriving. Amber text with a warning icon is low confidence and must be corroborated before Ears keeps it.
 - Press `⌥⌘R` or **Stop** to finalize.
 - Edit the transcript, then choose **Export**, **Insert…**, or **Copy**. Insertion always asks you to confirm one of the currently running foreground applications.
 - Rename saved sessions from the sidebar, or Command/Shift-select completed and interrupted sessions to delete them together. Ears always confirms whether deletion removes saved transcript files, temporary recovery audio, or both.
 
 Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save. If the app stops unexpectedly, Ears shows the recovery state, audio age, expiry time, and any known failure reason on the next launch. Empty interrupted recordings are discarded automatically, and abandoned recovery files expire after 24 hours. Recovery is idempotent: retrying a session that was already saved will not create a duplicate history entry.
+
+### Local transcription diagnostics
+
+Settings can enable an opt-in diagnostic report for each session. Reports are stored beside saved sessions as `*.diagnostics.json` and contain sanitized candidate text, source channel, RMS, Whisper no-speech probability, average log probability, processing latency, and the accept/reject decision. They never contain audio. Deleting a session also deletes its report, and successful finalization continues to remove temporary recovery audio.
+
+See [Transcription validation](Docs/TranscriptionValidation.md) for the confidence policy and repeatable smoke/endurance procedure.
 
 ## Tests
 

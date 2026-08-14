@@ -398,3 +398,15 @@ private func writeAudio(samples: [Float], to url: URL) throws {
     }
     try file.write(from: buffer)
 }
+
+@Test func recoveryAudioInspectorMeasuresSegmentRMS() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let url = root.appendingPathComponent("diagnostic.caf")
+    try writeAudio(samples: Array(repeating: 0.25, count: 16_000), to: url)
+
+    let rms = RecoveryAudioInspector.rms(at: url, startOffset: 0.2, endOffset: 0.8)
+
+    #expect(abs(rms - 0.25) < 0.001)
+}
