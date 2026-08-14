@@ -322,11 +322,12 @@ final class AppModel: ObservableObject {
 
     func connectGoogleAccount() {
         guard !isTranscriptActionInProgress else { return }
+        beginAction("Connecting Google account…")
         Task {
             do {
                 let window = NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible)
                 try await googleAccount.connect(presenting: window)
-                showSuccess("Google account connected")
+                finishAction(success: "Google account connected")
             } catch {
                 finishAction(failure: error.localizedDescription)
             }
