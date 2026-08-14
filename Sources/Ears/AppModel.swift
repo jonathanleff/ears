@@ -13,6 +13,7 @@ final class AppModel: ObservableObject {
     @Published var modelProgress: Double?
     @Published var statusMessage = "Local model not installed"
     @Published var elapsed: TimeInterval = 0
+    @Published private(set) var recoveryOperations = RecoveryOperationRegistry()
 
     let store = SessionStore()
     let tracker = FrontmostApplicationTracker()
@@ -24,11 +25,14 @@ final class AppModel: ObservableObject {
     private var timer: Timer?
     private var editSaveTask: Task<Void, Never>?
     private var audioURLs: (microphone: URL, system: URL)?
+    private var activeRecovery: RecoveryRecord?
 
     var targetApplicationName: String { tracker.target?.localizedName ?? "Previous App" }
     var isRecording: Bool { state == .recording }
     var canStart: Bool { state == .idle || state == .ready || isFailureState }
     var canInsert: Bool { state == .ready && !editedTranscript.isEmpty }
+    var canSelectHistory: Bool { state.allowsHistorySelection }
+    var recoveringSessionID: UUID? { recoveryOperations.recoveringSessionID }
 
     private var isFailureState: Bool {
         switch state {
@@ -47,8 +51,7 @@ final class AppModel: ObservableObject {
 
     func bootstrap() async {
         do {
-            history = try await store.loadSessions()
-            recoveries = try await store.loadRecoveries()
+            try await refreshLibrary()
             if let path = UserDefaults.standard.string(forKey: "EarsModelFolder"),
                FileManager.default.fileExists(atPath: path) {
                 modelFolder = URL(fileURLWithPath: path)
@@ -124,22 +127,37 @@ final class AppModel: ObservableObject {
                 await transcriber.reset()
                 let urls = try await store.audioURLs(for: session.id)
                 audioURLs = urls
-                try await store.writeRecovery(RecoveryRecord(
+                let recovery = RecoveryRecord(
                     session: session,
                     microphoneAudioPath: urls.microphone.path,
-                    systemAudioPath: urls.system.path
-                ))
+                    systemAudioPath: urls.system.path,
+                    audioActivityState: .empty
+                )
+                activeRecovery = recovery
+                try await store.writeRecovery(recovery)
                 try await capture.start(microphoneURL: urls.microphone, systemURL: urls.system) { [weak self] chunk in
                     Task { await self?.ingest(chunk) }
                 } failureHandler: { [weak self] message in
-                    Task { @MainActor in self?.state = .failed(message) }
+                    Task { @MainActor in await self?.handleCaptureFailure(message) }
                 }
                 state = .recording
                 statusMessage = "Recording system audio and microphone"
                 startTimer()
             } catch {
-                state = permissionOrFailure(error)
-                statusMessage = error.localizedDescription
+                let startError = error
+                var stopError: Error?
+                do {
+                    try await capture.stop()
+                } catch {
+                    stopError = error
+                }
+                state = permissionOrFailure(startError)
+                if let stopError {
+                    statusMessage = "\(startError.localizedDescription) Capture cleanup also failed: \(stopError.localizedDescription)"
+                } else {
+                    statusMessage = startError.localizedDescription
+                }
+                await persistRecoveryFailure(startError.localizedDescription)
             }
         }
     }
@@ -160,19 +178,21 @@ final class AppModel: ObservableObject {
                 session.status = .ready
                 session.segments = segments
                 session.userEdits = processed
+                session.title = generatedTitle(for: session)
                 try await store.save(session)
                 try await store.removeRecovery(for: session.id)
+                activeRecovery = nil
                 currentSession = session
                 visibleSegments = segments
                 editedTranscript = processed
-                history = try await store.loadSessions()
-                recoveries = try await store.loadRecoveries()
+                try await refreshLibrary()
                 audioURLs = nil
                 state = .ready
                 statusMessage = "Review, edit, then insert"
             } catch {
                 state = .failed(error.localizedDescription)
                 statusMessage = "Finalization failed; recovery audio was retained"
+                await persistRecoveryFailure(error.localizedDescription)
             }
         }
     }
@@ -182,10 +202,21 @@ final class AppModel: ObservableObject {
         session.userEdits = editedTranscript
         currentSession = session
         editSaveTask?.cancel()
-        editSaveTask = Task { [store] in
+        let sessionID = session.id
+        let edits = editedTranscript
+        editSaveTask = Task { [weak self, store] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
-            try? await store.save(session)
+            do {
+                _ = try await store.updateTranscript(id: sessionID, userEdits: edits)
+            } catch let error as SessionStoreError {
+                guard case .sessionNotFound = error else {
+                    self?.statusMessage = error.localizedDescription
+                    return
+                }
+            } catch {
+                self?.statusMessage = "Transcript edits could not be saved: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -210,6 +241,7 @@ final class AppModel: ObservableObject {
     }
 
     func selectHistory(_ session: TranscriptSession) {
+        guard canSelectHistory else { return }
         var cleanedSession = session
         let original = session.userEdits ?? TranscriptFormatter.format(session.segments)
         let cleaned = TranscriptSanitizer.clean(original)
@@ -220,26 +252,107 @@ final class AppModel: ObservableObject {
         state = .ready
         statusMessage = "Viewing saved transcript"
         if cleaned != original {
-            Task { try? await store.save(cleanedSession) }
+            Task { try? await store.updateTranscript(id: cleanedSession.id, userEdits: cleaned) }
         }
     }
 
-    func deleteRecovery(_ record: RecoveryRecord) {
+    func title(for session: TranscriptSession) -> String {
+        let cleaned = session.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return cleaned.isEmpty ? generatedTitle(for: session) : cleaned
+    }
+
+    func renameSession(_ session: TranscriptSession, to title: String) {
         Task {
-            try? await store.removeRecovery(for: record.session.id)
-            recoveries = (try? await store.loadRecoveries()) ?? []
+            do {
+                let renamed = try await store.renameSession(id: session.id, title: title)
+                if currentSession?.id == session.id { currentSession = renamed }
+                try await refreshLibrary()
+                statusMessage = "Session renamed"
+            } catch {
+                state = .failed(error.localizedDescription)
+                statusMessage = "Rename failed"
+            }
         }
+    }
+
+    @discardableResult
+    func delete(sessionIDs: Set<UUID>, recoveryIDs: Set<UUID>) -> Bool {
+        var operations = recoveryOperations
+        guard operations.beginDeletion(recoveryIDs) else {
+            statusMessage = "Wait for recovery to finish before deleting its temporary audio"
+            return false
+        }
+        recoveryOperations = operations
+        Task {
+            defer {
+                var operations = recoveryOperations
+                operations.endDeletion(recoveryIDs)
+                recoveryOperations = operations
+            }
+            do {
+                try await store.delete(sessionIDs: sessionIDs, recoveryIDs: recoveryIDs)
+                if let currentID = currentSession?.id, sessionIDs.contains(currentID) {
+                    currentSession = nil
+                    visibleSegments = []
+                    editedTranscript = ""
+                    state = .idle
+                }
+                try await refreshLibrary()
+                statusMessage = deletionStatus(sessionCount: sessionIDs.count, recoveryCount: recoveryIDs.count)
+            } catch {
+                try? await refreshLibrary()
+                state = .failed(error.localizedDescription)
+                statusMessage = "Some selected items could not be deleted"
+            }
+        }
+        return true
+    }
+
+    func isRecovering(_ record: RecoveryRecord) -> Bool {
+        recoveringSessionID == record.session.id
+    }
+
+    func isDeleting(_ record: RecoveryRecord) -> Bool {
+        recoveryOperations.deletingRecoveryIDs.contains(record.session.id)
+    }
+
+    func canRecover(_ record: RecoveryRecord) -> Bool {
+        activeRecovery == nil
+            && state.allowsHistorySelection
+            && recoveringSessionID == nil
+            && !isDeleting(record)
     }
 
     func recover(_ record: RecoveryRecord) {
+        guard canRecover(record) else { return }
+        var operations = recoveryOperations
+        guard operations.beginRecovery(record.session.id) else { return }
         guard let modelFolder else {
             state = .modelUnavailable("Download the local model before recovering this session.")
             return
         }
+        recoveryOperations = operations
         state = .finalizing
         statusMessage = "Recovering interrupted transcript…"
         Task {
+            defer {
+                var operations = recoveryOperations
+                operations.endRecovery(record.session.id)
+                recoveryOperations = operations
+            }
             do {
+                if let existing = try await store.session(id: record.session.id) {
+                    try await store.save(existing)
+                    try await store.removeRecovery(for: record.session.id)
+                    try await refreshLibrary()
+                    state = .ready
+                    selectHistory(existing)
+                    statusMessage = "Recovered session was already saved"
+                    return
+                }
+                guard RecoveryAudioInspector.hasReadableAudio(record) else {
+                    throw RecoveryOperationError.noReadableAudio
+                }
                 try await transcriber.load(modelFolder: modelFolder)
                 let segments = try await transcriber.recover(
                     microphoneURL: URL(fileURLWithPath: record.microphoneAudioPath),
@@ -250,24 +363,42 @@ final class AppModel: ObservableObject {
                 session.status = .ready
                 session.segments = segments
                 session.userEdits = TranscriptFormatter.format(segments)
+                session.title = generatedTitle(for: session)
                 try await store.save(session)
                 try await store.removeRecovery(for: session.id)
                 currentSession = session
                 visibleSegments = segments
                 editedTranscript = session.userEdits ?? ""
-                history = try await store.loadSessions()
-                recoveries = try await store.loadRecoveries()
+                try await refreshLibrary()
                 state = .ready
                 statusMessage = "Recovered transcript ready for review"
             } catch {
+                var failedRecord = record
+                failedRecord.markRecoveryFailed(error.localizedDescription)
+                var secondaryFailure: String?
+                do {
+                    try await store.writeRecovery(failedRecord)
+                    try await refreshLibrary()
+                } catch {
+                    secondaryFailure = error.localizedDescription
+                }
                 state = .failed(error.localizedDescription)
-                statusMessage = "Recovery failed; audio was retained"
+                if let secondaryFailure {
+                    statusMessage = "Recovery failed, and its metadata could not be updated: \(secondaryFailure)"
+                } else {
+                    statusMessage = "Recovery failed; temporary audio was retained"
+                }
             }
         }
     }
 
     private func ingest(_ chunk: AudioChunk) async {
         do {
+            if AudioActivityDetector.hasAudibleSignal(chunk.samples), activeRecovery?.audioActivityState != .meaningful {
+                activeRecovery?.audioActivityState = .meaningful
+                activeRecovery?.updatedAt = Date()
+                if let activeRecovery { try await store.writeRecovery(activeRecovery) }
+            }
             if let segments = try await transcriber.ingest(chunk) {
                 visibleSegments = segments
             }
@@ -279,7 +410,11 @@ final class AppModel: ObservableObject {
     private func startTimer() {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.elapsed += 1 }
+            Task { @MainActor in
+                guard let self else { return }
+                self.elapsed += 1
+                await self.checkpointRecovery()
+            }
         }
     }
 
@@ -294,5 +429,72 @@ final class AppModel: ObservableObject {
             return .permissionRequired(message)
         }
         return .failed(message)
+    }
+
+    private func checkpointRecovery() async {
+        guard state == .recording, var recovery = activeRecovery else { return }
+        recovery.updatedAt = Date()
+        activeRecovery = recovery
+        do {
+            try await store.writeRecovery(recovery)
+        } catch {
+            statusMessage = "Could not update recovery metadata: \(error.localizedDescription)"
+        }
+    }
+
+    private func handleCaptureFailure(_ message: String) async {
+        state = .failed(message)
+        statusMessage = "Capture stopped; recovery audio was retained"
+        stopTimer()
+        do {
+            try await capture.stop()
+        } catch {
+            statusMessage = "Capture failed and could not stop cleanly: \(error.localizedDescription)"
+        }
+        await persistRecoveryFailure(message)
+    }
+
+    private func persistRecoveryFailure(_ message: String) async {
+        guard var recovery = activeRecovery else { return }
+        recovery.updatedAt = Date()
+        recovery.failureReason = message
+        activeRecovery = recovery
+        do {
+            try await store.writeRecovery(recovery)
+            activeRecovery = nil
+            try await refreshLibrary()
+        } catch {
+            activeRecovery = nil
+            statusMessage = "Recovery metadata could not be saved: \(error.localizedDescription)"
+        }
+    }
+
+    private func refreshLibrary() async throws {
+        history = try await store.loadSessions()
+        let excludedIDs = activeRecovery.map { Set([$0.session.id]) } ?? []
+        recoveries = try await store.loadRecoveries(excluding: excludedIDs)
+    }
+
+    private func generatedTitle(for session: TranscriptSession) -> String {
+        SessionTitleGenerator.generate(
+            for: session,
+            dateText: session.startedAt.formatted(date: .abbreviated, time: .shortened)
+        )
+    }
+
+    private func deletionStatus(sessionCount: Int, recoveryCount: Int) -> String {
+        switch (sessionCount, recoveryCount) {
+        case (let sessions, 0): "Deleted \(sessions) transcript\(sessions == 1 ? "" : "s")"
+        case (0, let recoveries): "Deleted \(recoveries) interrupted session\(recoveries == 1 ? "" : "s")"
+        case let (sessions, recoveries): "Deleted \(sessions) transcript\(sessions == 1 ? "" : "s") and \(recoveries) interrupted session\(recoveries == 1 ? "" : "s")"
+        }
+    }
+}
+
+private enum RecoveryOperationError: LocalizedError {
+    case noReadableAudio
+
+    var errorDescription: String? {
+        "The temporary recovery audio is missing or unreadable."
     }
 }

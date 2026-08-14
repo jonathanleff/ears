@@ -1,4 +1,17 @@
+import AVFoundation
 import Foundation
+
+public enum SessionStoreError: LocalizedError, Equatable {
+    case sessionNotFound(UUID)
+    case emptyTitle
+
+    public var errorDescription: String? {
+        switch self {
+        case let .sessionNotFound(id): "Session \(id.uuidString) was not found."
+        case .emptyTitle: "A session title cannot be empty."
+        }
+    }
+}
 
 public actor SessionStore {
     public let baseURL: URL
@@ -36,10 +49,41 @@ public actor SessionStore {
 
     public func save(_ session: TranscriptSession) throws {
         try prepareDirectories()
-        let stem = session.id.uuidString
-        try atomicWrite(session, to: sessionsURL.appendingPathComponent("\(stem).json"))
-        let text = session.userEdits ?? TranscriptFormatter.format(session.segments)
+        var savedSession = session
+        if savedSession.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            let dateText = savedSession.startedAt.formatted(date: .abbreviated, time: .shortened)
+            savedSession.title = SessionTitleGenerator.generate(for: savedSession, dateText: dateText)
+        }
+        let stem = savedSession.id.uuidString
+        try atomicWrite(savedSession, to: sessionsURL.appendingPathComponent("\(stem).json"))
+        let text = savedSession.userEdits ?? TranscriptFormatter.format(savedSession.segments)
         try atomicWrite(Data(text.utf8), to: sessionsURL.appendingPathComponent("\(stem).txt"))
+    }
+
+    public func session(id: UUID) throws -> TranscriptSession? {
+        let url = sessionsURL.appendingPathComponent("\(id.uuidString).json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return try decoder.decode(TranscriptSession.self, from: Data(contentsOf: url))
+    }
+
+    @discardableResult
+    public func renameSession(id: UUID, title: String) throws -> TranscriptSession {
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedTitle.isEmpty else { throw SessionStoreError.emptyTitle }
+        guard var existing = try session(id: id) else { throw SessionStoreError.sessionNotFound(id) }
+        existing.title = cleanedTitle
+        try save(existing)
+        return existing
+    }
+
+    @discardableResult
+    public func updateTranscript(id: UUID, userEdits: String) throws -> TranscriptSession {
+        guard var existing = try session(id: id) else { throw SessionStoreError.sessionNotFound(id) }
+        existing.userEdits = userEdits
+        try save(existing)
+        return existing
     }
 
     public func loadSessions() throws -> [TranscriptSession] {
@@ -48,20 +92,40 @@ public actor SessionStore {
             .filter { $0.pathExtension == "json" }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        return urls.compactMap { try? decoder.decode(TranscriptSession.self, from: Data(contentsOf: $0)) }
+        let decoded = urls.compactMap { try? decoder.decode(TranscriptSession.self, from: Data(contentsOf: $0)) }
+        let deduplicated = Dictionary(decoded.map { ($0.id, $0) }, uniquingKeysWith: { lhs, rhs in
+            lhs.startedAt >= rhs.startedAt ? lhs : rhs
+        })
+        return deduplicated.values
             .sorted { $0.startedAt > $1.startedAt }
     }
 
-    public func loadRecoveries(now: Date = Date()) throws -> [RecoveryRecord] {
+    public func loadRecoveries(now: Date = Date(), excluding excludedIDs: Set<UUID> = []) throws -> [RecoveryRecord] {
         try prepareDirectories()
-        try purgeExpiredRecoveries(now: now)
+        try purgeExpiredRecoveries(now: now, excluding: excludedIDs)
+        let completedSessions = Dictionary(try loadSessions().map { ($0.id, $0) }, uniquingKeysWith: { lhs, _ in lhs })
         let enumerator = FileManager.default.enumerator(at: recoveryURL, includingPropertiesForKeys: nil)
         var records: [RecoveryRecord] = []
         while let url = enumerator?.nextObject() as? URL {
             guard url.lastPathComponent == "recovery.json" else { continue }
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .secondsSince1970
-            if let record = try? decoder.decode(RecoveryRecord.self, from: Data(contentsOf: url)) {
+            if var record = try? decoder.decode(RecoveryRecord.self, from: Data(contentsOf: url)) {
+                guard !excludedIDs.contains(record.session.id) else { continue }
+                if let completedSession = completedSessions[record.session.id] {
+                    try save(completedSession)
+                    try removeRecovery(for: record.session.id)
+                    continue
+                }
+                if record.audioActivityState == .empty {
+                    if RecoveryAudioInspector.hasMeaningfulAudio(record) {
+                        record.audioActivityState = .meaningful
+                        try writeRecovery(record)
+                    } else {
+                        try removeRecovery(for: record.session.id)
+                        continue
+                    }
+                }
                 records.append(record)
             }
         }
@@ -75,7 +139,30 @@ public actor SessionStore {
         }
     }
 
-    public func purgeExpiredRecoveries(now: Date = Date(), maxAge: TimeInterval = 86_400) throws {
+    public func deleteSessions(ids: Set<UUID>) throws {
+        for id in ids {
+            let stem = id.uuidString
+            try removeIfPresent(sessionsURL.appendingPathComponent("\(stem).json"))
+            try removeIfPresent(sessionsURL.appendingPathComponent("\(stem).txt"))
+        }
+    }
+
+    public func deleteRecoveries(ids: Set<UUID>) throws {
+        for id in ids {
+            try removeRecovery(for: id)
+        }
+    }
+
+    public func delete(sessionIDs: Set<UUID>, recoveryIDs: Set<UUID>) throws {
+        try deleteSessions(ids: sessionIDs)
+        try deleteRecoveries(ids: recoveryIDs)
+    }
+
+    public func purgeExpiredRecoveries(
+        now: Date = Date(),
+        maxAge: TimeInterval = RecoveryRecord.retentionInterval,
+        excluding excludedIDs: Set<UUID> = []
+    ) throws {
         guard FileManager.default.fileExists(atPath: recoveryURL.path) else { return }
         let directories = try FileManager.default.contentsOfDirectory(
             at: recoveryURL,
@@ -83,6 +170,7 @@ public actor SessionStore {
             options: [.skipsHiddenFiles]
         )
         for directory in directories {
+            if let id = UUID(uuidString: directory.lastPathComponent), excludedIDs.contains(id) { continue }
             let manifest = directory.appendingPathComponent("recovery.json")
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .secondsSince1970
@@ -99,6 +187,12 @@ public actor SessionStore {
             .appendingPathComponent("recovery.json")
     }
 
+    private func removeIfPresent(_ url: URL) throws {
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
     private func atomicWrite<T: Encodable>(_ value: T, to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -108,5 +202,66 @@ public actor SessionStore {
 
     private func atomicWrite(_ data: Data, to url: URL) throws {
         try data.write(to: url, options: .atomic)
+    }
+}
+
+
+public enum RecoveryAudioInspector {
+    public static func hasMeaningfulAudio(_ record: RecoveryRecord) -> Bool {
+        [record.microphoneAudioPath, record.systemAudioPath]
+            .contains { hasMeaningfulAudio(at: URL(fileURLWithPath: $0)) }
+    }
+
+    public static func hasReadableAudio(_ record: RecoveryRecord) -> Bool {
+        [record.microphoneAudioPath, record.systemAudioPath].contains { path in
+            guard FileManager.default.fileExists(atPath: path),
+                  let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { return false }
+            return file.length > 0
+        }
+    }
+
+    private static func hasMeaningfulAudio(at url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        guard let file = try? AVAudioFile(forReading: url) else {
+            return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { $0 > 0 } ?? false
+        }
+        guard file.length > 0 else { return false }
+        let capacity: AVAudioFrameCount = 16_384
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity) else { return true }
+        while file.framePosition < file.length {
+            do {
+                try file.read(into: buffer, frameCount: capacity)
+            } catch {
+                return true
+            }
+            if bufferHasMeaningfulAudio(buffer) { return true }
+        }
+        return false
+    }
+
+    private static func bufferHasMeaningfulAudio(_ buffer: AVAudioPCMBuffer) -> Bool {
+        let count = Int(buffer.frameLength)
+        guard count > 0 else { return false }
+        switch buffer.format.commonFormat {
+        case .pcmFormatFloat32:
+            guard let channel = buffer.floatChannelData?[0] else { return true }
+            return UnsafeBufferPointer(start: channel, count: count).contains {
+                abs($0) >= AudioActivityDetector.minimumRMS
+            }
+        case .pcmFormatFloat64:
+            return true
+        case .pcmFormatInt16:
+            guard let channel = buffer.int16ChannelData?[0] else { return true }
+            let threshold = Int16(Float(Int16.max) * AudioActivityDetector.minimumRMS)
+            return UnsafeBufferPointer(start: channel, count: count).contains { abs(Int($0)) >= Int(threshold) }
+        case .pcmFormatInt32:
+            guard let channel = buffer.int32ChannelData?[0] else { return true }
+            let threshold = Int32(Float(Int32.max) * AudioActivityDetector.minimumRMS)
+            return UnsafeBufferPointer(start: channel, count: count).contains { abs(Int64($0)) >= Int64(threshold) }
+        case .otherFormat:
+            return true
+        @unknown default:
+            return true
+        }
     }
 }
