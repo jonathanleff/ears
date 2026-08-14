@@ -13,7 +13,16 @@ actor LocalTranscriptionService {
     ]
     private var latestTimes: [AudioSource: TimeInterval] = [.me: 0, .others: 0]
     private var lastDecodeTimes: [AudioSource: TimeInterval] = [.me: 0, .others: 0]
+    private var gateBank = AdaptiveAudioGateBank(sampleRate: sampleRate)
+    private var latestGateAnalysis: [AudioSource: AudioGateAnalysis] = [:]
+    private var pendingActivity: [AudioSource: Bool] = [.me: false, .others: false]
+    private var decodingSources: Set<AudioSource> = []
+    private var decodeWaiters: [AudioSource: [CheckedContinuation<Void, Never>]] = [:]
+    private var isFinalizing = false
     private var stabilizer = SegmentStabilizer(overlap: 2)
+    private let confidencePolicy = TranscriptionConfidencePolicy()
+    private var diagnosticsEnabled = false
+    private var diagnosticRecords: [SegmentDiagnostics] = []
     private let modelDirectory: URL
     private var loadedFolder: URL?
 
@@ -47,31 +56,67 @@ actor LocalTranscriptionService {
         loadedFolder = modelFolder
     }
 
-    func reset() {
+    func reset() async {
+        isFinalizing = true
+        for source in AudioSource.allCases {
+            await waitForActiveDecode(source: source)
+        }
         windows = [
             .me: RollingAudioWindow(sampleRate: Self.sampleRate),
             .others: RollingAudioWindow(sampleRate: Self.sampleRate),
         ]
         latestTimes = [.me: 0, .others: 0]
         lastDecodeTimes = [.me: 0, .others: 0]
+        gateBank.reset()
+        latestGateAnalysis.removeAll()
+        pendingActivity = [.me: false, .others: false]
+        decodingSources.removeAll()
+        decodeWaiters.removeAll()
         stabilizer = SegmentStabilizer(overlap: 2)
+        diagnosticRecords.removeAll()
+        isFinalizing = false
+    }
+
+    func setDiagnosticsEnabled(_ enabled: Bool) {
+        diagnosticsEnabled = enabled
+        if !enabled {
+            diagnosticRecords.removeAll()
+            stabilizer.removeDiagnostics()
+        }
+    }
+
+    func diagnosticsReport() -> [SegmentDiagnostics] {
+        diagnosticRecords
     }
 
     func ingest(_ chunk: AudioChunk) async throws -> [TranscriptSegment]? {
+        guard !isFinalizing else { return nil }
+        let gateAnalysis = gateBank.analyze(chunk.samples, source: chunk.source)
+        latestGateAnalysis[chunk.source] = gateAnalysis
+        if gateAnalysis.hasActivity { pendingActivity[chunk.source] = true }
         windows[chunk.source, default: RollingAudioWindow(sampleRate: Self.sampleRate)]
             .append(chunk.samples, at: chunk.timestamp)
         let duration = Double(chunk.samples.count) / Double(Self.sampleRate)
         latestTimes[chunk.source] = max(latestTimes[chunk.source] ?? 0, chunk.timestamp + duration)
         let latest = latestTimes[chunk.source] ?? 0
         guard latest - (lastDecodeTimes[chunk.source] ?? 0) >= 8 else { return nil }
-        lastDecodeTimes[chunk.source] = latest
-        let result = try await decode(source: chunk.source, forceFinal: false)
-        trimToOverlap(source: chunk.source)
-        return result
+        guard !decodingSources.contains(chunk.source) else { return nil }
+        decodingSources.insert(chunk.source)
+        do {
+            let result = try await decode(source: chunk.source, forceFinal: false)
+            lastDecodeTimes[chunk.source] = latest
+            finishDecode(source: chunk.source)
+            return result
+        } catch {
+            finishDecode(source: chunk.source)
+            throw error
+        }
     }
 
     func finalize() async throws -> [TranscriptSegment] {
+        isFinalizing = true
         for source in AudioSource.allCases {
+            await waitForActiveDecode(source: source)
             _ = try await decode(source: source, forceFinal: true)
         }
         return stabilizer.finalSegments
@@ -86,25 +131,55 @@ actor LocalTranscriptionService {
             skipSpecialTokens: true,
             wordTimestamps: true,
             suppressBlank: true,
-            noSpeechThreshold: 0.3,
+            logProbThreshold: -1,
+            noSpeechThreshold: nil,
             concurrentWorkerCount: 1,
             chunkingStrategy: .vad
         )
         for (source, url) in [(AudioSource.me, microphoneURL), (.others, systemURL)] {
             guard FileManager.default.fileExists(atPath: url.path), let engine = engines[source] else { continue }
             readableSourceCount += 1
+            let startedAt = ProcessInfo.processInfo.systemUptime
             let results = try await engine.transcribe(audioPath: url.path, decodeOptions: options)
-            recovered.append(contentsOf: results.flatMap(\.segments).filter {
-                $0.noSpeechProb < 0.5 && !TranscriptSanitizer.clean($0.text).isEmpty
-            }.map {
-                TranscriptSegment(
-                    source: source,
-                    startOffset: Double($0.start),
-                    endOffset: Double($0.end),
-                    text: $0.text,
-                    isFinal: true
+            let processingLatency = ProcessInfo.processInfo.systemUptime - startedAt
+            for segment in results.flatMap(\.segments) {
+                let text = TranscriptSanitizer.clean(segment.text)
+                guard !text.isEmpty else { continue }
+                let classification = confidencePolicy.classify(
+                    noSpeechProbability: segment.noSpeechProb,
+                    averageLogProbability: segment.avgLogprob,
+                    secondsSinceLastActivity: 0
                 )
-            })
+                let diagnostics = SegmentDiagnostics(
+                    source: source,
+                    startOffset: Double(segment.start),
+                    endOffset: Double(segment.end),
+                    candidateText: text,
+                    rms: diagnosticsEnabled
+                        ? RecoveryAudioInspector.rms(
+                            at: url,
+                            startOffset: Double(segment.start),
+                            endOffset: Double(segment.end)
+                        )
+                        : 0,
+                    noSpeechProbability: segment.noSpeechProb,
+                    averageLogProbability: segment.avgLogprob,
+                    processingLatency: processingLatency,
+                    decision: classification.decision,
+                    rejectionReason: classification.rejectionReason
+                )
+                if diagnosticsEnabled { diagnosticRecords.append(diagnostics) }
+                guard classification.decision == .accepted else { continue }
+                recovered.append(TranscriptSegment(
+                    source: source,
+                    startOffset: Double(segment.start),
+                    endOffset: Double(segment.end),
+                    text: text,
+                    isFinal: true,
+                    confidence: classification.confidence,
+                    diagnostics: diagnosticsEnabled ? diagnostics : nil
+                ))
+            }
         }
         guard readableSourceCount > 0 else { throw LocalTranscriptionError.noRecoveryAudio }
         return recovered.sorted { $0.startOffset < $1.startOffset }
@@ -113,49 +188,112 @@ actor LocalTranscriptionService {
     private func decode(source: AudioSource, forceFinal: Bool) async throws -> [TranscriptSegment] {
         guard let engine = engines[source] else { throw NSError(domain: "Ears", code: 1, userInfo: [NSLocalizedDescriptionKey: "The local model is not loaded."]) }
         guard let rollingWindow = windows[source], !rollingWindow.samples.isEmpty else { return stabilizer.visibleSegments }
-        let snapshot = rollingWindow.suffix(maxDuration: 10)
-        let windowStart = snapshot.startTime
-        let window = snapshot.samples
-        guard AudioActivityDetector.hasAudibleSignal(window) else {
-            return stabilizer.update(
+        guard pendingActivity[source] == true else {
+            let visible = stabilizer.update(
                 source: source,
                 candidates: [],
                 latestAudioTime: latestTimes[source] ?? 0,
                 forceFinal: forceFinal
             )
+            if !forceFinal { windows[source]?.trim(keeping: 2) }
+            return visible
         }
+        pendingActivity[source] = false
+        let snapshot = rollingWindow.suffix(maxDuration: 10)
+        let windowStart = snapshot.startTime
+        let window = snapshot.samples
+        let decodedThrough = windowStart + Double(window.count) / Double(Self.sampleRate)
+        let latestAudioTime = latestTimes[source] ?? decodedThrough
+        let gateAnalysis = latestGateAnalysis[source]
         let options = DecodingOptions(
             language: "en",
             temperatureFallbackCount: 2,
             skipSpecialTokens: true,
             wordTimestamps: true,
             suppressBlank: true,
-            noSpeechThreshold: 0.3,
+            logProbThreshold: -1,
+            noSpeechThreshold: nil,
             concurrentWorkerCount: 1,
             chunkingStrategy: .vad
         )
-        let results = try await engine.transcribe(audioArray: window, decodeOptions: options)
-        let candidates = results.flatMap(\.segments).filter {
-            $0.noSpeechProb < 0.5 && !TranscriptSanitizer.clean($0.text).isEmpty
-        }.map {
-            TranscriptSegment(
-                source: source,
-                startOffset: windowStart + Double($0.start),
-                endOffset: windowStart + Double($0.end),
-                text: $0.text,
-                isFinal: forceFinal
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let results: [TranscriptionResult]
+        do {
+            results = try await engine.transcribe(audioArray: window, decodeOptions: options)
+        } catch {
+            pendingActivity[source] = true
+            throw error
+        }
+        let processingLatency = ProcessInfo.processInfo.systemUptime - startedAt
+        windows[source]?.trim(before: decodedThrough - 2)
+        var candidates: [TranscriptSegment] = []
+        for segment in results.flatMap(\.segments) {
+            let text = TranscriptSanitizer.clean(segment.text)
+            guard !text.isEmpty else { continue }
+            let classification = confidencePolicy.classify(
+                noSpeechProbability: segment.noSpeechProb,
+                averageLogProbability: segment.avgLogprob,
+                secondsSinceLastActivity: gateAnalysis?.secondsOfSilence(
+                    before: windowStart + Double(segment.start),
+                    latestAudioTime: latestAudioTime
+                ) ?? 0
             )
+            let diagnostics = SegmentDiagnostics(
+                source: source,
+                startOffset: windowStart + Double(segment.start),
+                endOffset: windowStart + Double(segment.end),
+                candidateText: text,
+                rms: diagnosticsEnabled
+                    ? rms(
+                        samples: window,
+                        startOffset: Double(segment.start),
+                        endOffset: Double(segment.end)
+                    )
+                    : 0,
+                noSpeechProbability: segment.noSpeechProb,
+                averageLogProbability: segment.avgLogprob,
+                processingLatency: processingLatency,
+                decision: classification.decision,
+                rejectionReason: classification.rejectionReason
+            )
+            if diagnosticsEnabled { diagnosticRecords.append(diagnostics) }
+            guard classification.decision != .rejected else { continue }
+            candidates.append(TranscriptSegment(
+                source: source,
+                startOffset: diagnostics.startOffset,
+                endOffset: diagnostics.endOffset,
+                text: text,
+                isFinal: forceFinal,
+                confidence: classification.confidence,
+                diagnostics: diagnosticsEnabled ? diagnostics : nil
+            ))
         }
         return stabilizer.update(
             source: source,
             candidates: candidates,
-            latestAudioTime: latestTimes[source] ?? 0,
+            latestAudioTime: latestAudioTime,
             forceFinal: forceFinal
         )
     }
 
-    private func trimToOverlap(source: AudioSource) {
-        windows[source]?.trim(keeping: 2)
+    private func waitForActiveDecode(source: AudioSource) async {
+        guard decodingSources.contains(source) else { return }
+        await withCheckedContinuation { continuation in
+            decodeWaiters[source, default: []].append(continuation)
+        }
+    }
+
+    private func finishDecode(source: AudioSource) {
+        decodingSources.remove(source)
+        let waiters = decodeWaiters.removeValue(forKey: source) ?? []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func rms(samples: [Float], startOffset: TimeInterval, endOffset: TimeInterval) -> Float {
+        let lowerBound = min(samples.count, max(0, Int(startOffset * Double(Self.sampleRate))))
+        let upperBound = min(samples.count, max(lowerBound, Int(endOffset * Double(Self.sampleRate))))
+        guard upperBound > lowerBound else { return 0 }
+        return AudioSignalMetrics(samples: Array(samples[lowerBound..<upperBound])).rms
     }
 }
 

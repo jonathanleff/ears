@@ -26,6 +26,8 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
     public var endOffset: TimeInterval
     public var text: String
     public var isFinal: Bool
+    public var confidence: TranscriptConfidence
+    public var diagnostics: SegmentDiagnostics?
 
     public init(
         id: UUID = UUID(),
@@ -33,7 +35,9 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
         startOffset: TimeInterval,
         endOffset: TimeInterval,
         text: String,
-        isFinal: Bool
+        isFinal: Bool,
+        confidence: TranscriptConfidence = .high,
+        diagnostics: SegmentDiagnostics? = nil
     ) {
         self.id = id
         self.source = source
@@ -41,6 +45,31 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
         self.endOffset = endOffset
         self.text = TranscriptSanitizer.clean(text)
         self.isFinal = isFinal
+        self.confidence = confidence
+        self.diagnostics = diagnostics
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case source
+        case startOffset
+        case endOffset
+        case text
+        case isFinal
+        case confidence
+        case diagnostics
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        source = try container.decode(AudioSource.self, forKey: .source)
+        startOffset = try container.decode(TimeInterval.self, forKey: .startOffset)
+        endOffset = try container.decode(TimeInterval.self, forKey: .endOffset)
+        text = TranscriptSanitizer.clean(try container.decode(String.self, forKey: .text))
+        isFinal = try container.decode(Bool.self, forKey: .isFinal)
+        confidence = try container.decodeIfPresent(TranscriptConfidence.self, forKey: .confidence) ?? .high
+        diagnostics = try container.decodeIfPresent(SegmentDiagnostics.self, forKey: .diagnostics)
     }
 }
 
