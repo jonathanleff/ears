@@ -1,0 +1,26 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Ears",
+    platforms: [.macOS(.v15)],
+    products: [
+        .library(name: "EarsCore", targets: ["EarsCore"]),
+        .executable(name: "Ears", targets: ["Ears"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/argmaxinc/WhisperKit.git", exact: "1.1.0"),
+    ],
+    targets: [
+        .target(name: "EarsCore"),
+        .executableTarget(
+            name: "Ears",
+            dependencies: [
+                "EarsCore",
+                .product(name: "WhisperKit", package: "WhisperKit"),
+            ],
+            swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]
+        ),
+        .testTarget(name: "EarsCoreTests", dependencies: ["EarsCore"]),
+    ]
+)
