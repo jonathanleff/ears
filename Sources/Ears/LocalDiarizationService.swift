@@ -24,6 +24,9 @@ actor LocalDiarizationService {
     private var liveRegistry = SpeakerIDRegistry()
     private var liveRanges: [DiarizationRange] = []
     private var nextAnalysisTime: TimeInterval?
+    private var isAnalyzingLiveWindow = false
+    private var analysisWaiters: [CheckedContinuation<Void, Never>] = []
+    private var sessionGeneration = 0
 
     init(backend: any SpeakerDiarizationBackend = FluidAudioDiarizationBackend()) {
         self.backend = backend
@@ -48,10 +51,17 @@ actor LocalDiarizationService {
             audioWindow.trim(keeping: Self.liveWindowDuration)
             return nil
         }
+        guard !isAnalyzingLiveWindow else {
+            audioWindow.trim(keeping: Self.liveWindowDuration)
+            return nil
+        }
 
         let snapshot = audioWindow.suffix(maxDuration: Self.liveWindowDuration)
         nextAnalysisTime = due + Self.liveCadence
         audioWindow.trim(keeping: Self.liveWindowDuration)
+        isAnalyzingLiveWindow = true
+        let generation = sessionGeneration
+        defer { finishLiveAnalysis() }
         let rawRanges = try await backend.diarize(samples: snapshot.samples).map { range in
             DiarizationRange(
                 speakerID: range.speakerID,
@@ -60,12 +70,14 @@ actor LocalDiarizationService {
                 qualityScore: range.qualityScore
             )
         }
+        guard generation == sessionGeneration else { return nil }
         let canonicalRanges = liveRegistry.canonicalize(rawRanges)
         mergeLiveRanges(canonicalRanges, replacingFrom: snapshot.startTime)
         return canonicalRanges
     }
 
     func finalize(systemAudioURL: URL) async throws -> [DiarizationRange] {
+        await waitForLiveAnalysis()
         let ranges = try await backend.diarize(fileURL: systemAudioURL)
         var finalRegistry = SpeakerIDRegistry()
         return finalRegistry.canonicalize(ranges)
@@ -92,10 +104,25 @@ actor LocalDiarizationService {
     }
 
     func reset() {
+        sessionGeneration += 1
         audioWindow.removeAll()
         liveRegistry = SpeakerIDRegistry()
         liveRanges.removeAll(keepingCapacity: false)
         nextAnalysisTime = nil
+    }
+
+    private func waitForLiveAnalysis() async {
+        guard isAnalyzingLiveWindow else { return }
+        await withCheckedContinuation { continuation in
+            analysisWaiters.append(continuation)
+        }
+    }
+
+    private func finishLiveAnalysis() {
+        isAnalyzingLiveWindow = false
+        let waiters = analysisWaiters
+        analysisWaiters.removeAll(keepingCapacity: false)
+        for waiter in waiters { waiter.resume() }
     }
 
     private func mergeLiveRanges(_ ranges: [DiarizationRange], replacingFrom cutoff: TimeInterval) {

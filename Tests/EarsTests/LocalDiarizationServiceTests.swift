@@ -57,6 +57,35 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
     }
 }
 
+private actor DiarizationConcurrencyProbe {
+    private(set) var active = 0
+    private(set) var maximum = 0
+
+    func begin() {
+        active += 1
+        maximum = max(maximum, active)
+    }
+
+    func end() {
+        active -= 1
+    }
+}
+
+private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
+    let probe = DiarizationConcurrencyProbe()
+
+    func prepareModels() async throws {}
+
+    func diarize(samples: [Float]) async throws -> [DiarizationRange] {
+        await probe.begin()
+        try await Task.sleep(for: .milliseconds(50))
+        await probe.end()
+        return []
+    }
+
+    func diarize(fileURL: URL) async throws -> [DiarizationRange] { [] }
+}
+
 // TS-55-10: Live diarization starts at ten seconds, advances every two seconds, and bounds audio memory.
 @Test func liveDiarizationUsesBoundedOverlappingWindows() async throws {
     let backend = FakeDiarizationBackend()
@@ -246,4 +275,19 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
 
     #expect(updated[0].speakerAssignment?.speakerID == "remote-1")
     #expect(updated[0].speakerAssignment?.isTentative == true)
+}
+
+// TS-55-24: Actor reentrancy never allows concurrent access to a model backend.
+@Test func liveModelInvocationsAreSerialized() async throws {
+    let backend = SlowDiarizationBackend()
+    let service = LocalDiarizationService(backend: backend)
+    let tenSeconds = Array(repeating: Float.zero, count: 10 * LocalDiarizationService.sampleRate)
+    let twoSeconds = Array(repeating: Float.zero, count: 2 * LocalDiarizationService.sampleRate)
+
+    async let first = service.ingest(samples: tenSeconds, at: 0)
+    try await Task.sleep(for: .milliseconds(5))
+    async let second = service.ingest(samples: twoSeconds, at: 10)
+    _ = try await (first, second)
+
+    #expect(await backend.probe.maximum == 1)
 }
