@@ -253,6 +253,10 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
             try Data("{}".utf8).write(to: url)
         }
     }
+    #expect(!FluidAudioDiarizationBackend.hasInstalledModels(in: root))
+    for path in requiredPaths where path.hasSuffix(".mlmodelc") {
+        try Data([0x01]).write(to: root.appendingPathComponent(path).appendingPathComponent("coremldata.bin"))
+    }
     #expect(FluidAudioDiarizationBackend.hasInstalledModels(in: root))
 }
 

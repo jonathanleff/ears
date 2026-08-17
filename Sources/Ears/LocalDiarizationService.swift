@@ -164,12 +164,12 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
 
     static func hasInstalledModels(in modelRoot: URL) -> Bool {
         let requiredPaths = [
-            "speaker-diarization/pyannote_segmentation.mlmodelc",
-            "speaker-diarization/wespeaker_v2.mlmodelc",
-            "FluidAudio/speaker-diarization/Segmentation.mlmodelc",
-            "FluidAudio/speaker-diarization/Embedding.mlmodelc",
-            "FluidAudio/speaker-diarization/PldaRho.mlmodelc",
-            "FluidAudio/speaker-diarization/FBank.mlmodelc",
+            "speaker-diarization/pyannote_segmentation.mlmodelc/coremldata.bin",
+            "speaker-diarization/wespeaker_v2.mlmodelc/coremldata.bin",
+            "FluidAudio/speaker-diarization/Segmentation.mlmodelc/coremldata.bin",
+            "FluidAudio/speaker-diarization/Embedding.mlmodelc/coremldata.bin",
+            "FluidAudio/speaker-diarization/PldaRho.mlmodelc/coremldata.bin",
+            "FluidAudio/speaker-diarization/FBank.mlmodelc/coremldata.bin",
             "FluidAudio/speaker-diarization/plda-parameters.json",
         ]
         return requiredPaths.allSatisfy { relativePath in
