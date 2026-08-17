@@ -117,6 +117,36 @@ import Testing
     #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
 }
 
+// TS-D3b: A crash during retention transfer cannot orphan sensitive audio in a hidden staging file.
+@Test func completedRecoveryCleanupReconcilesInterruptedDiarizationAudioTransfer() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let interrupted = TranscriptSession(status: .interrupted)
+    let urls = try await store.audioURLs(for: interrupted.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try await store.writeRecovery(RecoveryRecord(
+        session: interrupted,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .meaningful
+    ))
+    let stagingURL = root.appendingPathComponent(
+        "Sessions/.\(interrupted.id.uuidString).diarization-interrupted.caf"
+    )
+    try Data("system".utf8).write(to: stagingURL)
+    var completed = interrupted
+    completed.status = .ready
+    try await store.save(completed)
+
+    let recoveries = try await store.loadRecoveries(retainingSystemAudioForCompletedSessions: true)
+
+    #expect(recoveries.isEmpty)
+    #expect(try Data(contentsOf: await store.retainedSystemAudioURL(for: completed.id)) == Data("system".utf8))
+    #expect(!FileManager.default.fileExists(atPath: stagingURL.path))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
 // TS-D4: Deleting a saved session also removes its retained audio and diarization report.
 @Test func sessionDeletionRemovesDiarizationDebugArtifacts() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -133,10 +163,15 @@ import Testing
         ranges: [DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 1, qualityScore: 0.9)]
     )
     try await store.saveDiarizationDiagnostics(report, for: session.id)
+    let staleStagingURL = root.appendingPathComponent(
+        "Sessions/.\(session.id.uuidString).diarization-stale.caf"
+    )
+    try Data("stale system".utf8).write(to: staleStagingURL)
 
     try await store.deleteSessions(ids: [session.id])
 
     #expect(!FileManager.default.fileExists(atPath: await store.retainedSystemAudioURL(for: session.id).path))
+    #expect(!FileManager.default.fileExists(atPath: staleStagingURL.path))
     #expect(try await store.diarizationDiagnostics(for: session.id) == nil)
 }
 

@@ -239,21 +239,19 @@ public actor SessionStore {
         try prepareDirectories()
         let directory = recoveryURL.appendingPathComponent(id.uuidString, isDirectory: true)
         let systemAudioURL = directory.appendingPathComponent("system.caf")
-        guard FileManager.default.fileExists(atPath: systemAudioURL.path) else {
-            try removeRecovery(for: id)
-            return
-        }
         let destination = retainedSystemAudioURL(for: id)
-        let staging = sessionsURL.appendingPathComponent(".\(id.uuidString).diarization-\(UUID().uuidString).caf")
-        try FileManager.default.moveItem(at: systemAudioURL, to: staging)
-        do {
+        let staleStagingURLs = try diarizationStagingURLs(for: id)
+        if FileManager.default.fileExists(atPath: systemAudioURL.path) {
             try removeIfPresent(destination)
-            try FileManager.default.moveItem(at: staging, to: destination)
-            try removeRecovery(for: id)
-        } catch {
-            try? FileManager.default.moveItem(at: staging, to: systemAudioURL)
-            throw error
+            try FileManager.default.moveItem(at: systemAudioURL, to: destination)
+        } else if !FileManager.default.fileExists(atPath: destination.path),
+                  let interruptedTransfer = staleStagingURLs.first {
+            try FileManager.default.moveItem(at: interruptedTransfer, to: destination)
         }
+        for staleURL in staleStagingURLs {
+            try removeIfPresent(staleURL)
+        }
+        try removeRecovery(for: id)
     }
 
     public func deleteSessions(ids: Set<UUID>) throws {
@@ -264,6 +262,9 @@ public actor SessionStore {
             try removeIfPresent(diagnosticsURL(for: id))
             try removeIfPresent(diarizationDiagnosticsURL(for: id))
             try removeIfPresent(retainedSystemAudioURL(for: id))
+            for staleURL in try diarizationStagingURLs(for: id) {
+                try removeIfPresent(staleURL)
+            }
         }
     }
 
@@ -313,6 +314,14 @@ public actor SessionStore {
 
     private func diarizationDiagnosticsURL(for id: UUID) -> URL {
         sessionsURL.appendingPathComponent("\(id.uuidString).diarization.json")
+    }
+
+    private func diarizationStagingURLs(for id: UUID) throws -> [URL] {
+        guard FileManager.default.fileExists(atPath: sessionsURL.path) else { return [] }
+        let prefix = ".\(id.uuidString).diarization-"
+        return try FileManager.default.contentsOfDirectory(at: sessionsURL, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "caf" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
     private func removeIfPresent(_ url: URL) throws {
