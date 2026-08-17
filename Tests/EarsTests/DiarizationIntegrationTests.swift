@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import Ears
 
-// This intentionally downloads/loads the real Core ML models and is opt-in for local validation.
+// This intentionally installs, then offline-loads, the real Core ML models and is opt-in for local validation.
 @Test func realModelDiarizationDetectsTwoFixtureSpeakers() async throws {
     guard ProcessInfo.processInfo.environment["EARS_RUN_DIARIZATION_INTEGRATION"] == "1" else { return }
     let fixture = URL(fileURLWithPath: #filePath)
@@ -11,8 +11,10 @@ import Testing
         .appendingPathComponent("Fixtures/diarization-two-speakers.wav")
     #expect(FileManager.default.fileExists(atPath: fixture.path), "Run Scripts/generate-diarization-fixture.swift first.")
 
+    let installer = FluidAudioDiarizationBackend()
+    try await installer.prepareModels(allowDownload: true)
     let backend = FluidAudioDiarizationBackend()
-    try await backend.prepareModels(allowDownload: true)
+    try await backend.prepareModels(allowDownload: false)
     let audioFile = try AVAudioFile(forReading: fixture)
     let buffer = AVAudioPCMBuffer(
         pcmFormat: audioFile.processingFormat,

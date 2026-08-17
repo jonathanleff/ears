@@ -287,6 +287,12 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(FluidAudioDiarizationBackend.hasInstalledModels(in: root))
 }
 
+// TS-55-37: Runtime model loading uses the non-purging local path; only setup may repair downloads.
+@Test func runtimePreparationUsesNonPurgingOfflineLoad() {
+    #expect(FluidAudioDiarizationBackend.offlineLoadingStrategy(allowDownload: false) == .preserveLocalAssets)
+    #expect(FluidAudioDiarizationBackend.offlineLoadingStrategy(allowDownload: true) == .repairFromNetwork)
+}
+
 // TS-55-19: Whole-call assignments replace tentative live speaker grouping.
 @Test func authoritativeFinalPassReplacesTentativeLiveAssignments() async throws {
     let backend = FakeDiarizationBackend()

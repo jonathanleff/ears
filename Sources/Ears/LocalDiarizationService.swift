@@ -167,6 +167,11 @@ actor LocalDiarizationService {
 }
 
 final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
+    enum OfflineLoadingStrategy: Equatable {
+        case preserveLocalAssets
+        case repairFromNetwork
+    }
+
     private let liveManager = DiarizerManager()
     private let offlineManager = OfflineDiarizerManager()
     private let modelDirectory: URL
@@ -195,6 +200,10 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         }
     }
 
+    static func offlineLoadingStrategy(allowDownload: Bool) -> OfflineLoadingStrategy {
+        allowDownload ? .repairFromNetwork : .preserveLocalAssets
+    }
+
     func prepareModels(allowDownload: Bool) async throws {
         modelsPrepared = false
         ModelHub.offlineMode = !allowDownload
@@ -207,7 +216,16 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         }
         let models = try await DiarizerModels.downloadIfNeeded(to: modelDirectory)
         liveManager.initialize(models: models)
-        try await offlineManager.prepareModels(directory: modelDirectory)
+        switch Self.offlineLoadingStrategy(allowDownload: allowDownload) {
+        case .repairFromNetwork:
+            try await offlineManager.prepareModels(directory: modelDirectory)
+        case .preserveLocalAssets:
+            // OfflineDiarizerManager.prepareModels deletes the local repo when
+            // its first load fails. Runtime preparation must never mutate the
+            // setup-managed assets, so load and initialize them directly.
+            let offlineModels = try await OfflineDiarizerModels.load(from: modelDirectory)
+            offlineManager.initialize(models: offlineModels)
+        }
         modelsPrepared = true
     }
 

@@ -6,6 +6,7 @@ public enum SessionStoreError: LocalizedError, Equatable {
     case emptyTitle
     case emptySpeakerName
     case duplicateSpeakerName
+    case reservedSpeakerName
 
     public var errorDescription: String? {
         switch self {
@@ -13,6 +14,7 @@ public enum SessionStoreError: LocalizedError, Equatable {
         case .emptyTitle: "A session title cannot be empty."
         case .emptySpeakerName: "A speaker name cannot be empty."
         case .duplicateSpeakerName: "Speaker names must be unique within a session."
+        case .reservedSpeakerName: "Me is reserved for the microphone speaker."
         }
     }
 }
@@ -28,6 +30,11 @@ public actor SessionStore {
         self.baseURL = root
         self.sessionsURL = root.appendingPathComponent("Sessions", isDirectory: true)
         self.recoveryURL = root.appendingPathComponent("Recovery", isDirectory: true)
+    }
+
+    public nonisolated static func isReservedSpeakerName(_ name: String) -> Bool {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare("Me") == .orderedSame
     }
 
     public func prepareDirectories() throws {
@@ -124,6 +131,9 @@ public actor SessionStore {
     ) throws -> TranscriptSession {
         let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedName.isEmpty else { throw SessionStoreError.emptySpeakerName }
+        guard !Self.isReservedSpeakerName(cleanedName) else {
+            throw SessionStoreError.reservedSpeakerName
+        }
         guard var existing = try session(id: sessionID) else { throw SessionStoreError.sessionNotFound(sessionID) }
         let collides = existing.speakerNames.contains { key, value in
             key != speakerID && value.caseInsensitiveCompare(cleanedName) == .orderedSame

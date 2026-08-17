@@ -525,13 +525,17 @@ private struct RenameSpeakerSheet: View {
                 Text("Speaker names must be unique within this session.")
                     .font(.caption)
                     .foregroundStyle(.red)
+            } else if hasReservedName {
+                Text("Me is reserved for the microphone speaker.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                 Button("Save", action: save)
                     .buttonStyle(.borderedProminent)
-                    .disabled(cleanedName.isEmpty || hasCollision)
+                    .disabled(cleanedName.isEmpty || hasCollision || hasReservedName)
             }
         }
         .padding(20)
@@ -546,8 +550,12 @@ private struct RenameSpeakerSheet: View {
         request.otherNames.contains { $0.caseInsensitiveCompare(cleanedName) == .orderedSame }
     }
 
+    private var hasReservedName: Bool {
+        SessionStore.isReservedSpeakerName(cleanedName)
+    }
+
     private func save() {
-        guard !cleanedName.isEmpty, !hasCollision else { return }
+        guard !cleanedName.isEmpty, !hasCollision, !hasReservedName else { return }
         onSave(cleanedName)
         dismiss()
     }

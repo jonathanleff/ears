@@ -144,6 +144,9 @@ import Testing
     await #expect(throws: SessionStoreError.duplicateSpeakerName) {
         try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "bob")
     }
+    await #expect(throws: SessionStoreError.reservedSpeakerName) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "mE")
+    }
 }
 
 // TS-55-17: A rename atomically includes edits still pending in the ready-state editor.
