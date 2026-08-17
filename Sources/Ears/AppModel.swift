@@ -21,6 +21,11 @@ final class AppModel: ObservableObject {
             Task { await transcriber.setDiagnosticsEnabled(enabled) }
         }
     }
+    @Published var diarizationDebugAudioEnabled = UserDefaults.standard.bool(forKey: "EarsDiarizationDebugAudioEnabled") {
+        didSet {
+            UserDefaults.standard.set(diarizationDebugAudioEnabled, forKey: "EarsDiarizationDebugAudioEnabled")
+        }
+    }
     @Published private(set) var recoveryOperations = RecoveryOperationRegistry()
     @Published private(set) var isRenamingSpeaker = false
 
@@ -276,7 +281,14 @@ final class AppModel: ObservableObject {
                 session.title = generatedTitle(for: session)
                 try await store.save(session)
                 let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
-                try await store.removeRecovery(for: session.id)
+                let diarizationDiagnosticsWarning = await persistDiarizationDiagnosticsIfEnabled(
+                    diarization,
+                    for: session.id
+                )
+                try await store.completeRecovery(
+                    for: session.id,
+                    retainingSystemAudio: diarizationDebugAudioEnabled
+                )
                 activeRecovery = nil
                 currentSession = session
                 visibleSegments = segments
@@ -284,7 +296,7 @@ final class AppModel: ObservableObject {
                 try await refreshLibrary()
                 audioURLs = nil
                 state = .ready
-                statusMessage = [diarization.warning, diagnosticsWarning]
+                statusMessage = [diarization.warning, diagnosticsWarning, diarizationDiagnosticsWarning]
                     .compactMap { $0 }
                     .joined(separator: " ")
                 if statusMessage.isEmpty { statusMessage = "Review, edit, then insert" }
@@ -488,7 +500,10 @@ final class AppModel: ObservableObject {
             do {
                 if let existing = try await store.session(id: record.session.id) {
                     try await store.save(existing)
-                    try await store.removeRecovery(for: record.session.id)
+                    try await store.completeRecovery(
+                        for: record.session.id,
+                        retainingSystemAudio: diarizationDebugAudioEnabled
+                    )
                     try await refreshLibrary()
                     state = .ready
                     selectHistory(existing)
@@ -527,13 +542,25 @@ final class AppModel: ObservableObject {
                 session.title = generatedTitle(for: session)
                 try await store.save(session)
                 let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
-                try await store.removeRecovery(for: session.id)
+                let diarizationDiagnosticsWarning = await persistDiarizationDiagnosticsIfEnabled(
+                    diarization,
+                    for: session.id
+                )
+                try await store.completeRecovery(
+                    for: session.id,
+                    retainingSystemAudio: diarizationDebugAudioEnabled
+                )
                 currentSession = session
                 visibleSegments = segments
                 editedTranscript = session.userEdits ?? ""
                 try await refreshLibrary()
                 state = .ready
-                statusMessage = [diarizationPreparationWarning, diarization.warning, diagnosticsWarning]
+                statusMessage = [
+                    diarizationPreparationWarning,
+                    diarization.warning,
+                    diagnosticsWarning,
+                    diarizationDiagnosticsWarning,
+                ]
                     .compactMap { $0 }
                     .joined(separator: " ")
                 if statusMessage.isEmpty { statusMessage = "Recovered transcript ready for review" }
@@ -661,6 +688,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func persistDiarizationDiagnosticsIfEnabled(
+        _ finalization: DiarizationFinalization,
+        for sessionID: UUID
+    ) async -> String? {
+        guard diarizationDebugAudioEnabled else { return nil }
+        let report = DiarizationDiagnosticReport(
+            isAuthoritative: finalization.isAuthoritative,
+            warning: finalization.warning,
+            ranges: finalization.ranges
+        )
+        do {
+            try await store.saveDiarizationDiagnostics(report, for: sessionID)
+            return nil
+        } catch {
+            return "Transcript saved, but diarization diagnostics could not be written: \(error.localizedDescription)"
+        }
+    }
+
     private func permissionOrFailure(_ error: Error) -> AppSessionState {
         let message = error.localizedDescription
         if message.localizedCaseInsensitiveContains("permission") || message.localizedCaseInsensitiveContains("declined") {
@@ -710,7 +755,10 @@ final class AppModel: ObservableObject {
     private func refreshLibrary() async throws {
         history = try await store.loadSessions()
         let excludedIDs = activeRecovery.map { Set([$0.session.id]) } ?? []
-        recoveries = try await store.loadRecoveries(excluding: excludedIDs)
+        recoveries = try await store.loadRecoveries(
+            excluding: excludedIDs,
+            retainingSystemAudioForCompletedSessions: diarizationDebugAudioEnabled
+        )
     }
 
     private func generatedTitle(for session: TranscriptSession) -> String {

@@ -30,8 +30,17 @@ Acceptance criteria:
 - Offline elapsed time is less than the input duration (real-time factor below 1.0).
 - The 30–60 minute run keeps the live PCM buffer at or below 160,000 samples (10 seconds at 16 kHz), with no sustained RSS growth after model warm-up.
 - Final speaker assignments replace live tentative assignments, while microphone segments remain `Me`.
-- Simulated live and offline failures still produce and save a transcript without retaining successful-session recovery audio.
+- Simulated live and offline failures still produce and save a transcript. With debug retention disabled, no successful-session recovery audio remains.
+
+## Troubleshooting a real-call result
+
+Before reproducing a clustering problem, enable **Settings → Diagnostics → Retain system audio for diarization debugging**. This developer setting is off by default. After successful finalization, collect the matching files from `~/Library/Application Support/Ears/Sessions`:
+
+- `<session-id>.diarization.caf` — the 16 kHz system-audio channel used for whole-call diarization.
+- `<session-id>.diarization.json` — raw timestamped speaker ranges and quality scores, per-cluster summaries, whether the pass was authoritative, and any fallback warning.
+
+The microphone channel is never retained by this setting. If system audio is missing, Ears does not substitute microphone audio. Rerun the retained CAF through the gated integration harness or a focused FluidAudio diagnostic command, then compare its raw cluster IDs and ranges with the saved report before changing clustering thresholds. Delete the saved session when investigation is complete; session deletion removes both files.
 
 ## Privacy and limitations
 
-All inference runs locally through Apple Core ML. The model setup flow is the only network-backed step. Overlapping speech is not source-separated: Whisper produces one recognized text stream and Ears marks uncertain speaker assignments with `?` and a warning icon.
+All inference runs locally through Apple Core ML. The model setup flow is the only network-backed step. The optional developer retention setting stores potentially sensitive system audio locally until its session is deleted; it never uploads audio or retains the microphone channel. Overlapping speech is not source-separated: Whisper produces one recognized text stream and Ears marks uncertain speaker assignments with `?` and a warning icon.

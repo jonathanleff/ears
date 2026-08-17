@@ -590,10 +590,17 @@ private struct SettingsView: View {
             }
             Section("Diagnostics") {
                 Toggle("Save local transcription diagnostics", isOn: $model.diagnosticsEnabled)
-                Text("When enabled, Ears saves candidate text, confidence metrics, channel, and processing latency beside the session. Successful-session audio is still deleted.")
+                Text("When enabled, Ears saves candidate text, confidence metrics, channel, and processing latency beside the session. This setting does not retain audio.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text("~/Library/Application Support/Ears/Sessions/*.diagnostics.json")
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                Toggle("Retain system audio for diarization debugging", isOn: $model.diarizationDebugAudioEnabled)
+                Text("Developer setting. Retains the system-audio channel, which may contain sensitive speech from other call participants, until you delete the session. Microphone audio is still deleted. Nothing is uploaded.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("~/Library/Application Support/Ears/Sessions/*.diarization.caf\n~/Library/Application Support/Ears/Sessions/*.diarization.json")
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
             }

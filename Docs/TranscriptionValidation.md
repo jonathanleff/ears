@@ -12,7 +12,7 @@ Rejected candidates are omitted from the transcript. When local diagnostics are 
 
 ## Short smoke test
 
-Run this test with diagnostics enabled. Use a stopwatch or call recording timeline only for reference; do not retain test audio in Ears after successful finalization.
+Run this test with transcription diagnostics enabled and diarization debug audio retention disabled. Use a stopwatch or call recording timeline only for reference; do not retain test audio in Ears after successful finalization.
 
 1. Start Ears and confirm both meters rest near zero during digital silence.
 2. Speak normally into the microphone for one minute; confirm only **Me** responds and the text is retained.
@@ -35,7 +35,7 @@ After finalization, inspect `~/Library/Application Support/Ears/Sessions/<sessio
 | Incorrect source labels | |
 | Trailing-silence hallucinations | |
 
-Pass when silence and steady noise produce no finalized text, quiet speech remains understandable, both meters respond independently, no isolated phrase appears after trailing silence, and successful-session recovery audio is absent.
+Pass when silence and steady noise produce no finalized text, quiet speech remains understandable, both meters respond independently, no isolated phrase appears after trailing silence, and successful-session recovery audio is absent while debug retention is disabled.
 
 ## Endurance follow-up
 
