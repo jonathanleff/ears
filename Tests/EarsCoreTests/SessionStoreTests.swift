@@ -104,6 +104,48 @@ import Testing
     #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt").path))
 }
 
+// TS-55-8: Renaming a speaker updates every label while preserving transcript body edits.
+@Test func speakerRenamePersistsAcrossSessionWithoutDiscardingEdits() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let assignment = SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(source: .others, startOffset: 0, endOffset: 1, text: "Original", isFinal: true, speakerAssignment: assignment),
+            TranscriptSegment(source: .others, startOffset: 2, endOffset: 3, text: "Again", isFinal: true, speakerAssignment: assignment),
+        ],
+        userEdits: "[00:00] Speaker 1: Manually edited\n[00:02] Speaker 1?: Again"
+    )
+    try await store.save(session)
+
+    let renamed = try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "Jos\u{00E9}")
+
+    #expect(renamed.speakerNames["remote-1"] == "Jos\u{00E9}")
+    #expect(renamed.userEdits == "[00:00] Jos\u{00E9}: Manually edited\n[00:02] Jos\u{00E9}?: Again")
+    #expect(try await store.session(id: session.id)?.speakerNames["remote-1"] == "Jos\u{00E9}")
+    let text = try String(contentsOf: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt"), encoding: .utf8)
+    #expect(text.contains("Manually edited"))
+    #expect(text.contains("Jos\u{00E9}?:"))
+}
+
+// TS-55-9: Empty and colliding speaker names are rejected.
+@Test func speakerRenameValidatesNames() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready, speakerNames: ["remote-1": "Alice", "remote-2": "Bob"])
+    try await store.save(session)
+
+    await #expect(throws: SessionStoreError.emptySpeakerName) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "   ")
+    }
+    await #expect(throws: SessionStoreError.duplicateSpeakerName) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "bob")
+    }
+}
+
 @Test func mixedBulkDeletionRemovesOnlySelectedData() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }

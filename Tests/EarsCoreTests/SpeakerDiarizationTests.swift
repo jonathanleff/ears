@@ -1,0 +1,129 @@
+import Foundation
+import Testing
+@testable import EarsCore
+
+// TS-55-1: Model cluster IDs become stable anonymous IDs in order of first appearance.
+@Test func speakerIDsAreStableByFirstAppearance() {
+    var registry = SpeakerIDRegistry()
+
+    #expect(registry.canonicalID(for: "cluster-b") == "remote-1")
+    #expect(registry.canonicalID(for: "cluster-a") == "remote-2")
+    #expect(registry.canonicalID(for: "cluster-b") == "remote-1")
+}
+
+// TS-55-2: Word timestamps split a Whisper segment at authoritative speaker changes.
+@Test func diarizationAlignsWordsAndSplitsSpeakerTurns() {
+    let segment = TranscriptSegment(
+        source: .others,
+        startOffset: 0,
+        endOffset: 2,
+        text: "Hello there",
+        isFinal: true,
+        words: [
+            TranscriptWord(text: "Hello", startOffset: 0, endOffset: 0.9, probability: 0.95),
+            TranscriptWord(text: " there", startOffset: 1.1, endOffset: 2, probability: 0.94),
+        ]
+    )
+    let ranges = [
+        DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 1, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-2", startOffset: 1, endOffset: 2, qualityScore: 0.85),
+    ]
+
+    let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: false)
+
+    #expect(aligned.count == 2)
+    #expect(aligned.map(\.text) == ["Hello", "there"])
+    #expect(aligned.map(\.speakerAssignment?.speakerID) == ["remote-1", "remote-2"])
+    #expect(aligned.allSatisfy { $0.speakerAssignment?.confidence == .high })
+    #expect(TranscriptFormatter.format(aligned) == "[00:00] Speaker 1: Hello\n[00:01] Speaker 2: there")
+}
+
+// TS-55-3: Competing speakers are retained as a visibly uncertain assignment.
+@Test func overlappingSpeakerAssignmentIsLowConfidence() {
+    let segment = TranscriptSegment(
+        source: .others,
+        startOffset: 0,
+        endOffset: 1,
+        text: "Right",
+        isFinal: true,
+        words: [TranscriptWord(text: "Right", startOffset: 0, endOffset: 1, probability: 0.9)]
+    )
+    let ranges = [
+        DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 0.8, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-2", startOffset: 0.2, endOffset: 1, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: false)
+
+    #expect(aligned[0].speakerAssignment?.confidence == .low)
+    #expect(aligned[0].speakerAssignment?.isOverlapping == true)
+    #expect(TranscriptFormatter.format(aligned).contains("Speaker 1?:"))
+}
+
+// TS-55-4: A short uncovered interjection inherits only an agreeing nearby speaker.
+@Test func uncoveredInterjectionBridgesAgreeingSpeakerTurns() {
+    let segment = TranscriptSegment(
+        source: .others,
+        startOffset: 0,
+        endOffset: 2.4,
+        text: "Start yep continue",
+        isFinal: true,
+        words: [
+            TranscriptWord(text: "Start", startOffset: 0, endOffset: 0.8, probability: 0.9),
+            TranscriptWord(text: " yep", startOffset: 0.9, endOffset: 1.1, probability: 0.9),
+            TranscriptWord(text: " continue", startOffset: 1.2, endOffset: 2.4, probability: 0.9),
+        ]
+    )
+    let ranges = [
+        DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 0.85, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-1", startOffset: 1.15, endOffset: 2.4, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: false)
+
+    #expect(aligned.count == 3)
+    #expect(aligned[1].speakerAssignment?.speakerID == "remote-1")
+    #expect(aligned[1].speakerAssignment?.confidence == .low)
+}
+
+// TS-55-5: The microphone channel is never relabeled by remote diarization.
+@Test func microphoneSegmentsRemainMe() {
+    let segment = TranscriptSegment(
+        source: .me,
+        startOffset: 0,
+        endOffset: 1,
+        text: "Mine",
+        isFinal: true,
+        words: [TranscriptWord(text: "Mine", startOffset: 0, endOffset: 1, probability: 1)]
+    )
+    let ranges = [DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 1, qualityScore: 1)]
+
+    let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: false)
+
+    #expect(aligned == [segment])
+    #expect(TranscriptFormatter.format(aligned) == "[00:00] Me: Mine")
+}
+
+// TS-55-6: Older JSON remains readable without a migration rewrite.
+@Test func legacySegmentsAndSessionsDecodeWithoutDiarizationMetadata() throws {
+    let data = #"{"id":"00000000-0000-0000-0000-000000000001","startedAt":0,"status":"ready","segments":[{"id":"00000000-0000-0000-0000-000000000002","source":"others","startOffset":0,"endOffset":1,"text":"Legacy","isFinal":true}]}"#.data(using: .utf8)!
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+
+    let session = try decoder.decode(TranscriptSession.self, from: data)
+
+    #expect(session.speakerNames.isEmpty)
+    #expect(session.segments[0].words.isEmpty)
+    #expect(session.segments[0].speakerAssignment == nil)
+    #expect(TranscriptFormatter.format(session.segments) == "[00:00] Others: Legacy")
+}
+
+// TS-55-7: Tentative assignments are explicit even when model confidence is strong.
+@Test func liveAssignmentsRemainTentative() {
+    let segment = TranscriptSegment(source: .others, startOffset: 0, endOffset: 1, text: "Live", isFinal: false)
+    let ranges = [DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 1, qualityScore: 1)]
+
+    let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: true)
+
+    #expect(aligned[0].speakerAssignment?.isTentative == true)
+}

@@ -19,6 +19,44 @@ public enum SessionStatus: String, Codable, Sendable {
     case failed
 }
 
+public struct TranscriptWord: Codable, Hashable, Sendable {
+    public var text: String
+    public var startOffset: TimeInterval
+    public var endOffset: TimeInterval
+    public var probability: Float
+
+    public init(text: String, startOffset: TimeInterval, endOffset: TimeInterval, probability: Float) {
+        self.text = text
+        self.startOffset = startOffset
+        self.endOffset = endOffset
+        self.probability = probability
+    }
+}
+
+public enum SpeakerAssignmentConfidence: String, Codable, Hashable, Sendable {
+    case high
+    case low
+}
+
+public struct SpeakerAssignment: Codable, Hashable, Sendable {
+    public var speakerID: String?
+    public var confidence: SpeakerAssignmentConfidence
+    public var isOverlapping: Bool
+    public var isTentative: Bool
+
+    public init(
+        speakerID: String?,
+        confidence: SpeakerAssignmentConfidence,
+        isOverlapping: Bool = false,
+        isTentative: Bool = false
+    ) {
+        self.speakerID = speakerID
+        self.confidence = confidence
+        self.isOverlapping = isOverlapping
+        self.isTentative = isTentative
+    }
+}
+
 public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var source: AudioSource
@@ -28,6 +66,8 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
     public var isFinal: Bool
     public var confidence: TranscriptConfidence
     public var diagnostics: SegmentDiagnostics?
+    public var words: [TranscriptWord]
+    public var speakerAssignment: SpeakerAssignment?
 
     public init(
         id: UUID = UUID(),
@@ -37,7 +77,9 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
         text: String,
         isFinal: Bool,
         confidence: TranscriptConfidence = .high,
-        diagnostics: SegmentDiagnostics? = nil
+        diagnostics: SegmentDiagnostics? = nil,
+        words: [TranscriptWord] = [],
+        speakerAssignment: SpeakerAssignment? = nil
     ) {
         self.id = id
         self.source = source
@@ -47,6 +89,8 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
         self.isFinal = isFinal
         self.confidence = confidence
         self.diagnostics = diagnostics
+        self.words = words
+        self.speakerAssignment = speakerAssignment
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -58,6 +102,8 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
         case isFinal
         case confidence
         case diagnostics
+        case words
+        case speakerAssignment
     }
 
     public init(from decoder: Decoder) throws {
@@ -70,6 +116,8 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
         isFinal = try container.decode(Bool.self, forKey: .isFinal)
         confidence = try container.decodeIfPresent(TranscriptConfidence.self, forKey: .confidence) ?? .high
         diagnostics = try container.decodeIfPresent(SegmentDiagnostics.self, forKey: .diagnostics)
+        words = try container.decodeIfPresent([TranscriptWord].self, forKey: .words) ?? []
+        speakerAssignment = try container.decodeIfPresent(SpeakerAssignment.self, forKey: .speakerAssignment)
     }
 }
 
@@ -81,6 +129,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
     public var status: SessionStatus
     public var segments: [TranscriptSegment]
     public var userEdits: String?
+    public var speakerNames: [String: String]
 
     public init(
         id: UUID = UUID(),
@@ -89,7 +138,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         endedAt: Date? = nil,
         status: SessionStatus,
         segments: [TranscriptSegment] = [],
-        userEdits: String? = nil
+        userEdits: String? = nil,
+        speakerNames: [String: String] = [:]
     ) {
         self.id = id
         self.title = title
@@ -98,6 +148,30 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         self.status = status
         self.segments = segments
         self.userEdits = userEdits
+        self.speakerNames = speakerNames
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case startedAt
+        case endedAt
+        case status
+        case segments
+        case userEdits
+        case speakerNames
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        startedAt = try container.decode(Date.self, forKey: .startedAt)
+        endedAt = try container.decodeIfPresent(Date.self, forKey: .endedAt)
+        status = try container.decode(SessionStatus.self, forKey: .status)
+        segments = try container.decodeIfPresent([TranscriptSegment].self, forKey: .segments) ?? []
+        userEdits = try container.decodeIfPresent(String.self, forKey: .userEdits)
+        speakerNames = try container.decodeIfPresent([String: String].self, forKey: .speakerNames) ?? [:]
     }
 }
 

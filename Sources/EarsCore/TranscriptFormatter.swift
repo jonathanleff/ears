@@ -49,7 +49,7 @@ public enum TranscriptFormatter {
         return String(format: "%02d:%02d", minutes, remainingSeconds)
     }
 
-    public static func format(_ segments: [TranscriptSegment]) -> String {
+    public static func format(_ segments: [TranscriptSegment], speakerNames: [String: String] = [:]) -> String {
         segments
             .sorted { lhs, rhs in
                 if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
@@ -58,9 +58,41 @@ public enum TranscriptFormatter {
             .compactMap { segment in
                 let text = TranscriptSanitizer.clean(segment.text)
                 guard !text.isEmpty else { return nil }
-                return "[\(timestamp(segment.startOffset))] \(segment.source.displayName): \(text)"
+                return "[\(timestamp(segment.startOffset))] \(displayName(for: segment, speakerNames: speakerNames)): \(text)"
             }
             .joined(separator: "\n")
+    }
+
+    public static func format(_ session: TranscriptSession) -> String {
+        format(session.segments, speakerNames: session.speakerNames)
+    }
+
+    public static func displayName(for segment: TranscriptSegment, speakerNames: [String: String] = [:]) -> String {
+        guard segment.source == .others, let assignment = segment.speakerAssignment else {
+            return segment.source.displayName
+        }
+        let baseName = assignment.speakerID.map { speakerNames[$0] ?? defaultSpeakerName(for: $0) } ?? "Others"
+        return assignment.confidence == .low ? "\(baseName)?" : baseName
+    }
+
+    public static func defaultSpeakerName(for speakerID: String) -> String {
+        if speakerID.hasPrefix("remote-"), let number = Int(speakerID.dropFirst("remote-".count)) {
+            return "Speaker \(number)"
+        }
+        return "Speaker"
+    }
+
+    public static func replacingSpeakerName(in transcript: String, oldName: String, newName: String) -> String {
+        let escapedName = NSRegularExpression.escapedPattern(for: oldName)
+        let pattern = "(?m)^(\\[[0-9:]+\\]\\s+)\(escapedName)(\\??:)"
+        guard let expression = try? NSRegularExpression(pattern: pattern) else { return transcript }
+        let range = NSRange(transcript.startIndex..., in: transcript)
+        let replacementName = NSRegularExpression.escapedTemplate(for: newName)
+        return expression.stringByReplacingMatches(
+            in: transcript,
+            range: range,
+            withTemplate: "$1\(replacementName)$2"
+        )
     }
 }
 

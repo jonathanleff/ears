@@ -4,11 +4,15 @@ import Foundation
 public enum SessionStoreError: LocalizedError, Equatable {
     case sessionNotFound(UUID)
     case emptyTitle
+    case emptySpeakerName
+    case duplicateSpeakerName
 
     public var errorDescription: String? {
         switch self {
         case let .sessionNotFound(id): "Session \(id.uuidString) was not found."
         case .emptyTitle: "A session title cannot be empty."
+        case .emptySpeakerName: "A speaker name cannot be empty."
+        case .duplicateSpeakerName: "Speaker names must be unique within a session."
         }
     }
 }
@@ -95,6 +99,28 @@ public actor SessionStore {
     public func updateTranscript(id: UUID, userEdits: String) throws -> TranscriptSession {
         guard var existing = try session(id: id) else { throw SessionStoreError.sessionNotFound(id) }
         existing.userEdits = userEdits
+        try save(existing)
+        return existing
+    }
+
+    @discardableResult
+    public func renameSpeaker(sessionID: UUID, speakerID: String, to name: String) throws -> TranscriptSession {
+        let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedName.isEmpty else { throw SessionStoreError.emptySpeakerName }
+        guard var existing = try session(id: sessionID) else { throw SessionStoreError.sessionNotFound(sessionID) }
+        let collides = existing.speakerNames.contains { key, value in
+            key != speakerID && value.caseInsensitiveCompare(cleanedName) == .orderedSame
+        }
+        guard !collides else { throw SessionStoreError.duplicateSpeakerName }
+
+        let oldName = existing.speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
+        let currentTranscript = existing.userEdits ?? TranscriptFormatter.format(existing)
+        existing.speakerNames[speakerID] = cleanedName
+        existing.userEdits = TranscriptFormatter.replacingSpeakerName(
+            in: currentTranscript,
+            oldName: oldName,
+            newName: cleanedName
+        )
         try save(existing)
         return existing
     }
