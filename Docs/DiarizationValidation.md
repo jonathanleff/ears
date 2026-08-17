@@ -19,7 +19,7 @@ Record one row for each release candidate. Use Activity Monitor or `/usr/bin/tim
 
 | Date/build | Machine / RAM | macOS | Model bytes on disk | Live P95 (10 s window) | Offline audio duration | Offline elapsed | Real-time factor | Peak RSS delta | 30–60 min peak buffered samples | Result |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| 2026-08-17 / `feature/tsk-55-diarization` | Apple M4 Max / 128 GB | 26.3.1 (25D771280a) | 35,764,511 bytes local; published download ≈129 MB | 0.032 s warmed; 2.868 s cold | 22.207 s | 0.229 s | 0.010 | ≈150,110,208 bytes (143.2 MiB) | 160,000 samples in 30 min deterministic service run | Pass |
+| 2026-08-17 / `a183f2c` | Apple M4 Max / 128 GB | 26.3.1 (25D771280a) | 35,764,511 bytes local; published download ≈129 MB | 0.037 s warmed; 2.868 s cold | 22.207 s | 0.261 s | 0.012 | ≈150,110,208 bytes (143.2 MiB) | 160,000 samples in 30 min deterministic service run | Pass |
 
 The RSS delta subtracts `/usr/bin/time -l` peak RSS for a small baseline Swift test (119,652,352 bytes) from the gated integration run (269,762,560 bytes). It is an approximate process-level delta, not a Core ML allocation trace. The model-size value sums file lengths in both Ears-managed FluidAudio cache directories after compilation; sparse/compiled local storage is smaller than the published repository download estimate. The live percentile excludes one explicitly recorded cold Core ML invocation, as a 30–60 minute P95 does; the cold value remains documented above.
 
