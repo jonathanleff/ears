@@ -14,6 +14,74 @@ public struct DiarizationRange: Codable, Hashable, Sendable {
     }
 }
 
+public struct DiarizationSpeakerSummary: Codable, Hashable, Sendable {
+    public var speakerID: String
+    public var rangeCount: Int
+    public var totalDuration: TimeInterval
+    public var firstOffset: TimeInterval
+    public var lastOffset: TimeInterval
+    public var averageQuality: Float
+
+    public init(
+        speakerID: String,
+        rangeCount: Int,
+        totalDuration: TimeInterval,
+        firstOffset: TimeInterval,
+        lastOffset: TimeInterval,
+        averageQuality: Float
+    ) {
+        self.speakerID = speakerID
+        self.rangeCount = rangeCount
+        self.totalDuration = totalDuration
+        self.firstOffset = firstOffset
+        self.lastOffset = lastOffset
+        self.averageQuality = averageQuality
+    }
+}
+
+public struct DiarizationDiagnosticReport: Codable, Hashable, Sendable {
+    public var isAuthoritative: Bool
+    public var warning: String?
+    public var ranges: [DiarizationRange]
+    public var speakers: [DiarizationSpeakerSummary]
+
+    public init(isAuthoritative: Bool, warning: String?, ranges: [DiarizationRange]) {
+        self.isAuthoritative = isAuthoritative
+        self.warning = warning
+        self.ranges = ranges
+        self.speakers = Self.summarize(ranges)
+    }
+
+    private static func summarize(_ ranges: [DiarizationRange]) -> [DiarizationSpeakerSummary] {
+        let orderedIDs = ranges
+            .sorted { lhs, rhs in
+                if lhs.startOffset == rhs.startOffset { return lhs.speakerID < rhs.speakerID }
+                return lhs.startOffset < rhs.startOffset
+            }
+            .reduce(into: [String]()) { ids, range in
+                if !ids.contains(range.speakerID) { ids.append(range.speakerID) }
+            }
+        return orderedIDs.compactMap { speakerID in
+            let speakerRanges = ranges.filter { $0.speakerID == speakerID }
+            guard let firstOffset = speakerRanges.map(\.startOffset).min(),
+                  let lastOffset = speakerRanges.map(\.endOffset).max() else { return nil }
+            let durations = speakerRanges.map { max(0, $0.endOffset - $0.startOffset) }
+            let totalDuration = durations.reduce(0, +)
+            let weightedQuality = zip(speakerRanges, durations).reduce(0.0) { result, pair in
+                result + Double(pair.0.qualityScore) * pair.1
+            }
+            return DiarizationSpeakerSummary(
+                speakerID: speakerID,
+                rangeCount: speakerRanges.count,
+                totalDuration: totalDuration,
+                firstOffset: firstOffset,
+                lastOffset: lastOffset,
+                averageQuality: totalDuration > 0 ? Float(weightedQuality / totalDuration) : 0
+            )
+        }
+    }
+}
+
 public struct SpeakerIDRegistry: Sendable {
     private var canonicalIDs: [String: String] = [:]
 

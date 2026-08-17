@@ -42,6 +42,104 @@ import Testing
     #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
 }
 
+// TS-D1: Successful finalization keeps deleting both recovery channels when debug retention is disabled.
+@Test func successfulRecoveryDeletesAllAudioWhenDiarizationDebugRetentionIsDisabled() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready)
+    let urls = try await store.audioURLs(for: session.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try Data("system".utf8).write(to: urls.system)
+
+    try await store.completeRecovery(for: session.id, retainingSystemAudio: false)
+
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+    #expect(!FileManager.default.fileExists(atPath: await store.retainedSystemAudioURL(for: session.id).path))
+}
+
+// TS-D2: Debug retention moves only the remote/system channel out of Recovery.
+@Test func successfulRecoveryRetainsOnlySystemAudioWhenDiarizationDebugRetentionIsEnabled() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready)
+    let urls = try await store.audioURLs(for: session.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try Data("system".utf8).write(to: urls.system)
+
+    try await store.completeRecovery(for: session.id, retainingSystemAudio: true)
+
+    let retainedURL = await store.retainedSystemAudioURL(for: session.id)
+    #expect(try Data(contentsOf: retainedURL) == Data("system".utf8))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+    #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Sessions/\(session.id.uuidString).microphone.caf").path))
+}
+
+// TS-D2b: Missing system audio never causes the microphone channel to be retained as a substitute.
+@Test func diarizationDebugRetentionNeverSubstitutesMicrophoneAudio() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready)
+    let urls = try await store.audioURLs(for: session.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+
+    try await store.completeRecovery(for: session.id, retainingSystemAudio: true)
+
+    #expect(!FileManager.default.fileExists(atPath: await store.retainedSystemAudioURL(for: session.id).path))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+// TS-D3: Startup cleanup of an already-saved session honors the debug retention setting.
+@Test func completedRecoveryCleanupHonorsDiarizationDebugRetention() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let interrupted = TranscriptSession(status: .interrupted)
+    let urls = try await store.audioURLs(for: interrupted.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try Data("system".utf8).write(to: urls.system)
+    try await store.writeRecovery(RecoveryRecord(
+        session: interrupted,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .meaningful
+    ))
+    var completed = interrupted
+    completed.status = .ready
+    try await store.save(completed)
+
+    let recoveries = try await store.loadRecoveries(retainingSystemAudioForCompletedSessions: true)
+
+    #expect(recoveries.isEmpty)
+    #expect(try Data(contentsOf: await store.retainedSystemAudioURL(for: completed.id)) == Data("system".utf8))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+// TS-D4: Deleting a saved session also removes its retained audio and diarization report.
+@Test func sessionDeletionRemovesDiarizationDebugArtifacts() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready)
+    try await store.save(session)
+    let urls = try await store.audioURLs(for: session.id)
+    try Data("system".utf8).write(to: urls.system)
+    try await store.completeRecovery(for: session.id, retainingSystemAudio: true)
+    let report = DiarizationDiagnosticReport(
+        isAuthoritative: true,
+        warning: nil,
+        ranges: [DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 1, qualityScore: 0.9)]
+    )
+    try await store.saveDiarizationDiagnostics(report, for: session.id)
+
+    try await store.deleteSessions(ids: [session.id])
+
+    #expect(!FileManager.default.fileExists(atPath: await store.retainedSystemAudioURL(for: session.id).path))
+    #expect(try await store.diarizationDiagnostics(for: session.id) == nil)
+}
+
 @Test func legacyModelsDecodeWithoutTitlesOrRecoveryMetadata() throws {
     let sessionJSON = #"{"id":"00000000-0000-0000-0000-000000000001","startedAt":0,"status":"ready","segments":[]}"#.data(using: .utf8)!
     let recoveryJSON = #"{"session":{"id":"00000000-0000-0000-0000-000000000001","startedAt":0,"status":"interrupted","segments":[]},"microphoneAudioPath":"/tmp/mic.caf","systemAudioPath":"/tmp/system.caf","updatedAt":100}"#.data(using: .utf8)!

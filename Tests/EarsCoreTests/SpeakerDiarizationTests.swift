@@ -11,6 +11,32 @@ import Testing
     #expect(registry.canonicalID(for: "cluster-b") == "remote-1")
 }
 
+// TS-D5: The debug report preserves raw ranges and summarizes clusters in first-appearance order.
+@Test func diarizationDiagnosticReportSummarizesObservedClusters() throws {
+    let report = DiarizationDiagnosticReport(
+        isAuthoritative: false,
+        warning: "Offline diarization failed.",
+        ranges: [
+            DiarizationRange(speakerID: "remote-2", startOffset: 1, endOffset: 3, qualityScore: 0.8),
+            DiarizationRange(speakerID: "remote-1", startOffset: 4, endOffset: 5, qualityScore: 0.6),
+            DiarizationRange(speakerID: "remote-2", startOffset: 6, endOffset: 7, qualityScore: 1),
+        ]
+    )
+
+    #expect(report.isAuthoritative == false)
+    #expect(report.warning == "Offline diarization failed.")
+    #expect(report.ranges.count == 3)
+    #expect(report.speakers.map(\.speakerID) == ["remote-2", "remote-1"])
+    #expect(report.speakers[0].rangeCount == 2)
+    #expect(report.speakers[0].totalDuration == 3)
+    #expect(report.speakers[0].firstOffset == 1)
+    #expect(report.speakers[0].lastOffset == 7)
+    #expect(abs(report.speakers[0].averageQuality - (2.6 / 3)) < 0.0001)
+
+    let encoded = try JSONEncoder().encode(report)
+    #expect(try JSONDecoder().decode(DiarizationDiagnosticReport.self, from: encoded) == report)
+}
+
 // TS-55-2: Word timestamps split a Whisper segment at authoritative speaker changes.
 @Test func diarizationAlignsWordsAndSplitsSpeakerTurns() {
     let segment = TranscriptSegment(

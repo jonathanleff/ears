@@ -104,6 +104,21 @@ public actor SessionStore {
         return try decoder.decode([SegmentDiagnostics].self, from: Data(contentsOf: url))
     }
 
+    public func saveDiarizationDiagnostics(_ report: DiarizationDiagnosticReport, for id: UUID) throws {
+        try prepareDirectories()
+        try atomicWrite(report, to: diarizationDiagnosticsURL(for: id))
+    }
+
+    public func diarizationDiagnostics(for id: UUID) throws -> DiarizationDiagnosticReport? {
+        let url = diarizationDiagnosticsURL(for: id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try JSONDecoder().decode(DiarizationDiagnosticReport.self, from: Data(contentsOf: url))
+    }
+
+    public func retainedSystemAudioURL(for id: UUID) -> URL {
+        sessionsURL.appendingPathComponent("\(id.uuidString).diarization.caf")
+    }
+
     @discardableResult
     public func renameSession(id: UUID, title: String) throws -> TranscriptSession {
         let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -155,7 +170,11 @@ public actor SessionStore {
     public func loadSessions() throws -> [TranscriptSession] {
         try prepareDirectories()
         let urls = try FileManager.default.contentsOfDirectory(at: sessionsURL, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "json" && !$0.lastPathComponent.hasSuffix(".diagnostics.json") }
+            .filter {
+                $0.pathExtension == "json"
+                    && !$0.lastPathComponent.hasSuffix(".diagnostics.json")
+                    && !$0.lastPathComponent.hasSuffix(".diarization.json")
+            }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         let decoded = urls.compactMap { try? decoder.decode(TranscriptSession.self, from: Data(contentsOf: $0)) }
@@ -166,7 +185,11 @@ public actor SessionStore {
             .sorted { $0.startedAt > $1.startedAt }
     }
 
-    public func loadRecoveries(now: Date = Date(), excluding excludedIDs: Set<UUID> = []) throws -> [RecoveryRecord] {
+    public func loadRecoveries(
+        now: Date = Date(),
+        excluding excludedIDs: Set<UUID> = [],
+        retainingSystemAudioForCompletedSessions: Bool = false
+    ) throws -> [RecoveryRecord] {
         try prepareDirectories()
         try purgeExpiredRecoveries(now: now, excluding: excludedIDs)
         let completedSessions = Dictionary(try loadSessions().map { ($0.id, $0) }, uniquingKeysWith: { lhs, _ in lhs })
@@ -180,7 +203,10 @@ public actor SessionStore {
                 guard !excludedIDs.contains(record.session.id) else { continue }
                 if let completedSession = completedSessions[record.session.id] {
                     try save(completedSession)
-                    try removeRecovery(for: record.session.id)
+                    try completeRecovery(
+                        for: record.session.id,
+                        retainingSystemAudio: retainingSystemAudioForCompletedSessions
+                    )
                     continue
                 }
                 if record.audioActivityState == .empty {
@@ -205,12 +231,39 @@ public actor SessionStore {
         }
     }
 
+    public func completeRecovery(for id: UUID, retainingSystemAudio: Bool) throws {
+        guard retainingSystemAudio else {
+            try removeRecovery(for: id)
+            return
+        }
+        try prepareDirectories()
+        let directory = recoveryURL.appendingPathComponent(id.uuidString, isDirectory: true)
+        let systemAudioURL = directory.appendingPathComponent("system.caf")
+        guard FileManager.default.fileExists(atPath: systemAudioURL.path) else {
+            try removeRecovery(for: id)
+            return
+        }
+        let destination = retainedSystemAudioURL(for: id)
+        let staging = sessionsURL.appendingPathComponent(".\(id.uuidString).diarization-\(UUID().uuidString).caf")
+        try FileManager.default.moveItem(at: systemAudioURL, to: staging)
+        do {
+            try removeIfPresent(destination)
+            try FileManager.default.moveItem(at: staging, to: destination)
+            try removeRecovery(for: id)
+        } catch {
+            try? FileManager.default.moveItem(at: staging, to: systemAudioURL)
+            throw error
+        }
+    }
+
     public func deleteSessions(ids: Set<UUID>) throws {
         for id in ids {
             let stem = id.uuidString
             try removeIfPresent(sessionsURL.appendingPathComponent("\(stem).json"))
             try removeIfPresent(sessionsURL.appendingPathComponent("\(stem).txt"))
             try removeIfPresent(diagnosticsURL(for: id))
+            try removeIfPresent(diarizationDiagnosticsURL(for: id))
+            try removeIfPresent(retainedSystemAudioURL(for: id))
         }
     }
 
@@ -256,6 +309,10 @@ public actor SessionStore {
 
     private func diagnosticsURL(for id: UUID) -> URL {
         sessionsURL.appendingPathComponent("\(id.uuidString).diagnostics.json")
+    }
+
+    private func diarizationDiagnosticsURL(for id: UUID) -> URL {
+        sessionsURL.appendingPathComponent("\(id.uuidString).diarization.json")
     }
 
     private func removeIfPresent(_ url: URL) throws {
