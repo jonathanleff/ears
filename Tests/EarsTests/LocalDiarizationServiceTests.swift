@@ -407,6 +407,21 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(await backend.probe.maximum == 1)
 }
 
+// TS-55-38: Multiple operations queued behind live work reacquire the backend one at a time.
+@Test func queuedBackendWaitersRemainSerialized() async throws {
+    let backend = SlowDiarizationBackend()
+    let service = LocalDiarizationService(backend: backend)
+    let tenSeconds = Array(repeating: Float.zero, count: 10 * LocalDiarizationService.sampleRate)
+
+    async let live = service.ingest(samples: tenSeconds, at: 0)
+    try await Task.sleep(for: .milliseconds(5))
+    async let preparation: Void = service.prepareModels(allowDownload: false)
+    async let final = service.finalize(systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf"))
+    _ = try await (live, preparation, final)
+
+    #expect(await backend.probe.maximum == 1)
+}
+
 // TS-55-31: Completing an old rename cannot replace a newer history selection.
 @Test @MainActor func speakerRenameOnlyRefreshesItsStillVisibleSession() {
     let renamedID = UUID()
@@ -433,4 +448,10 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
 @Test @MainActor func speakerRenameTemporarilyLocksTranscriptInteraction() {
     #expect(AppModel.allowsTranscriptInteraction(isRenamingSpeaker: false))
     #expect(!AppModel.allowsTranscriptInteraction(isRenamingSpeaker: true))
+}
+
+// TS-55-39: Copy/insert cannot export stale prefixes during an atomic rename.
+@Test @MainActor func speakerRenameTemporarilyLocksTranscriptExport() {
+    #expect(AppModel.allowsTranscriptExport(isReady: true, hasText: true, isRenamingSpeaker: false))
+    #expect(!AppModel.allowsTranscriptExport(isReady: true, hasText: true, isRenamingSpeaker: true))
 }

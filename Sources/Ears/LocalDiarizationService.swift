@@ -143,9 +143,10 @@ actor LocalDiarizationService {
     }
 
     private func waitForLiveAnalysis() async {
-        guard isAnalyzingLiveWindow else { return }
-        await withCheckedContinuation { continuation in
-            analysisWaiters.append(continuation)
+        while isAnalyzingLiveWindow {
+            await withCheckedContinuation { continuation in
+                analysisWaiters.append(continuation)
+            }
         }
     }
 

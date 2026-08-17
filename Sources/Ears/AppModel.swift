@@ -48,7 +48,13 @@ final class AppModel: ObservableObject {
     var targetApplicationName: String { tracker.target?.localizedName ?? "Previous App" }
     var isRecording: Bool { state == .recording }
     var canStart: Bool { state == .idle || state == .ready || isFailureState }
-    var canInsert: Bool { state == .ready && !editedTranscript.isEmpty }
+    var canInsert: Bool {
+        Self.allowsTranscriptExport(
+            isReady: state == .ready,
+            hasText: !editedTranscript.isEmpty,
+            isRenamingSpeaker: isRenamingSpeaker
+        )
+    }
     var canSelectHistory: Bool {
         state.allowsHistorySelection
             && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker)
@@ -87,6 +93,14 @@ final class AppModel: ObservableObject {
 
     nonisolated static func allowsTranscriptInteraction(isRenamingSpeaker: Bool) -> Bool {
         !isRenamingSpeaker
+    }
+
+    nonisolated static func allowsTranscriptExport(
+        isReady: Bool,
+        hasText: Bool,
+        isRenamingSpeaker: Bool
+    ) -> Bool {
+        isReady && hasText && !isRenamingSpeaker
     }
 
     private var isFailureState: Bool {
@@ -307,12 +321,14 @@ final class AppModel: ObservableObject {
     }
 
     func copyTranscript() {
+        guard canInsert else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(editedTranscript, forType: .string)
         statusMessage = "Transcript copied"
     }
 
     func insertTranscript() {
+        guard canInsert else { return }
         let target = tracker.target
         Task {
             do {
