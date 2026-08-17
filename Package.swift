@@ -9,6 +9,7 @@ let package = Package(
         .executable(name: "Ears", targets: ["Ears"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.15.5"),
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", exact: "1.1.0"),
     ],
     targets: [
@@ -17,6 +18,7 @@ let package = Package(
             name: "Ears",
             dependencies: [
                 "EarsCore",
+                .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "WhisperKit", package: "WhisperKit"),
             ],
             swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]

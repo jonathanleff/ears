@@ -1,0 +1,117 @@
+import EarsCore
+import FluidAudio
+import Foundation
+
+protocol SpeakerDiarizationBackend: Sendable {
+    func prepareModels() async throws
+    func diarize(samples: [Float]) async throws -> [DiarizationRange]
+    func diarize(fileURL: URL) async throws -> [DiarizationRange]
+}
+
+actor LocalDiarizationService {
+    static let sampleRate = 16_000
+    static let liveWindowDuration: TimeInterval = 10
+    static let liveCadence: TimeInterval = 2
+
+    private let backend: any SpeakerDiarizationBackend
+    private var audioWindow = RollingAudioWindow(sampleRate: sampleRate)
+    private var liveRegistry = SpeakerIDRegistry()
+    private var liveRanges: [DiarizationRange] = []
+    private var nextAnalysisTime: TimeInterval?
+
+    init(backend: any SpeakerDiarizationBackend = FluidAudioDiarizationBackend()) {
+        self.backend = backend
+    }
+
+    var bufferedSampleCount: Int { audioWindow.samples.count }
+
+    func prepareModels() async throws {
+        try await backend.prepareModels()
+    }
+
+    func ingest(samples: [Float], at timestamp: TimeInterval) async throws -> [DiarizationRange]? {
+        guard !samples.isEmpty else { return nil }
+        audioWindow.append(samples, at: timestamp)
+        let bufferedEnd = audioWindow.startTime
+            + Double(audioWindow.samples.count) / Double(Self.sampleRate)
+
+        if nextAnalysisTime == nil {
+            nextAnalysisTime = audioWindow.startTime + Self.liveWindowDuration
+        }
+        guard let due = nextAnalysisTime, bufferedEnd >= due else {
+            audioWindow.trim(keeping: Self.liveWindowDuration)
+            return nil
+        }
+
+        let snapshot = audioWindow.suffix(maxDuration: Self.liveWindowDuration)
+        let rawRanges = try await backend.diarize(samples: snapshot.samples).map { range in
+            DiarizationRange(
+                speakerID: range.speakerID,
+                startOffset: range.startOffset + snapshot.startTime,
+                endOffset: range.endOffset + snapshot.startTime,
+                qualityScore: range.qualityScore
+            )
+        }
+        let canonicalRanges = liveRegistry.canonicalize(rawRanges)
+        mergeLiveRanges(canonicalRanges, replacingFrom: snapshot.startTime)
+        nextAnalysisTime = due + Self.liveCadence
+        audioWindow.trim(keeping: Self.liveWindowDuration)
+        return canonicalRanges
+    }
+
+    func finalize(systemAudioURL: URL) async throws -> [DiarizationRange] {
+        let ranges = try await backend.diarize(fileURL: systemAudioURL)
+        var finalRegistry = SpeakerIDRegistry()
+        return finalRegistry.canonicalize(ranges)
+    }
+
+    func currentLiveRanges() -> [DiarizationRange] {
+        liveRanges
+    }
+
+    func reset() {
+        audioWindow.removeAll()
+        liveRegistry = SpeakerIDRegistry()
+        liveRanges.removeAll(keepingCapacity: false)
+        nextAnalysisTime = nil
+    }
+
+    private func mergeLiveRanges(_ ranges: [DiarizationRange], replacingFrom cutoff: TimeInterval) {
+        liveRanges.removeAll { $0.endOffset > cutoff }
+        liveRanges.append(contentsOf: ranges)
+        liveRanges.sort { lhs, rhs in
+            if lhs.startOffset == rhs.startOffset { return lhs.speakerID < rhs.speakerID }
+            return lhs.startOffset < rhs.startOffset
+        }
+    }
+}
+
+final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
+    private let liveManager = DiarizerManager()
+    private let offlineManager = OfflineDiarizerManager()
+
+    func prepareModels() async throws {
+        let models = try await DiarizerModels.downloadIfNeeded()
+        liveManager.initialize(models: models)
+        try await offlineManager.prepareModels()
+    }
+
+    func diarize(samples: [Float]) async throws -> [DiarizationRange] {
+        map(try liveManager.performCompleteDiarization(samples))
+    }
+
+    func diarize(fileURL: URL) async throws -> [DiarizationRange] {
+        map(try await offlineManager.process(fileURL))
+    }
+
+    private func map(_ result: DiarizationResult) -> [DiarizationRange] {
+        result.segments.map { segment in
+            DiarizationRange(
+                speakerID: segment.speakerId,
+                startOffset: TimeInterval(segment.startTimeSeconds),
+                endOffset: TimeInterval(segment.endTimeSeconds),
+                qualityScore: segment.qualityScore
+            )
+        }
+    }
+}
