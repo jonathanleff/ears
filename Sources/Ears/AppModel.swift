@@ -50,6 +50,13 @@ final class AppModel: ObservableObject {
     var canSelectHistory: Bool { state.allowsHistorySelection }
     var recoveringSessionID: UUID? { recoveryOperations.recoveringSessionID }
 
+    nonisolated static func applyingLiveDiarization(
+        to segments: [TranscriptSegment],
+        ranges: [DiarizationRange]
+    ) -> [TranscriptSegment] {
+        SpeakerAttributor.align(segments, to: ranges, tentative: true)
+    }
+
     private var isFailureState: Bool {
         switch state {
         case .permissionRequired, .modelUnavailable, .failed: true
@@ -499,17 +506,27 @@ final class AppModel: ObservableObject {
         }
 
         async let transcription = transcriber.ingest(chunk)
+        var receivedDiarizationUpdate = false
         if chunk.source == .others {
             do {
-                _ = try await diarizer.ingest(samples: chunk.samples, at: chunk.timestamp)
+                receivedDiarizationUpdate = try await diarizer.ingest(
+                    samples: chunk.samples,
+                    at: chunk.timestamp
+                ) != nil
             } catch {
                 statusMessage = "Live speaker labels unavailable; whole-call analysis will retry"
             }
         }
+        if receivedDiarizationUpdate, state == .recording {
+            visibleSegments = Self.applyingLiveDiarization(
+                to: visibleSegments,
+                ranges: await diarizer.currentLiveRanges()
+            )
+        }
         do {
             if let segments = try await transcription, state == .recording {
                 let ranges = await diarizer.currentLiveRanges()
-                visibleSegments = SpeakerAttributor.align(segments, to: ranges, tentative: true)
+                visibleSegments = Self.applyingLiveDiarization(to: segments, ranges: ranges)
             }
         } catch {
             statusMessage = "Live transcription delayed: \(error.localizedDescription)"

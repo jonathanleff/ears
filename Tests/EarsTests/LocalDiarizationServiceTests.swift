@@ -224,3 +224,26 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
 
     #expect(await service.bufferedSampleCount <= 10 * LocalDiarizationService.sampleRate)
 }
+
+// TS-55-23: A new diarization range can relabel an already-visible live row immediately.
+@Test @MainActor func liveDiarizationRangeUpdatesExistingTranscriptRows() {
+    let visible = [TranscriptSegment(
+        source: .others,
+        startOffset: 0,
+        endOffset: 1,
+        text: "Already visible",
+        isFinal: false,
+        words: [TranscriptWord(text: "Already visible", startOffset: 0, endOffset: 1, probability: 0.9)]
+    )]
+    let ranges = [DiarizationRange(
+        speakerID: "remote-1",
+        startOffset: 0,
+        endOffset: 1,
+        qualityScore: 0.9
+    )]
+
+    let updated = AppModel.applyingLiveDiarization(to: visible, ranges: ranges)
+
+    #expect(updated[0].speakerAssignment?.speakerID == "remote-1")
+    #expect(updated[0].speakerAssignment?.isTentative == true)
+}
