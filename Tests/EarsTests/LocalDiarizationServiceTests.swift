@@ -12,6 +12,7 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
     var prepared = false
     var windowSizes: [Int] = []
     var processedFile: URL?
+    var fileDiarizationCount = 0
     var failFileDiarization = false
     var windowFailureCount = 0
     var failPreparation = false
@@ -32,6 +33,7 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
     }
 
     func diarize(fileURL: URL) async throws -> [DiarizationRange] {
+        fileDiarizationCount += 1
         processedFile = fileURL
         if failFileDiarization { throw Failure.requested }
         return fileResults
@@ -79,7 +81,11 @@ private actor DiarizationConcurrencyProbe {
 private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
     let probe = DiarizationConcurrencyProbe()
 
-    func prepareModels(allowDownload: Bool) async throws {}
+    func prepareModels(allowDownload: Bool) async throws {
+        await probe.begin()
+        try await Task.sleep(for: .milliseconds(20))
+        await probe.end()
+    }
 
     func diarize(samples: [Float]) async throws -> [DiarizationRange] {
         await probe.begin()
@@ -224,6 +230,22 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(warning != nil)
 }
 
+// TS-55-32: Failed runtime preparation must not fall through to FluidAudio's auto-downloading finalizer.
+@Test func failedPreparationSkipsOfflineInference() async {
+    let backend = FakeDiarizationBackend()
+    await backend.setFailPreparation(true)
+    let service = LocalDiarizationService(backend: backend)
+
+    _ = await service.prepareModelsWithFallback()
+    let result = await service.finalizeWithFallback(
+        systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf")
+    )
+
+    #expect(await backend.fileDiarizationCount == 0)
+    #expect(result.isAuthoritative == false)
+    #expect(result.warning != nil)
+}
+
 // TS-55-28: Partial diarization assets never satisfy installed-model verification.
 @Test func diarizationModelVerificationRejectsPartialInstallation() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -346,6 +368,20 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(await backend.probe.maximum == 1)
 }
 
+// TS-55-33: Runtime model preparation waits for a live inference already using the backend.
+@Test func modelPreparationWaitsForActiveLiveInference() async throws {
+    let backend = SlowDiarizationBackend()
+    let service = LocalDiarizationService(backend: backend)
+    let tenSeconds = Array(repeating: Float.zero, count: 10 * LocalDiarizationService.sampleRate)
+
+    async let live = service.ingest(samples: tenSeconds, at: 0)
+    try await Task.sleep(for: .milliseconds(5))
+    async let preparation: Void = service.prepareModels(allowDownload: false)
+    _ = try await (live, preparation)
+
+    #expect(await backend.probe.maximum == 1)
+}
+
 // TS-55-31: Completing an old rename cannot replace a newer history selection.
 @Test @MainActor func speakerRenameOnlyRefreshesItsStillVisibleSession() {
     let renamedID = UUID()
@@ -353,4 +389,17 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(AppModel.shouldPresentRenamedSession(renamedID, currentSessionID: renamedID))
     #expect(!AppModel.shouldPresentRenamedSession(renamedID, currentSessionID: UUID()))
     #expect(!AppModel.shouldPresentRenamedSession(renamedID, currentSessionID: nil))
+}
+
+// TS-55-34: Body edits made during a rename are retained while generated prefixes are updated.
+@Test @MainActor func speakerRenameMergesTheLatestEditorText() {
+    let latest = "[00:00] Speaker 1: revised body\n\n[00:02] Me: unchanged"
+
+    let merged = AppModel.mergingSpeakerRename(
+        into: latest,
+        oldName: "Speaker 1",
+        newName: "José"
+    )
+
+    #expect(merged == "[00:00] José: revised body\n\n[00:02] Me: unchanged")
 }

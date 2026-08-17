@@ -28,6 +28,7 @@ actor LocalDiarizationService {
     private var isAnalyzingLiveWindow = false
     private var analysisWaiters: [CheckedContinuation<Void, Never>] = []
     private var sessionGeneration = 0
+    private var modelPreparationFailed = false
 
     init(backend: any SpeakerDiarizationBackend = FluidAudioDiarizationBackend()) {
         self.backend = backend
@@ -40,7 +41,16 @@ actor LocalDiarizationService {
     }
 
     func prepareModels(allowDownload: Bool = true) async throws {
-        try await backend.prepareModels(allowDownload: allowDownload)
+        await waitForLiveAnalysis()
+        isAnalyzingLiveWindow = true
+        defer { finishLiveAnalysis() }
+        do {
+            try await backend.prepareModels(allowDownload: allowDownload)
+            modelPreparationFailed = false
+        } catch {
+            modelPreparationFailed = true
+            throw error
+        }
     }
 
     func prepareModelsWithFallback() async -> String? {
@@ -92,6 +102,9 @@ actor LocalDiarizationService {
 
     func finalize(systemAudioURL: URL) async throws -> [DiarizationRange] {
         await waitForLiveAnalysis()
+        guard !modelPreparationFailed else {
+            throw FluidAudioBackendError.modelsNotPrepared
+        }
         let ranges = try await backend.diarize(fileURL: systemAudioURL)
         var finalRegistry = SpeakerIDRegistry()
         return finalRegistry.canonicalize(ranges)
@@ -155,6 +168,7 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
     private let liveManager = DiarizerManager()
     private let offlineManager = OfflineDiarizerManager()
     private let modelDirectory: URL
+    private var modelsPrepared = false
 
     init(modelDirectory: URL? = nil) {
         self.modelDirectory = modelDirectory
@@ -180,6 +194,11 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
     }
 
     func prepareModels(allowDownload: Bool) async throws {
+        modelsPrepared = false
+        ModelHub.offlineMode = !allowDownload
+        // Setup is the sole network-enabled path. Leave the SDK offline so its
+        // internal recovery behavior cannot download during recording/finalization.
+        defer { ModelHub.offlineMode = true }
         let modelRoot = modelDirectory.deletingLastPathComponent()
         guard allowDownload || Self.hasInstalledModels(in: modelRoot) else {
             throw FluidAudioBackendError.modelsNotInstalled
@@ -187,14 +206,17 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         let models = try await DiarizerModels.downloadIfNeeded(to: modelDirectory)
         liveManager.initialize(models: models)
         try await offlineManager.prepareModels(directory: modelDirectory)
+        modelsPrepared = true
     }
 
     func diarize(samples: [Float]) async throws -> [DiarizationRange] {
-        map(try liveManager.performCompleteDiarization(samples))
+        guard modelsPrepared else { throw FluidAudioBackendError.modelsNotPrepared }
+        return map(try liveManager.performCompleteDiarization(samples))
     }
 
     func diarize(fileURL: URL) async throws -> [DiarizationRange] {
-        map(try await offlineManager.process(fileURL))
+        guard modelsPrepared else { throw FluidAudioBackendError.modelsNotPrepared }
+        return map(try await offlineManager.process(fileURL))
     }
 
     func resetSession() async {
@@ -215,8 +237,14 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
 
 private enum FluidAudioBackendError: LocalizedError {
     case modelsNotInstalled
+    case modelsNotPrepared
 
     var errorDescription: String? {
-        "The local speaker diarization assets are missing or incomplete."
+        switch self {
+        case .modelsNotInstalled:
+            "The local speaker diarization assets are missing or incomplete."
+        case .modelsNotPrepared:
+            "The local speaker diarization models could not be loaded."
+        }
     }
 }

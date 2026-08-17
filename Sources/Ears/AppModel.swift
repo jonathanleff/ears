@@ -22,6 +22,7 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var recoveryOperations = RecoveryOperationRegistry()
+    @Published private(set) var isRenamingSpeaker = false
 
     let store = SessionStore()
     let tracker = FrontmostApplicationTracker()
@@ -63,6 +64,18 @@ final class AppModel: ObservableObject {
         currentSessionID: UUID?
     ) -> Bool {
         renamedSessionID == currentSessionID
+    }
+
+    nonisolated static func mergingSpeakerRename(
+        into transcript: String,
+        oldName: String,
+        newName: String
+    ) -> String {
+        TranscriptFormatter.replacingSpeakerName(
+            in: transcript,
+            oldName: oldName,
+            newName: newName
+        )
     }
 
     private var isFailureState: Bool {
@@ -162,8 +175,8 @@ final class AppModel: ObservableObject {
                 try await transcriber.load(modelFolder: modelFolder)
                 await transcriber.reset()
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
-                let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
                 await diarizer.reset()
+                let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
                 let urls = try await store.audioURLs(for: session.id)
                 audioURLs = urls
                 let recovery = RecoveryRecord(
@@ -262,6 +275,7 @@ final class AppModel: ObservableObject {
         guard var session = currentSession else { return }
         session.userEdits = editedTranscript
         currentSession = session
+        guard !isRenamingSpeaker else { return }
         editSaveTask?.cancel()
         let sessionID = session.id
         let edits = editedTranscript
@@ -337,18 +351,36 @@ final class AppModel: ObservableObject {
     }
 
     func renameSpeaker(_ speakerID: String, to displayName: String) {
-        guard let sessionID = currentSession?.id else { return }
+        guard let session = currentSession, !isRenamingSpeaker else { return }
+        let sessionID = session.id
+        let oldName = session.speakerNames[speakerID]
+            ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
+        let cleanedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        isRenamingSpeaker = true
         editSaveTask?.cancel()
         let currentEdits = editedTranscript
         Task {
+            defer { isRenamingSpeaker = false }
             do {
-                let renamed = try await store.renameSpeaker(
+                var renamed = try await store.renameSpeaker(
                     sessionID: sessionID,
                     speakerID: speakerID,
                     to: displayName,
                     currentUserEdits: currentEdits
                 )
                 if Self.shouldPresentRenamedSession(sessionID, currentSessionID: currentSession?.id) {
+                    let latestEdits = editedTranscript
+                    if latestEdits != currentEdits {
+                        let mergedEdits = Self.mergingSpeakerRename(
+                            into: latestEdits,
+                            oldName: oldName,
+                            newName: cleanedName
+                        )
+                        renamed = try await store.updateTranscript(
+                            id: sessionID,
+                            userEdits: mergedEdits
+                        )
+                    }
                     currentSession = renamed
                     visibleSegments = renamed.segments
                     editedTranscript = renamed.userEdits ?? TranscriptFormatter.format(renamed)
@@ -442,8 +474,8 @@ final class AppModel: ObservableObject {
                 try await transcriber.load(modelFolder: modelFolder)
                 await transcriber.reset()
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
-                let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
                 await diarizer.reset()
+                let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
                 let transcribedSegments = try await transcriber.recover(
                     microphoneURL: URL(fileURLWithPath: record.microphoneAudioPath),
                     systemURL: URL(fileURLWithPath: record.systemAudioPath)
