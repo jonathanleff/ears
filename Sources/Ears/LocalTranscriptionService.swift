@@ -30,6 +30,17 @@ actor LocalTranscriptionService {
         self.modelDirectory = modelDirectory
     }
 
+    nonisolated static func transcriptWords(from words: [WordTiming], offset: TimeInterval) -> [TranscriptWord] {
+        words.map { word in
+            TranscriptWord(
+                text: word.word,
+                startOffset: offset + Double(word.start),
+                endOffset: offset + Double(word.end),
+                probability: word.probability
+            )
+        }
+    }
+
     static func downloadModel(to directory: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return try await WhisperKit.download(variant: modelName, downloadBase: directory) { value in
@@ -177,7 +188,8 @@ actor LocalTranscriptionService {
                     text: text,
                     isFinal: true,
                     confidence: classification.confidence,
-                    diagnostics: diagnosticsEnabled ? diagnostics : nil
+                    diagnostics: diagnosticsEnabled ? diagnostics : nil,
+                    words: Self.transcriptWords(from: segment.words ?? [], offset: 0)
                 ))
             }
         }
@@ -265,7 +277,8 @@ actor LocalTranscriptionService {
                 text: text,
                 isFinal: forceFinal,
                 confidence: classification.confidence,
-                diagnostics: diagnosticsEnabled ? diagnostics : nil
+                diagnostics: diagnosticsEnabled ? diagnostics : nil,
+                words: Self.transcriptWords(from: segment.words ?? [], offset: windowStart)
             ))
         }
         return stabilizer.update(

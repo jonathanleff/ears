@@ -146,6 +146,53 @@ import Testing
     }
 }
 
+// TS-55-17: A rename atomically includes edits still pending in the ready-state editor.
+@Test func speakerRenameIncludesPendingBodyEdits() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        userEdits: "[00:00] Speaker 1: Stored body",
+        speakerNames: ["remote-1": "Speaker 1"]
+    )
+    try await store.save(session)
+
+    let renamed = try await store.renameSpeaker(
+        sessionID: session.id,
+        speakerID: "remote-1",
+        to: "Ada",
+        currentUserEdits: "[00:00] Speaker 1: Unsaved body edit"
+    )
+
+    #expect(renamed.userEdits == "[00:00] Ada: Unsaved body edit")
+    #expect(try String(contentsOf: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt"), encoding: .utf8) == renamed.userEdits)
+}
+
+// TS-55-21: Session-aware names are used when a persisted transcript has no manual edits.
+@Test func sessionStoreFormatsSpeakerNamesWithoutUserEdits() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [TranscriptSegment(
+            source: .others,
+            startOffset: 0,
+            endOffset: 1,
+            text: "Hello",
+            isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        )],
+        speakerNames: ["remote-1": "Ada"]
+    )
+
+    try await store.save(session)
+
+    let text = try String(contentsOf: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt"), encoding: .utf8)
+    #expect(text == "[00:00] Ada: Hello")
+}
+
 @Test func mixedBulkDeletionRemovesOnlySelectedData() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }

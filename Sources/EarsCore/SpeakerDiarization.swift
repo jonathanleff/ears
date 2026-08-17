@@ -54,13 +54,25 @@ public enum SpeakerAttributor {
         to ranges: [DiarizationRange],
         tentative: Bool
     ) -> [TranscriptSegment] {
-        segments.flatMap { segment in
+        var aligned = segments.flatMap { segment in
             guard segment.source == .others else { return [segment] }
             return alignRemoteSegment(segment, to: ranges, tentative: tentative)
         }
         .sorted { lhs, rhs in
             if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
             return lhs.startOffset < rhs.startOffset
+        }
+        bridgeUncoveredSegments(&aligned, tentative: tentative)
+        return coalesceAdjacentAssignments(aligned)
+    }
+
+    public static func markAssignmentsLowConfidence(_ segments: [TranscriptSegment]) -> [TranscriptSegment] {
+        segments.map { segment in
+            guard var assignment = segment.speakerAssignment else { return segment }
+            var updated = segment
+            assignment.confidence = .low
+            updated.speakerAssignment = assignment
+            return updated
         }
     }
 
@@ -95,7 +107,8 @@ public enum SpeakerAttributor {
 
         var groups: [[AttributedWord]] = []
         for word in attributed {
-            if let last = groups.indices.last, groups[last].last?.assignment == word.assignment {
+            if let last = groups.indices.last,
+               groups[last].last?.assignment.speakerID == word.assignment.speakerID {
                 groups[last].append(word)
             } else {
                 groups.append([word])
@@ -116,9 +129,70 @@ public enum SpeakerAttributor {
                 confidence: segment.confidence,
                 diagnostics: segment.diagnostics,
                 words: hasWordTimings ? group.map(\.word) : [],
-                speakerAssignment: first.assignment
+                speakerAssignment: mergedAssignment(for: group)
             )
         }
+    }
+
+    private static func mergedAssignment(for words: [AttributedWord]) -> SpeakerAssignment {
+        let first = words[0].assignment
+        return SpeakerAssignment(
+            speakerID: first.speakerID,
+            confidence: words.contains { $0.assignment.confidence == .low } ? .low : .high,
+            isOverlapping: words.contains { $0.assignment.isOverlapping },
+            isTentative: words.contains { $0.assignment.isTentative }
+        )
+    }
+
+    private static func bridgeUncoveredSegments(
+        _ segments: inout [TranscriptSegment],
+        tentative: Bool
+    ) {
+        guard segments.count >= 3 else { return }
+        for index in 1..<(segments.count - 1) {
+            guard segments[index].source == .others,
+                  segments[index].speakerAssignment?.speakerID == nil,
+                  segments[index - 1].source == .others,
+                  segments[index + 1].source == .others,
+                  let speakerID = segments[index - 1].speakerAssignment?.speakerID,
+                  segments[index + 1].speakerAssignment?.speakerID == speakerID,
+                  segments[index].startOffset - segments[index - 1].endOffset <= bridgeGap,
+                  segments[index + 1].startOffset - segments[index].endOffset <= bridgeGap else { continue }
+            segments[index].speakerAssignment = SpeakerAssignment(
+                speakerID: speakerID,
+                confidence: .low,
+                isTentative: tentative
+            )
+        }
+    }
+
+    private static func coalesceAdjacentAssignments(_ segments: [TranscriptSegment]) -> [TranscriptSegment] {
+        var coalesced: [TranscriptSegment] = []
+        for segment in segments {
+            guard var previous = coalesced.last,
+                  previous.source == .others,
+                  segment.source == .others,
+                  let previousAssignment = previous.speakerAssignment,
+                  let assignment = segment.speakerAssignment,
+                  previousAssignment.speakerID == assignment.speakerID,
+                  segment.startOffset - previous.endOffset <= bridgeGap else {
+                coalesced.append(segment)
+                continue
+            }
+            previous.endOffset = max(previous.endOffset, segment.endOffset)
+            previous.text = TranscriptSanitizer.clean("\(previous.text) \(segment.text)")
+            previous.isFinal = previous.isFinal && segment.isFinal
+            previous.confidence = previous.confidence == .low || segment.confidence == .low ? .low : .high
+            previous.words.append(contentsOf: segment.words)
+            previous.speakerAssignment = SpeakerAssignment(
+                speakerID: assignment.speakerID,
+                confidence: previousAssignment.confidence == .low || assignment.confidence == .low ? .low : .high,
+                isOverlapping: previousAssignment.isOverlapping || assignment.isOverlapping,
+                isTentative: previousAssignment.isTentative || assignment.isTentative
+            )
+            coalesced[coalesced.count - 1] = previous
+        }
+        return coalesced
     }
 
     private static func assignment(

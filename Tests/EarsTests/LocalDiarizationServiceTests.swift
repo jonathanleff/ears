@@ -1,26 +1,38 @@
 import EarsCore
 import Foundation
 import Testing
+import WhisperKit
 @testable import Ears
 
 private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
+    enum Failure: Error { case requested }
+
     var windowResults: [[DiarizationRange]] = []
     var fileResults: [DiarizationRange] = []
     var prepared = false
     var windowSizes: [Int] = []
     var processedFile: URL?
+    var failFileDiarization = false
+    var windowFailureCount = 0
+    var failPreparation = false
 
     func prepareModels() async throws {
+        if failPreparation { throw Failure.requested }
         prepared = true
     }
 
     func diarize(samples: [Float]) async throws -> [DiarizationRange] {
         windowSizes.append(samples.count)
+        if windowFailureCount > 0 {
+            windowFailureCount -= 1
+            throw Failure.requested
+        }
         return windowResults.isEmpty ? [] : windowResults.removeFirst()
     }
 
     func diarize(fileURL: URL) async throws -> [DiarizationRange] {
         processedFile = fileURL
+        if failFileDiarization { throw Failure.requested }
         return fileResults
     }
 
@@ -30,6 +42,18 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
 
     func setFileResults(_ results: [DiarizationRange]) {
         fileResults = results
+    }
+
+    func setFailFileDiarization(_ shouldFail: Bool) {
+        failFileDiarization = shouldFail
+    }
+
+    func failNextWindows(_ count: Int) {
+        windowFailureCount = count
+    }
+
+    func setFailPreparation(_ shouldFail: Bool) {
+        failPreparation = shouldFail
     }
 }
 
@@ -87,4 +111,116 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
 
     #expect(await service.bufferedSampleCount == 0)
     #expect(await service.currentLiveRanges().isEmpty)
+}
+
+// TS-55-13: Whisper word timings survive conversion and receive the rolling-window offset.
+@Test func whisperWordTimingsBecomeAbsoluteTranscriptWords() {
+    let words = [
+        WordTiming(word: " Hello", tokens: [1], start: 0.25, end: 0.75, probability: 0.91),
+        WordTiming(word: " world", tokens: [2], start: 0.8, end: 1.2, probability: 0.82),
+    ]
+
+    let converted = LocalTranscriptionService.transcriptWords(from: words, offset: 12)
+
+    #expect(converted.map(\.text) == [" Hello", " world"])
+    #expect(abs(converted[0].startOffset - 12.25) < 0.0001)
+    #expect(abs(converted[1].startOffset - 12.8) < 0.0001)
+    #expect(abs(converted[0].endOffset - 12.75) < 0.0001)
+    #expect(abs(converted[1].endOffset - 13.2) < 0.0001)
+    #expect(converted.map(\.probability) == [0.91, 0.82])
+}
+
+// TS-55-14: An offline runtime failure preserves tentative live ranges instead of failing finalization.
+@Test func offlineDiarizationFailureReturnsTentativeFallback() async throws {
+    let backend = FakeDiarizationBackend()
+    await backend.setWindowResults([[
+        DiarizationRange(speakerID: "live-speaker", startOffset: 0, endOffset: 1, qualityScore: 0.75),
+    ]])
+    await backend.setFailFileDiarization(true)
+    let service = LocalDiarizationService(backend: backend)
+    let samples = Array(repeating: Float(0.1), count: 10 * LocalDiarizationService.sampleRate)
+    _ = try await service.ingest(samples: samples, at: 0)
+
+    let result = await service.finalizeWithFallback(systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf"))
+
+    #expect(result.ranges.map(\.speakerID) == ["remote-1"])
+    #expect(result.isAuthoritative == false)
+    #expect(result.warning != nil)
+}
+
+// TS-55-16: A failed live pass does not retry on every incoming audio chunk.
+@Test func failedLiveDiarizationKeepsTwoSecondCadence() async throws {
+    let backend = FakeDiarizationBackend()
+    await backend.failNextWindows(1)
+    let service = LocalDiarizationService(backend: backend)
+    let tenSeconds = Array(repeating: Float(0.1), count: 10 * LocalDiarizationService.sampleRate)
+    let oneSecond = Array(repeating: Float(0.1), count: LocalDiarizationService.sampleRate)
+
+    await #expect(throws: FakeDiarizationBackend.Failure.self) {
+        try await service.ingest(samples: tenSeconds, at: 0)
+    }
+    #expect(try await service.ingest(samples: oneSecond, at: 10) == nil)
+    _ = try await service.ingest(samples: oneSecond, at: 11)
+
+    #expect(await backend.windowSizes.count == 2)
+}
+
+// TS-55-18: Model setup does not report success when diarization assets are incomplete.
+@Test func diarizationModelPreparationFailurePropagates() async {
+    let backend = FakeDiarizationBackend()
+    await backend.setFailPreparation(true)
+    let service = LocalDiarizationService(backend: backend)
+
+    await #expect(throws: FakeDiarizationBackend.Failure.self) {
+        try await service.prepareModels()
+    }
+    #expect(await backend.prepared == false)
+}
+
+// TS-55-19: Whole-call assignments replace tentative live speaker grouping.
+@Test func authoritativeFinalPassReplacesTentativeLiveAssignments() async throws {
+    let backend = FakeDiarizationBackend()
+    await backend.setWindowResults([[
+        DiarizationRange(speakerID: "live", startOffset: 0, endOffset: 2, qualityScore: 0.9),
+    ]])
+    await backend.setFileResults([
+        DiarizationRange(speakerID: "first", startOffset: 0, endOffset: 1, qualityScore: 0.9),
+        DiarizationRange(speakerID: "second", startOffset: 1, endOffset: 2, qualityScore: 0.9),
+    ])
+    let service = LocalDiarizationService(backend: backend)
+    let samples = Array(repeating: Float(0.1), count: 10 * LocalDiarizationService.sampleRate)
+    _ = try await service.ingest(samples: samples, at: 0)
+    let segment = TranscriptSegment(
+        source: .others,
+        startOffset: 0,
+        endOffset: 2,
+        text: "One two",
+        isFinal: true,
+        words: [
+            TranscriptWord(text: "One", startOffset: 0, endOffset: 0.9, probability: 0.9),
+            TranscriptWord(text: " two", startOffset: 1.1, endOffset: 2, probability: 0.9),
+        ]
+    )
+
+    let live = SpeakerAttributor.align([segment], to: await service.currentLiveRanges(), tentative: true)
+    let finalRanges = try await service.finalize(systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf"))
+    let final = SpeakerAttributor.align([segment], to: finalRanges, tentative: false)
+
+    #expect(live.count == 1)
+    #expect(live[0].speakerAssignment?.isTentative == true)
+    #expect(final.map(\.speakerAssignment?.speakerID) == ["remote-1", "remote-2"])
+    #expect(final.allSatisfy { $0.speakerAssignment?.isTentative == false })
+}
+
+// TS-55-22: A 30-minute live session never retains more than its ten-second PCM window.
+@Test func thirtyMinuteDiarizationRunKeepsAudioBufferBounded() async throws {
+    let backend = FakeDiarizationBackend()
+    let service = LocalDiarizationService(backend: backend)
+    let oneSecond = Array(repeating: Float.zero, count: LocalDiarizationService.sampleRate)
+
+    for second in 0..<(30 * 60) {
+        _ = try await service.ingest(samples: oneSecond, at: TimeInterval(second))
+    }
+
+    #expect(await service.bufferedSampleCount <= 10 * LocalDiarizationService.sampleRate)
 }

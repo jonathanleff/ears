@@ -23,7 +23,7 @@ let package = Package(
             ],
             swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]
         ),
-        .testTarget(name: "EarsTests", dependencies: ["Ears"]),
+        .testTarget(name: "EarsTests", dependencies: ["Ears"], exclude: ["Fixtures"]),
         .testTarget(name: "EarsCoreTests", dependencies: ["EarsCore"]),
     ]
 )

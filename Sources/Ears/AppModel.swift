@@ -29,6 +29,7 @@ final class AppModel: ObservableObject {
     private let hotkey = GlobalHotkey()
     private let postProcessor: any TranscriptPostProcessor = NoOpTranscriptPostProcessor()
     private var transcriber: LocalTranscriptionService
+    private let diarizer = LocalDiarizationService()
     private var modelFolder: URL?
     private var timer: Timer?
     private var meterTimer: Timer?
@@ -68,7 +69,8 @@ final class AppModel: ObservableObject {
         do {
             try await refreshLibrary()
             if let path = UserDefaults.standard.string(forKey: "EarsModelFolder"),
-               FileManager.default.fileExists(atPath: path) {
+               FileManager.default.fileExists(atPath: path),
+               UserDefaults.standard.bool(forKey: "EarsDiarizationModelInstalled") {
                 modelFolder = URL(fileURLWithPath: path)
                 statusMessage = "Local model installed"
             } else {
@@ -92,8 +94,12 @@ final class AppModel: ObservableObject {
                 }
                 try await transcriber.load(modelFolder: folder)
                 await transcriber.reset()
+                statusMessage = "Installing local speaker model…"
+                try await diarizer.prepareModels()
+                await diarizer.reset()
                 modelFolder = folder
                 UserDefaults.standard.set(folder.path, forKey: "EarsModelFolder")
+                UserDefaults.standard.set(true, forKey: "EarsDiarizationModelInstalled")
                 modelProgress = nil
                 state = .permissionRequired("Grant Microphone, Screen & System Audio Recording, and Accessibility permissions.")
                 statusMessage = "Local model verified"
@@ -142,6 +148,8 @@ final class AppModel: ObservableObject {
                 try await transcriber.load(modelFolder: modelFolder)
                 await transcriber.reset()
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
+                try await diarizer.prepareModels()
+                await diarizer.reset()
                 let urls = try await store.audioURLs(for: session.id)
                 audioURLs = urls
                 let recovery = RecoveryRecord(
@@ -187,13 +195,31 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await capture.stop()
-                let segments = try await transcriber.finalize()
-                let formatted = TranscriptFormatter.format(segments)
-                let processed = try await postProcessor.process(formatted)
+                let transcribedSegments = try await transcriber.finalize()
+                let diarization = if let systemURL = audioURLs?.system {
+                    await diarizer.finalizeWithFallback(systemAudioURL: systemURL)
+                } else {
+                    DiarizationFinalization(
+                        ranges: await diarizer.currentLiveRanges(),
+                        isAuthoritative: false,
+                        warning: "Whole-call speaker analysis could not find the system-audio file."
+                    )
+                }
+                var segments = SpeakerAttributor.align(
+                    transcribedSegments,
+                    to: diarization.ranges,
+                    tentative: !diarization.isAuthoritative
+                )
+                if !diarization.isAuthoritative {
+                    segments = SpeakerAttributor.markAssignmentsLowConfidence(segments)
+                }
                 guard var session = currentSession else { return }
                 session.endedAt = Date()
                 session.status = .ready
                 session.segments = segments
+                populateDefaultSpeakerNames(in: &session)
+                let formatted = TranscriptFormatter.format(session)
+                let processed = try await postProcessor.process(formatted)
                 session.userEdits = processed
                 session.title = generatedTitle(for: session)
                 try await store.save(session)
@@ -206,7 +232,10 @@ final class AppModel: ObservableObject {
                 try await refreshLibrary()
                 audioURLs = nil
                 state = .ready
-                statusMessage = diagnosticsWarning ?? "Review, edit, then insert"
+                statusMessage = [diarization.warning, diagnosticsWarning]
+                    .compactMap { $0 }
+                    .joined(separator: " ")
+                if statusMessage.isEmpty { statusMessage = "Review, edit, then insert" }
             } catch {
                 state = .failed(error.localizedDescription)
                 statusMessage = "Finalization failed; recovery audio was retained"
@@ -261,7 +290,7 @@ final class AppModel: ObservableObject {
     func selectHistory(_ session: TranscriptSession) {
         guard canSelectHistory else { return }
         var cleanedSession = session
-        let original = session.userEdits ?? TranscriptFormatter.format(session.segments)
+        let original = session.userEdits ?? TranscriptFormatter.format(session)
         let cleaned = TranscriptSanitizer.clean(original)
         cleanedSession.userEdits = cleaned
         currentSession = cleanedSession
@@ -289,6 +318,29 @@ final class AppModel: ObservableObject {
             } catch {
                 state = .failed(error.localizedDescription)
                 statusMessage = "Rename failed"
+            }
+        }
+    }
+
+    func renameSpeaker(_ speakerID: String, to displayName: String) {
+        guard let sessionID = currentSession?.id else { return }
+        editSaveTask?.cancel()
+        let currentEdits = editedTranscript
+        Task {
+            do {
+                let renamed = try await store.renameSpeaker(
+                    sessionID: sessionID,
+                    speakerID: speakerID,
+                    to: displayName,
+                    currentUserEdits: currentEdits
+                )
+                currentSession = renamed
+                visibleSegments = renamed.segments
+                editedTranscript = renamed.userEdits ?? TranscriptFormatter.format(renamed)
+                try await refreshLibrary()
+                statusMessage = "Speaker renamed"
+            } catch {
+                statusMessage = "Speaker rename failed: \(error.localizedDescription)"
             }
         }
     }
@@ -374,15 +426,29 @@ final class AppModel: ObservableObject {
                 try await transcriber.load(modelFolder: modelFolder)
                 await transcriber.reset()
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
-                let segments = try await transcriber.recover(
+                try await diarizer.prepareModels()
+                await diarizer.reset()
+                let transcribedSegments = try await transcriber.recover(
                     microphoneURL: URL(fileURLWithPath: record.microphoneAudioPath),
                     systemURL: URL(fileURLWithPath: record.systemAudioPath)
                 )
+                let diarization = await diarizer.finalizeWithFallback(
+                    systemAudioURL: URL(fileURLWithPath: record.systemAudioPath)
+                )
+                var segments = SpeakerAttributor.align(
+                    transcribedSegments,
+                    to: diarization.ranges,
+                    tentative: !diarization.isAuthoritative
+                )
+                if !diarization.isAuthoritative {
+                    segments = SpeakerAttributor.markAssignmentsLowConfidence(segments)
+                }
                 var session = record.session
                 session.endedAt = record.updatedAt
                 session.status = .ready
                 session.segments = segments
-                session.userEdits = TranscriptFormatter.format(segments)
+                populateDefaultSpeakerNames(in: &session)
+                session.userEdits = TranscriptFormatter.format(session)
                 session.title = generatedTitle(for: session)
                 try await store.save(session)
                 let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
@@ -392,7 +458,10 @@ final class AppModel: ObservableObject {
                 editedTranscript = session.userEdits ?? ""
                 try await refreshLibrary()
                 state = .ready
-                statusMessage = diagnosticsWarning ?? "Recovered transcript ready for review"
+                statusMessage = [diarization.warning, diagnosticsWarning]
+                    .compactMap { $0 }
+                    .joined(separator: " ")
+                if statusMessage.isEmpty { statusMessage = "Recovered transcript ready for review" }
             } catch {
                 var failedRecord = record
                 failedRecord.markRecoveryFailed(error.localizedDescription)
@@ -414,20 +483,44 @@ final class AppModel: ObservableObject {
     }
 
     private func ingest(_ chunk: AudioChunk) async {
-        do {
-            let metrics = AudioSignalMetrics(samples: chunk.samples)
-            meterTargets[chunk.source] = metrics.meterLevel
-            meterUpdatedAt[chunk.source] = Date.timeIntervalSinceReferenceDate
-            if AudioActivityDetector.hasAudibleSignal(chunk.samples), activeRecovery?.audioActivityState != .meaningful {
-                activeRecovery?.audioActivityState = .meaningful
-                activeRecovery?.updatedAt = Date()
-                if let activeRecovery { try await store.writeRecovery(activeRecovery) }
+        let metrics = AudioSignalMetrics(samples: chunk.samples)
+        meterTargets[chunk.source] = metrics.meterLevel
+        meterUpdatedAt[chunk.source] = Date.timeIntervalSinceReferenceDate
+        if AudioActivityDetector.hasAudibleSignal(chunk.samples), activeRecovery?.audioActivityState != .meaningful {
+            activeRecovery?.audioActivityState = .meaningful
+            activeRecovery?.updatedAt = Date()
+            if let activeRecovery {
+                do {
+                    try await store.writeRecovery(activeRecovery)
+                } catch {
+                    statusMessage = "Could not update recovery metadata: \(error.localizedDescription)"
+                }
             }
-            if let segments = try await transcriber.ingest(chunk) {
-                if state == .recording { visibleSegments = segments }
+        }
+
+        async let transcription = transcriber.ingest(chunk)
+        if chunk.source == .others {
+            do {
+                _ = try await diarizer.ingest(samples: chunk.samples, at: chunk.timestamp)
+            } catch {
+                statusMessage = "Live speaker labels unavailable; whole-call analysis will retry"
+            }
+        }
+        do {
+            if let segments = try await transcription, state == .recording {
+                let ranges = await diarizer.currentLiveRanges()
+                visibleSegments = SpeakerAttributor.align(segments, to: ranges, tentative: true)
             }
         } catch {
             statusMessage = "Live transcription delayed: \(error.localizedDescription)"
+        }
+    }
+
+    private func populateDefaultSpeakerNames(in session: inout TranscriptSession) {
+        for speakerID in session.segments.compactMap({ $0.speakerAssignment?.speakerID }) {
+            if session.speakerNames[speakerID] == nil {
+                session.speakerNames[speakerID] = TranscriptFormatter.defaultSpeakerName(for: speakerID)
+            }
         }
     }
 

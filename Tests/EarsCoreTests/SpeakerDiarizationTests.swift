@@ -81,9 +81,10 @@ import Testing
 
     let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: false)
 
-    #expect(aligned.count == 3)
-    #expect(aligned[1].speakerAssignment?.speakerID == "remote-1")
-    #expect(aligned[1].speakerAssignment?.confidence == .low)
+    #expect(aligned.count == 1)
+    #expect(aligned[0].speakerAssignment?.speakerID == "remote-1")
+    #expect(aligned[0].speakerAssignment?.confidence == .low)
+    #expect(aligned[0].words.count == 3)
 }
 
 // TS-55-5: The microphone channel is never relabeled by remote diarization.
@@ -126,4 +127,62 @@ import Testing
     let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: true)
 
     #expect(aligned[0].speakerAssignment?.isTentative == true)
+}
+
+// TS-55-15: Persisted live fallback assignments are always visibly low confidence.
+@Test func fallbackAssignmentsAreForcedToLowConfidence() {
+    let segment = TranscriptSegment(
+        source: .others,
+        startOffset: 0,
+        endOffset: 1,
+        text: "Fallback",
+        isFinal: true,
+        speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high, isTentative: true)
+    )
+
+    let lowered = SpeakerAttributor.markAssignmentsLowConfidence([segment])
+
+    #expect(lowered[0].speakerAssignment?.speakerID == "remote-1")
+    #expect(lowered[0].speakerAssignment?.confidence == .low)
+}
+
+// TS-55-20: Missing coverage can inherit across adjacent Whisper segment boundaries.
+@Test func uncoveredWordBridgesAcrossTranscriptSegments() {
+    let segments = [
+        TranscriptSegment(
+            source: .others,
+            startOffset: 0,
+            endOffset: 0.5,
+            text: "Before",
+            isFinal: true,
+            words: [TranscriptWord(text: "Before", startOffset: 0, endOffset: 0.5, probability: 0.9)]
+        ),
+        TranscriptSegment(
+            source: .others,
+            startOffset: 0.6,
+            endOffset: 0.8,
+            text: "uh",
+            isFinal: true,
+            words: [TranscriptWord(text: "uh", startOffset: 0.6, endOffset: 0.8, probability: 0.8)]
+        ),
+        TranscriptSegment(
+            source: .others,
+            startOffset: 0.9,
+            endOffset: 1.4,
+            text: "After",
+            isFinal: true,
+            words: [TranscriptWord(text: "After", startOffset: 0.9, endOffset: 1.4, probability: 0.9)]
+        ),
+    ]
+    let ranges = [
+        DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 0.5, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-1", startOffset: 0.9, endOffset: 1.4, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align(segments, to: ranges, tentative: false)
+
+    #expect(aligned.count == 1)
+    #expect(aligned[0].text == "Before uh After")
+    #expect(aligned[0].speakerAssignment?.speakerID == "remote-1")
+    #expect(aligned[0].speakerAssignment?.confidence == .low)
 }

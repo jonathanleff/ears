@@ -60,7 +60,7 @@ public actor SessionStore {
         }
         let stem = savedSession.id.uuidString
         try atomicWrite(savedSession, to: sessionsURL.appendingPathComponent("\(stem).json"))
-        let text = savedSession.userEdits ?? TranscriptFormatter.format(savedSession.segments)
+        let text = savedSession.userEdits ?? TranscriptFormatter.format(savedSession)
         try atomicWrite(Data(text.utf8), to: sessionsURL.appendingPathComponent("\(stem).txt"))
     }
 
@@ -104,7 +104,12 @@ public actor SessionStore {
     }
 
     @discardableResult
-    public func renameSpeaker(sessionID: UUID, speakerID: String, to name: String) throws -> TranscriptSession {
+    public func renameSpeaker(
+        sessionID: UUID,
+        speakerID: String,
+        to name: String,
+        currentUserEdits: String? = nil
+    ) throws -> TranscriptSession {
         let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedName.isEmpty else { throw SessionStoreError.emptySpeakerName }
         guard var existing = try session(id: sessionID) else { throw SessionStoreError.sessionNotFound(sessionID) }
@@ -114,7 +119,7 @@ public actor SessionStore {
         guard !collides else { throw SessionStoreError.duplicateSpeakerName }
 
         let oldName = existing.speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
-        let currentTranscript = existing.userEdits ?? TranscriptFormatter.format(existing)
+        let currentTranscript = currentUserEdits ?? existing.userEdits ?? TranscriptFormatter.format(existing)
         existing.speakerNames[speakerID] = cleanedName
         existing.userEdits = TranscriptFormatter.replacingSpeakerName(
             in: currentTranscript,

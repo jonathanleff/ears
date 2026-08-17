@@ -8,6 +8,12 @@ protocol SpeakerDiarizationBackend: Sendable {
     func diarize(fileURL: URL) async throws -> [DiarizationRange]
 }
 
+struct DiarizationFinalization: Sendable {
+    var ranges: [DiarizationRange]
+    var isAuthoritative: Bool
+    var warning: String?
+}
+
 actor LocalDiarizationService {
     static let sampleRate = 16_000
     static let liveWindowDuration: TimeInterval = 10
@@ -44,6 +50,8 @@ actor LocalDiarizationService {
         }
 
         let snapshot = audioWindow.suffix(maxDuration: Self.liveWindowDuration)
+        nextAnalysisTime = due + Self.liveCadence
+        audioWindow.trim(keeping: Self.liveWindowDuration)
         let rawRanges = try await backend.diarize(samples: snapshot.samples).map { range in
             DiarizationRange(
                 speakerID: range.speakerID,
@@ -54,8 +62,6 @@ actor LocalDiarizationService {
         }
         let canonicalRanges = liveRegistry.canonicalize(rawRanges)
         mergeLiveRanges(canonicalRanges, replacingFrom: snapshot.startTime)
-        nextAnalysisTime = due + Self.liveCadence
-        audioWindow.trim(keeping: Self.liveWindowDuration)
         return canonicalRanges
     }
 
@@ -63,6 +69,22 @@ actor LocalDiarizationService {
         let ranges = try await backend.diarize(fileURL: systemAudioURL)
         var finalRegistry = SpeakerIDRegistry()
         return finalRegistry.canonicalize(ranges)
+    }
+
+    func finalizeWithFallback(systemAudioURL: URL) async -> DiarizationFinalization {
+        do {
+            return DiarizationFinalization(
+                ranges: try await finalize(systemAudioURL: systemAudioURL),
+                isAuthoritative: true,
+                warning: nil
+            )
+        } catch {
+            return DiarizationFinalization(
+                ranges: liveRanges,
+                isAuthoritative: false,
+                warning: "Whole-call speaker analysis failed. Tentative speaker labels were preserved."
+            )
+        }
     }
 
     func currentLiveRanges() -> [DiarizationRange] {
@@ -89,11 +111,18 @@ actor LocalDiarizationService {
 final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
     private let liveManager = DiarizerManager()
     private let offlineManager = OfflineDiarizerManager()
+    private let modelDirectory: URL
+
+    init(modelDirectory: URL? = nil) {
+        self.modelDirectory = modelDirectory
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Ears/Models/FluidAudio", isDirectory: true)
+    }
 
     func prepareModels() async throws {
-        let models = try await DiarizerModels.downloadIfNeeded()
+        let models = try await DiarizerModels.downloadIfNeeded(to: modelDirectory)
         liveManager.initialize(models: models)
-        try await offlineManager.prepareModels()
+        try await offlineManager.prepareModels(directory: modelDirectory)
     }
 
     func diarize(samples: [Float]) async throws -> [DiarizationRange] {

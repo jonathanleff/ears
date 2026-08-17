@@ -1,12 +1,12 @@
 # Ears
 
-Ears is a private, local-first macOS call transcription app. It captures system audio and the microphone as separate channels, transcribes both with WhisperKit, labels the result as **Me** and **Others**, and lets you review the final transcript before inserting it into another app.
+Ears is a private, local-first macOS call transcription app. It captures system audio and the microphone as separate channels, transcribes both with WhisperKit, keeps the microphone labeled **Me**, and uses FluidAudio to identify remote speakers within each session.
 
 ## Requirements
 
 - Apple-silicon Mac running macOS 15 or newer
 - Full Xcode 16 or newer (the standalone Command Line Tools are insufficient for a macOS 15 app)
-- Approximately 1 GB of free disk space for the default Core ML model and app data
+- Approximately 1 GB of free disk space for the 626 MB Whisper model, approximately 129 MB of FluidAudio diarization assets, and app data
 
 ## Build and run
 
@@ -23,9 +23,10 @@ The build script uses a stable designated requirement for local ad-hoc signing, 
 ## Usage
 
 - Press `⌥⌘R` or choose **Start Recording** from the menu bar.
-- Keep the transcript window open to see live, timestamped hypotheses. Dim text is still unstable.
+- Keep the transcript window open to see live, timestamped hypotheses. Remote `Speaker N` labels are tentative until the recording finishes; dim text is still unstable.
 - Watch the independent **Me** and **Others** meters to confirm that both inputs are arriving. Amber text with a warning icon is low confidence and must be corroborated before Ears keeps it.
 - Press `⌥⌘R` or **Stop** to finalize.
+- Rename detected speakers from the ready-state speaker list. Renames update label prefixes atomically without rerunning inference or replacing body edits.
 - Edit the transcript, then choose **Insert into …** or **Copy**.
 - Rename saved sessions from the sidebar, or Command/Shift-select completed and interrupted sessions to delete them together. Ears always confirms whether deletion removes saved transcript files, temporary recovery audio, or both.
 
@@ -36,6 +37,14 @@ Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions
 Settings can enable an opt-in diagnostic report for each session. Reports are stored beside saved sessions as `*.diagnostics.json` and contain sanitized candidate text, source channel, RMS, Whisper no-speech probability, average log probability, processing latency, and the accept/reject decision. They never contain audio. Deleting a session also deletes its report, and successful finalization continues to remove temporary recovery audio.
 
 See [Transcription validation](Docs/TranscriptionValidation.md) for the confidence policy and repeatable smoke/endurance procedure.
+See [Diarization validation](Docs/DiarizationValidation.md) for the two-voice fixture, real-model integration gate, performance record, and bounded-memory procedure.
+
+## Third-party models
+
+- [FluidAudio](https://github.com/FluidInference/FluidAudio) 0.15.5 is used under the Apache License 2.0.
+- [FluidInference speaker diarization Core ML models](https://huggingface.co/FluidInference/speaker-diarization-coreml) are licensed CC BY 4.0. Model attribution: FluidInference.
+
+FluidAudio and its model assets are downloaded only during explicit local-model setup. Audio, embeddings, speaker assignments, names, and transcripts remain on the Mac.
 
 ## Tests
 

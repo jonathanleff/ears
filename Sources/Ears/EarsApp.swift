@@ -56,6 +56,7 @@ private struct MainWindow: View {
     @State private var selection: Set<SidebarItemID> = []
     @State private var deletionRequest: DeletionRequest?
     @State private var renameRequest: RenameRequest?
+    @State private var speakerRenameRequest: SpeakerRenameRequest?
 
     var body: some View {
         NavigationSplitView {
@@ -177,6 +178,11 @@ private struct MainWindow: View {
         .sheet(item: $renameRequest) { request in
             RenameSessionSheet(session: request.session, currentTitle: model.title(for: request.session)) { title in
                 model.renameSession(request.session, to: title)
+            }
+        }
+        .sheet(item: $speakerRenameRequest) { request in
+            RenameSpeakerSheet(request: request) { name in
+                model.renameSpeaker(request.speakerID, to: name)
             }
         }
     }
@@ -308,10 +314,42 @@ private struct MainWindow: View {
     @ViewBuilder
     private var transcriptContent: some View {
         if model.state == .ready {
-            TextEditor(text: $model.editedTranscript)
-                .font(.body.monospaced())
-                .padding(8)
-                .onChange(of: model.editedTranscript) { _, _ in model.saveEdits() }
+            VStack(spacing: 0) {
+                if !speakerIDs.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            Text("Speakers").font(.caption).foregroundStyle(.secondary)
+                            ForEach(speakerIDs, id: \.self) { speakerID in
+                                Button {
+                                    speakerRenameRequest = SpeakerRenameRequest(
+                                        speakerID: speakerID,
+                                        currentName: model.currentSession?.speakerNames[speakerID]
+                                            ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
+                                        otherNames: Set(model.currentSession?.speakerNames.compactMap { key, value in
+                                            key == speakerID ? nil : value
+                                        } ?? [])
+                                    )
+                                } label: {
+                                    Label(
+                                        model.currentSession?.speakerNames[speakerID]
+                                            ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
+                                        systemImage: "person.wave.2"
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                .help("Rename this speaker throughout the session")
+                            }
+                        }
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
+                    }
+                    Divider()
+                }
+                TextEditor(text: $model.editedTranscript)
+                    .font(.body.monospaced())
+                    .padding(8)
+                    .onChange(of: model.editedTranscript) { _, _ in model.saveEdits() }
+            }
         } else if model.visibleSegments.isEmpty {
             ContentUnavailableView(
                 model.isRecording ? "Listening" : "No Transcript Selected",
@@ -327,11 +365,14 @@ private struct MainWindow: View {
                                 Text(TranscriptFormatter.timestamp(segment.startOffset))
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
-                                Text(segment.source.displayName).fontWeight(.semibold).frame(width: 54, alignment: .leading)
-                                if segment.confidence == .low {
+                                Text(TranscriptFormatter.displayName(for: segment))
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(segment.speakerAssignment?.isTentative == true ? .secondary : .primary)
+                                    .frame(width: 90, alignment: .leading)
+                                if segment.confidence == .low || segment.speakerAssignment?.confidence == .low {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .foregroundStyle(.orange)
-                                        .accessibilityLabel("Low confidence")
+                                        .accessibilityLabel("Uncertain transcription or speaker")
                                     Text(segment.text)
                                         .foregroundStyle(.orange)
                                 } else {
@@ -349,6 +390,14 @@ private struct MainWindow: View {
                 }
             }
         }
+    }
+
+    private var speakerIDs: [String] {
+        Array(model.currentSession?.speakerNames.keys ?? Dictionary<String, String>().keys)
+            .sorted { lhs, rhs in
+                TranscriptFormatter.defaultSpeakerName(for: lhs)
+                    .localizedStandardCompare(TranscriptFormatter.defaultSpeakerName(for: rhs)) == .orderedAscending
+            }
     }
 
     private var actionBar: some View {
@@ -405,6 +454,13 @@ private struct RenameRequest: Identifiable {
     var id: UUID { session.id }
 }
 
+private struct SpeakerRenameRequest: Identifiable {
+    let speakerID: String
+    let currentName: String
+    let otherNames: Set<String>
+    var id: String { speakerID }
+}
+
 private struct RenameSessionSheet: View {
     let session: TranscriptSession
     let onSave: (String) -> Void
@@ -446,6 +502,56 @@ private struct RenameSessionSheet: View {
     }
 }
 
+private struct RenameSpeakerSheet: View {
+    let request: SpeakerRenameRequest
+    let onSave: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+
+    init(request: SpeakerRenameRequest, onSave: @escaping (String) -> Void) {
+        self.request = request
+        self.onSave = onSave
+        _name = State(initialValue: request.currentName)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Rename Speaker").font(.headline)
+            TextField("Speaker name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(save)
+            if hasCollision {
+                Text("Speaker names must be unique within this session.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Save", action: save)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(cleanedName.isEmpty || hasCollision)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private var cleanedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasCollision: Bool {
+        request.otherNames.contains { $0.caseInsensitiveCompare(cleanedName) == .orderedSame }
+    }
+
+    private func save() {
+        guard !cleanedName.isEmpty, !hasCollision else { return }
+        onSave(cleanedName)
+        dismiss()
+    }
+}
+
 private struct SettingsView: View {
     @ObservedObject var model: AppModel
 
@@ -453,12 +559,15 @@ private struct SettingsView: View {
         Form {
             Section("Local model") {
                 Text(LocalTranscriptionService.modelName).font(.body.monospaced())
+                Text("FluidAudio speaker diarization 0.15.5 (approximately 129 MB)")
+                    .font(.caption)
                 if let progress = model.modelProgress {
                     ProgressView(value: progress) { Text("Downloading…") }
                 } else {
                     Button("Download and Verify Model") { model.downloadModel() }
                 }
-                Text("Once installed, transcription runs offline.").foregroundStyle(.secondary)
+                Text("Once installed, transcription and speaker analysis run offline. Audio is never uploaded.")
+                    .foregroundStyle(.secondary)
             }
             Section("Permissions") {
                 LabeledContent("Microphone", value: PermissionManager.hasMicrophonePermission ? "Granted" : "Required")
