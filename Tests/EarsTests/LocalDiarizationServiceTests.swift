@@ -15,8 +15,9 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
     var failFileDiarization = false
     var windowFailureCount = 0
     var failPreparation = false
+    var resetCount = 0
 
-    func prepareModels() async throws {
+    func prepareModels(allowDownload: Bool) async throws {
         if failPreparation { throw Failure.requested }
         prepared = true
     }
@@ -55,6 +56,10 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
     func setFailPreparation(_ shouldFail: Bool) {
         failPreparation = shouldFail
     }
+
+    func resetSession() async {
+        resetCount += 1
+    }
 }
 
 private actor DiarizationConcurrencyProbe {
@@ -74,7 +79,7 @@ private actor DiarizationConcurrencyProbe {
 private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
     let probe = DiarizationConcurrencyProbe()
 
-    func prepareModels() async throws {}
+    func prepareModels(allowDownload: Bool) async throws {}
 
     func diarize(samples: [Float]) async throws -> [DiarizationRange] {
         await probe.begin()
@@ -84,6 +89,7 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     }
 
     func diarize(fileURL: URL) async throws -> [DiarizationRange] { [] }
+    func resetSession() async {}
 }
 
 // TS-55-10: Live diarization starts at ten seconds, advances every two seconds, and bounds audio memory.
@@ -140,6 +146,7 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
 
     #expect(await service.bufferedSampleCount == 0)
     #expect(await service.currentLiveRanges().isEmpty)
+    #expect(await backend.resetCount == 1)
 }
 
 // TS-55-13: Whisper word timings survive conversion and receive the rolling-window offset.
@@ -204,6 +211,49 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
         try await service.prepareModels()
     }
     #expect(await backend.prepared == false)
+}
+
+// TS-55-27: Runtime model loading failure becomes a warning and never blocks transcription.
+@Test func diarizationPreparationCanFallBackWithoutThrowing() async {
+    let backend = FakeDiarizationBackend()
+    await backend.setFailPreparation(true)
+    let service = LocalDiarizationService(backend: backend)
+
+    let warning = await service.prepareModelsWithFallback()
+
+    #expect(warning != nil)
+}
+
+// TS-55-28: Partial diarization assets never satisfy installed-model verification.
+@Test func diarizationModelVerificationRejectsPartialInstallation() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let requiredPaths = [
+        "speaker-diarization/pyannote_segmentation.mlmodelc",
+        "speaker-diarization/wespeaker_v2.mlmodelc",
+        "FluidAudio/speaker-diarization/Segmentation.mlmodelc",
+        "FluidAudio/speaker-diarization/Embedding.mlmodelc",
+        "FluidAudio/speaker-diarization/PldaRho.mlmodelc",
+        "FluidAudio/speaker-diarization/FBank.mlmodelc",
+        "FluidAudio/speaker-diarization/plda-parameters.json",
+    ]
+
+    try FileManager.default.createDirectory(
+        at: root.appendingPathComponent(requiredPaths[0]),
+        withIntermediateDirectories: true
+    )
+    #expect(!FluidAudioDiarizationBackend.hasInstalledModels(in: root))
+
+    for path in requiredPaths.dropFirst() {
+        let url = root.appendingPathComponent(path)
+        if path.hasSuffix(".mlmodelc") {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        } else {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: url)
+        }
+    }
+    #expect(FluidAudioDiarizationBackend.hasInstalledModels(in: root))
 }
 
 // TS-55-19: Whole-call assignments replace tentative live speaker grouping.
@@ -290,4 +340,13 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     _ = try await (first, second)
 
     #expect(await backend.probe.maximum == 1)
+}
+
+// TS-55-31: Completing an old rename cannot replace a newer history selection.
+@Test @MainActor func speakerRenameOnlyRefreshesItsStillVisibleSession() {
+    let renamedID = UUID()
+
+    #expect(AppModel.shouldPresentRenamedSession(renamedID, currentSessionID: renamedID))
+    #expect(!AppModel.shouldPresentRenamedSession(renamedID, currentSessionID: UUID()))
+    #expect(!AppModel.shouldPresentRenamedSession(renamedID, currentSessionID: nil))
 }

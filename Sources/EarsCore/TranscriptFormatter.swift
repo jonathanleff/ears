@@ -71,7 +71,8 @@ public enum TranscriptFormatter {
         guard segment.source == .others, let assignment = segment.speakerAssignment else {
             return segment.source.displayName
         }
-        let baseName = assignment.speakerID.map { speakerNames[$0] ?? defaultSpeakerName(for: $0) } ?? "Others"
+        let baseName = assignment.speakerID.map { speakerNames[$0] ?? defaultSpeakerName(for: $0) }
+            ?? (assignment.isUnknown ? "Unknown Speaker" : "Others")
         return assignment.confidence == .low ? "\(baseName)?" : baseName
     }
 

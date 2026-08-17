@@ -186,3 +186,63 @@ import Testing
     #expect(aligned[0].speakerAssignment?.speakerID == "remote-1")
     #expect(aligned[0].speakerAssignment?.confidence == .low)
 }
+
+// TS-55-25: Uncovered audio amid valid ranges is explicitly unknown, not generic Others.
+@Test func uncoveredWordWithDisagreeingNeighborsIsUnknown() {
+    let segment = TranscriptSegment(
+        source: .others,
+        startOffset: 0,
+        endOffset: 3,
+        text: "One mystery two",
+        isFinal: true,
+        words: [
+            TranscriptWord(text: "One", startOffset: 0, endOffset: 0.8, probability: 0.9),
+            TranscriptWord(text: " mystery", startOffset: 1.1, endOffset: 1.8, probability: 0.8),
+            TranscriptWord(text: " two", startOffset: 2.1, endOffset: 3, probability: 0.9),
+        ]
+    )
+    let ranges = [
+        DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 0.9, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-2", startOffset: 2, endOffset: 3, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: false)
+
+    #expect(aligned[1].speakerAssignment?.isUnknown == true)
+    #expect(TranscriptFormatter.displayName(for: aligned[1]) == "Unknown Speaker?")
+}
+
+// TS-55-26: Total diarization failure retains the channel-level Others fallback.
+@Test func noDiarizationRangesUseOthersFallback() {
+    let segment = TranscriptSegment(source: .others, startOffset: 0, endOffset: 1, text: "Fallback", isFinal: true)
+
+    let aligned = SpeakerAttributor.align([segment], to: [], tentative: true)
+
+    #expect(aligned[0].speakerAssignment?.isUnknown == false)
+    #expect(TranscriptFormatter.displayName(for: aligned[0]) == "Others?")
+}
+
+// TS-55-30: Long uncovered spans are never treated as short inherited interjections.
+@Test func longUncoveredWordDoesNotInheritSpeaker() {
+    let segment = TranscriptSegment(
+        source: .others,
+        startOffset: 0,
+        endOffset: 11,
+        text: "Before long gap after",
+        isFinal: true,
+        words: [
+            TranscriptWord(text: "Before", startOffset: 0, endOffset: 0.9, probability: 0.9),
+            TranscriptWord(text: " long gap", startOffset: 1, endOffset: 10, probability: 0.5),
+            TranscriptWord(text: " after", startOffset: 10.1, endOffset: 11, probability: 0.9),
+        ]
+    )
+    let ranges = [
+        DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 0.9, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-1", startOffset: 10.1, endOffset: 11, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: false)
+
+    #expect(aligned.count == 3)
+    #expect(aligned[1].speakerAssignment?.isUnknown == true)
+}

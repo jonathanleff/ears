@@ -12,7 +12,7 @@ import Testing
     #expect(FileManager.default.fileExists(atPath: fixture.path), "Run Scripts/generate-diarization-fixture.swift first.")
 
     let backend = FluidAudioDiarizationBackend()
-    try await backend.prepareModels()
+    try await backend.prepareModels(allowDownload: true)
     let audioFile = try AVAudioFile(forReading: fixture)
     let buffer = AVAudioPCMBuffer(
         pcmFormat: audioFile.processingFormat,

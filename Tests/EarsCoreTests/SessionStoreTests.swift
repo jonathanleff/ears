@@ -193,6 +193,28 @@ import Testing
     #expect(text == "[00:00] Ada: Hello")
 }
 
+// TS-55-29: A failed text replacement rolls the JSON side of a speaker rename back.
+@Test func speakerRenameRollsBackJSONWhenTextCommitFails() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        userEdits: "[00:00] Speaker 1: Body",
+        speakerNames: ["remote-1": "Speaker 1"]
+    )
+    try await store.save(session)
+    let textURL = root.appendingPathComponent("Sessions/\(session.id.uuidString).txt")
+    try FileManager.default.removeItem(at: textURL)
+    try FileManager.default.createDirectory(at: textURL, withIntermediateDirectories: false)
+
+    await #expect(throws: (any Error).self) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "Ada")
+    }
+
+    #expect(try await store.session(id: session.id)?.speakerNames["remote-1"] == "Speaker 1")
+}
+
 @Test func mixedBulkDeletionRemovesOnlySelectedData() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }

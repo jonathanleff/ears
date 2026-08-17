@@ -43,17 +43,37 @@ public struct SpeakerAssignment: Codable, Hashable, Sendable {
     public var confidence: SpeakerAssignmentConfidence
     public var isOverlapping: Bool
     public var isTentative: Bool
+    public var isUnknown: Bool
 
     public init(
         speakerID: String?,
         confidence: SpeakerAssignmentConfidence,
         isOverlapping: Bool = false,
-        isTentative: Bool = false
+        isTentative: Bool = false,
+        isUnknown: Bool = false
     ) {
         self.speakerID = speakerID
         self.confidence = confidence
         self.isOverlapping = isOverlapping
         self.isTentative = isTentative
+        self.isUnknown = isUnknown
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case speakerID
+        case confidence
+        case isOverlapping
+        case isTentative
+        case isUnknown
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        speakerID = try container.decodeIfPresent(String.self, forKey: .speakerID)
+        confidence = try container.decode(SpeakerAssignmentConfidence.self, forKey: .confidence)
+        isOverlapping = try container.decodeIfPresent(Bool.self, forKey: .isOverlapping) ?? false
+        isTentative = try container.decodeIfPresent(Bool.self, forKey: .isTentative) ?? false
+        isUnknown = try container.decodeIfPresent(Bool.self, forKey: .isUnknown) ?? false
     }
 }
 

@@ -3,9 +3,10 @@ import FluidAudio
 import Foundation
 
 protocol SpeakerDiarizationBackend: Sendable {
-    func prepareModels() async throws
+    func prepareModels(allowDownload: Bool) async throws
     func diarize(samples: [Float]) async throws -> [DiarizationRange]
     func diarize(fileURL: URL) async throws -> [DiarizationRange]
+    func resetSession() async
 }
 
 struct DiarizationFinalization: Sendable {
@@ -34,8 +35,21 @@ actor LocalDiarizationService {
 
     var bufferedSampleCount: Int { audioWindow.samples.count }
 
-    func prepareModels() async throws {
-        try await backend.prepareModels()
+    static func modelsAreInstalled(in modelRoot: URL) -> Bool {
+        FluidAudioDiarizationBackend.hasInstalledModels(in: modelRoot)
+    }
+
+    func prepareModels(allowDownload: Bool = true) async throws {
+        try await backend.prepareModels(allowDownload: allowDownload)
+    }
+
+    func prepareModelsWithFallback() async -> String? {
+        do {
+            try await prepareModels(allowDownload: false)
+            return nil
+        } catch {
+            return "Local speaker models are unavailable. Transcription will continue with Others? labels."
+        }
     }
 
     func ingest(samples: [Float], at timestamp: TimeInterval) async throws -> [DiarizationRange]? {
@@ -103,8 +117,10 @@ actor LocalDiarizationService {
         liveRanges
     }
 
-    func reset() {
+    func reset() async {
         sessionGeneration += 1
+        await waitForLiveAnalysis()
+        await backend.resetSession()
         audioWindow.removeAll()
         liveRegistry = SpeakerIDRegistry()
         liveRanges.removeAll(keepingCapacity: false)
@@ -146,7 +162,28 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
                 .appendingPathComponent("Ears/Models/FluidAudio", isDirectory: true)
     }
 
-    func prepareModels() async throws {
+    static func hasInstalledModels(in modelRoot: URL) -> Bool {
+        let requiredPaths = [
+            "speaker-diarization/pyannote_segmentation.mlmodelc",
+            "speaker-diarization/wespeaker_v2.mlmodelc",
+            "FluidAudio/speaker-diarization/Segmentation.mlmodelc",
+            "FluidAudio/speaker-diarization/Embedding.mlmodelc",
+            "FluidAudio/speaker-diarization/PldaRho.mlmodelc",
+            "FluidAudio/speaker-diarization/FBank.mlmodelc",
+            "FluidAudio/speaker-diarization/plda-parameters.json",
+        ]
+        return requiredPaths.allSatisfy { relativePath in
+            FileManager.default.fileExists(
+                atPath: modelRoot.appendingPathComponent(relativePath).path
+            )
+        }
+    }
+
+    func prepareModels(allowDownload: Bool) async throws {
+        let modelRoot = modelDirectory.deletingLastPathComponent()
+        guard allowDownload || Self.hasInstalledModels(in: modelRoot) else {
+            throw FluidAudioBackendError.modelsNotInstalled
+        }
         let models = try await DiarizerModels.downloadIfNeeded(to: modelDirectory)
         liveManager.initialize(models: models)
         try await offlineManager.prepareModels(directory: modelDirectory)
@@ -160,6 +197,10 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         map(try await offlineManager.process(fileURL))
     }
 
+    func resetSession() async {
+        liveManager.speakerManager.reset()
+    }
+
     private func map(_ result: DiarizationResult) -> [DiarizationRange] {
         result.segments.map { segment in
             DiarizationRange(
@@ -169,5 +210,13 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
                 qualityScore: segment.qualityScore
             )
         }
+    }
+}
+
+private enum FluidAudioBackendError: LocalizedError {
+    case modelsNotInstalled
+
+    var errorDescription: String? {
+        "The local speaker diarization assets are missing or incomplete."
     }
 }

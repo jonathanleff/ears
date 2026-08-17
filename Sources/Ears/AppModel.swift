@@ -30,6 +30,7 @@ final class AppModel: ObservableObject {
     private let postProcessor: any TranscriptPostProcessor = NoOpTranscriptPostProcessor()
     private var transcriber: LocalTranscriptionService
     private let diarizer = LocalDiarizationService()
+    private let modelRoot: URL
     private var modelFolder: URL?
     private var timer: Timer?
     private var meterTimer: Timer?
@@ -57,6 +58,13 @@ final class AppModel: ObservableObject {
         SpeakerAttributor.align(segments, to: ranges, tentative: true)
     }
 
+    nonisolated static func shouldPresentRenamedSession(
+        _ renamedSessionID: UUID,
+        currentSessionID: UUID?
+    ) -> Bool {
+        renamedSessionID == currentSessionID
+    }
+
     private var isFailureState: Bool {
         switch state {
         case .permissionRequired, .modelUnavailable, .failed: true
@@ -65,7 +73,7 @@ final class AppModel: ObservableObject {
     }
 
     init() {
-        let modelRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        modelRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Ears/Models", isDirectory: true)
         transcriber = LocalTranscriptionService(modelDirectory: modelRoot)
         hotkey.register { [weak self] in self?.toggleRecording() }
@@ -77,7 +85,8 @@ final class AppModel: ObservableObject {
             try await refreshLibrary()
             if let path = UserDefaults.standard.string(forKey: "EarsModelFolder"),
                FileManager.default.fileExists(atPath: path),
-               UserDefaults.standard.bool(forKey: "EarsDiarizationModelInstalled") {
+               UserDefaults.standard.bool(forKey: "EarsDiarizationModelInstalled"),
+               LocalDiarizationService.modelsAreInstalled(in: modelRoot) {
                 modelFolder = URL(fileURLWithPath: path)
                 statusMessage = "Local model installed"
             } else {
@@ -94,15 +103,13 @@ final class AppModel: ObservableObject {
         statusMessage = "Downloading local model…"
         Task {
             do {
-                let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                    .appendingPathComponent("Ears/Models", isDirectory: true)
-                let folder = try await LocalTranscriptionService.downloadModel(to: root) { [weak self] progress in
+                let folder = try await LocalTranscriptionService.downloadModel(to: modelRoot) { [weak self] progress in
                     Task { @MainActor in self?.modelProgress = progress }
                 }
                 try await transcriber.load(modelFolder: folder)
                 await transcriber.reset()
                 statusMessage = "Installing local speaker model…"
-                try await diarizer.prepareModels()
+                try await diarizer.prepareModels(allowDownload: true)
                 await diarizer.reset()
                 modelFolder = folder
                 UserDefaults.standard.set(folder.path, forKey: "EarsModelFolder")
@@ -155,7 +162,7 @@ final class AppModel: ObservableObject {
                 try await transcriber.load(modelFolder: modelFolder)
                 await transcriber.reset()
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
-                try await diarizer.prepareModels()
+                let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
                 await diarizer.reset()
                 let urls = try await store.audioURLs(for: session.id)
                 audioURLs = urls
@@ -173,7 +180,7 @@ final class AppModel: ObservableObject {
                     Task { @MainActor in await self?.handleCaptureFailure(message) }
                 }
                 state = .recording
-                statusMessage = "Recording system audio and microphone"
+                statusMessage = diarizationPreparationWarning ?? "Recording system audio and microphone"
                 startTimer()
             } catch {
                 let startError = error
@@ -341,9 +348,11 @@ final class AppModel: ObservableObject {
                     to: displayName,
                     currentUserEdits: currentEdits
                 )
-                currentSession = renamed
-                visibleSegments = renamed.segments
-                editedTranscript = renamed.userEdits ?? TranscriptFormatter.format(renamed)
+                if Self.shouldPresentRenamedSession(sessionID, currentSessionID: currentSession?.id) {
+                    currentSession = renamed
+                    visibleSegments = renamed.segments
+                    editedTranscript = renamed.userEdits ?? TranscriptFormatter.format(renamed)
+                }
                 try await refreshLibrary()
                 statusMessage = "Speaker renamed"
             } catch {
@@ -433,7 +442,7 @@ final class AppModel: ObservableObject {
                 try await transcriber.load(modelFolder: modelFolder)
                 await transcriber.reset()
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
-                try await diarizer.prepareModels()
+                let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
                 await diarizer.reset()
                 let transcribedSegments = try await transcriber.recover(
                     microphoneURL: URL(fileURLWithPath: record.microphoneAudioPath),
@@ -465,7 +474,7 @@ final class AppModel: ObservableObject {
                 editedTranscript = session.userEdits ?? ""
                 try await refreshLibrary()
                 state = .ready
-                statusMessage = [diarization.warning, diagnosticsWarning]
+                statusMessage = [diarizationPreparationWarning, diarization.warning, diagnosticsWarning]
                     .compactMap { $0 }
                     .joined(separator: " ")
                 if statusMessage.isEmpty { statusMessage = "Recovered transcript ready for review" }

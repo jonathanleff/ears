@@ -101,14 +101,23 @@ public enum SpeakerAttributor {
                 probability: 0
             )]
         var attributed = sourceWords.map { word in
-            AttributedWord(word: word, assignment: assignment(for: word, ranges: ranges, tentative: tentative))
+            AttributedWord(
+                word: word,
+                assignment: assignment(
+                    for: word,
+                    ranges: ranges,
+                    tentative: tentative,
+                    unknownWhenUncovered: !ranges.isEmpty
+                )
+            )
         }
         bridgeUncoveredWords(&attributed, tentative: tentative)
 
         var groups: [[AttributedWord]] = []
         for word in attributed {
             if let last = groups.indices.last,
-               groups[last].last?.assignment.speakerID == word.assignment.speakerID {
+               groups[last].last?.assignment.speakerID == word.assignment.speakerID,
+               groups[last].last?.assignment.isUnknown == word.assignment.isUnknown {
                 groups[last].append(word)
             } else {
                 groups.append([word])
@@ -140,7 +149,8 @@ public enum SpeakerAttributor {
             speakerID: first.speakerID,
             confidence: words.contains { $0.assignment.confidence == .low } ? .low : .high,
             isOverlapping: words.contains { $0.assignment.isOverlapping },
-            isTentative: words.contains { $0.assignment.isTentative }
+            isTentative: words.contains { $0.assignment.isTentative },
+            isUnknown: words.contains { $0.assignment.isUnknown }
         )
     }
 
@@ -156,6 +166,7 @@ public enum SpeakerAttributor {
                   segments[index + 1].source == .others,
                   let speakerID = segments[index - 1].speakerAssignment?.speakerID,
                   segments[index + 1].speakerAssignment?.speakerID == speakerID,
+                  segments[index].endOffset - segments[index].startOffset <= bridgeGap,
                   segments[index].startOffset - segments[index - 1].endOffset <= bridgeGap,
                   segments[index + 1].startOffset - segments[index].endOffset <= bridgeGap else { continue }
             segments[index].speakerAssignment = SpeakerAssignment(
@@ -175,6 +186,7 @@ public enum SpeakerAttributor {
                   let previousAssignment = previous.speakerAssignment,
                   let assignment = segment.speakerAssignment,
                   previousAssignment.speakerID == assignment.speakerID,
+                  previousAssignment.isUnknown == assignment.isUnknown,
                   segment.startOffset - previous.endOffset <= bridgeGap else {
                 coalesced.append(segment)
                 continue
@@ -188,7 +200,8 @@ public enum SpeakerAttributor {
                 speakerID: assignment.speakerID,
                 confidence: previousAssignment.confidence == .low || assignment.confidence == .low ? .low : .high,
                 isOverlapping: previousAssignment.isOverlapping || assignment.isOverlapping,
-                isTentative: previousAssignment.isTentative || assignment.isTentative
+                isTentative: previousAssignment.isTentative || assignment.isTentative,
+                isUnknown: previousAssignment.isUnknown || assignment.isUnknown
             )
             coalesced[coalesced.count - 1] = previous
         }
@@ -198,7 +211,8 @@ public enum SpeakerAttributor {
     private static func assignment(
         for word: TranscriptWord,
         ranges: [DiarizationRange],
-        tentative: Bool
+        tentative: Bool,
+        unknownWhenUncovered: Bool
     ) -> SpeakerAssignment {
         let duration = max(0.01, word.endOffset - word.startOffset)
         var evidence: [String: SpeakerEvidence] = [:]
@@ -213,7 +227,12 @@ public enum SpeakerAttributor {
             return lhs.value.overlap > rhs.value.overlap
         }
         guard let best = ranked.first else {
-            return SpeakerAssignment(speakerID: nil, confidence: .low, isTentative: tentative)
+            return SpeakerAssignment(
+                speakerID: nil,
+                confidence: .low,
+                isTentative: tentative,
+                isUnknown: unknownWhenUncovered
+            )
         }
 
         let runnerUp = ranked.dropFirst().first?.value.overlap ?? 0
@@ -241,6 +260,7 @@ public enum SpeakerAttributor {
             let next = words[index + 1]
             guard let speakerID = previous.assignment.speakerID,
                   next.assignment.speakerID == speakerID,
+                  words[index].word.endOffset - words[index].word.startOffset <= bridgeGap,
                   words[index].word.startOffset - previous.word.endOffset <= bridgeGap,
                   next.word.startOffset - words[index].word.endOffset <= bridgeGap else { continue }
             words[index].assignment = SpeakerAssignment(

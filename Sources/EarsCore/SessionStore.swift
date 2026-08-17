@@ -59,9 +59,21 @@ public actor SessionStore {
             savedSession.title = SessionTitleGenerator.generate(for: savedSession, dateText: dateText)
         }
         let stem = savedSession.id.uuidString
-        try atomicWrite(savedSession, to: sessionsURL.appendingPathComponent("\(stem).json"))
+        let jsonURL = sessionsURL.appendingPathComponent("\(stem).json")
+        let textURL = sessionsURL.appendingPathComponent("\(stem).txt")
+        let previousJSON = try? Data(contentsOf: jsonURL)
         let text = savedSession.userEdits ?? TranscriptFormatter.format(savedSession)
-        try atomicWrite(Data(text.utf8), to: sessionsURL.appendingPathComponent("\(stem).txt"))
+        do {
+            try atomicWrite(savedSession, to: jsonURL)
+            try atomicWrite(Data(text.utf8), to: textURL)
+        } catch {
+            if let previousJSON {
+                try? atomicWrite(previousJSON, to: jsonURL)
+            } else {
+                try? FileManager.default.removeItem(at: jsonURL)
+            }
+            throw error
+        }
     }
 
     public func session(id: UUID) throws -> TranscriptSession? {
