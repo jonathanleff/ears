@@ -49,7 +49,14 @@ final class AppModel: ObservableObject {
     var isRecording: Bool { state == .recording }
     var canStart: Bool { state == .idle || state == .ready || isFailureState }
     var canInsert: Bool { state == .ready && !editedTranscript.isEmpty }
-    var canSelectHistory: Bool { state.allowsHistorySelection }
+    var canSelectHistory: Bool {
+        state.allowsHistorySelection
+            && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker)
+    }
+    var canEditTranscript: Bool {
+        state == .ready
+            && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker)
+    }
     var recoveringSessionID: UUID? { recoveryOperations.recoveringSessionID }
 
     nonisolated static func applyingLiveDiarization(
@@ -76,6 +83,10 @@ final class AppModel: ObservableObject {
             oldName: oldName,
             newName: newName
         )
+    }
+
+    nonisolated static func allowsTranscriptInteraction(isRenamingSpeaker: Bool) -> Bool {
+        !isRenamingSpeaker
     }
 
     private var isFailureState: Bool {

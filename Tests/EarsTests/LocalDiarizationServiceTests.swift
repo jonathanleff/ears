@@ -94,7 +94,12 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
         return []
     }
 
-    func diarize(fileURL: URL) async throws -> [DiarizationRange] { [] }
+    func diarize(fileURL: URL) async throws -> [DiarizationRange] {
+        await probe.begin()
+        try await Task.sleep(for: .milliseconds(50))
+        await probe.end()
+        return []
+    }
     func resetSession() async {}
 }
 
@@ -382,6 +387,20 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(await backend.probe.maximum == 1)
 }
 
+// TS-55-35: Whole-call and live model work never overlap on the backend.
+@Test func offlineFinalizationBlocksLiveInference() async throws {
+    let backend = SlowDiarizationBackend()
+    let service = LocalDiarizationService(backend: backend)
+    let tenSeconds = Array(repeating: Float.zero, count: 10 * LocalDiarizationService.sampleRate)
+
+    async let final = service.finalize(systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf"))
+    try await Task.sleep(for: .milliseconds(5))
+    async let live = service.ingest(samples: tenSeconds, at: 0)
+    _ = try await (final, live)
+
+    #expect(await backend.probe.maximum == 1)
+}
+
 // TS-55-31: Completing an old rename cannot replace a newer history selection.
 @Test @MainActor func speakerRenameOnlyRefreshesItsStillVisibleSession() {
     let renamedID = UUID()
@@ -402,4 +421,10 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     )
 
     #expect(merged == "[00:00] José: revised body\n\n[00:02] Me: unchanged")
+}
+
+// TS-55-36: Editor/history interaction is locked while an atomic speaker rename is in flight.
+@Test @MainActor func speakerRenameTemporarilyLocksTranscriptInteraction() {
+    #expect(AppModel.allowsTranscriptInteraction(isRenamingSpeaker: false))
+    #expect(!AppModel.allowsTranscriptInteraction(isRenamingSpeaker: true))
 }

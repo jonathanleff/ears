@@ -105,6 +105,8 @@ actor LocalDiarizationService {
         guard !modelPreparationFailed else {
             throw FluidAudioBackendError.modelsNotPrepared
         }
+        isAnalyzingLiveWindow = true
+        defer { finishLiveAnalysis() }
         let ranges = try await backend.diarize(fileURL: systemAudioURL)
         var finalRegistry = SpeakerIDRegistry()
         return finalRegistry.canonicalize(ranges)

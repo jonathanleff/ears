@@ -348,6 +348,7 @@ private struct MainWindow: View {
                 TextEditor(text: $model.editedTranscript)
                     .font(.body.monospaced())
                     .padding(8)
+                    .disabled(!model.canEditTranscript)
                     .onChange(of: model.editedTranscript) { _, _ in model.saveEdits() }
             }
         } else if model.visibleSegments.isEmpty {
