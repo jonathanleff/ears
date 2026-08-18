@@ -22,7 +22,7 @@ struct EarsApp: App {
 
         Settings {
             SettingsView(model: model)
-                .frame(width: 520, height: 500)
+                .frame(width: 540, height: 560)
                 .onOpenURL { model.handleGoogleSignInURL($0) }
         }
     }
@@ -58,6 +58,7 @@ private struct MainWindow: View {
     @State private var selection: Set<SidebarItemID> = []
     @State private var deletionRequest: DeletionRequest?
     @State private var renameRequest: RenameRequest?
+    @State private var speakerRenameRequest: SpeakerRenameRequest?
     @State private var insertionRequest: InsertionRequest?
 
     var body: some View {
@@ -206,6 +207,11 @@ private struct MainWindow: View {
         .sheet(item: $renameRequest) { request in
             RenameSessionSheet(session: request.session, currentTitle: model.title(for: request.session)) { title in
                 model.renameSession(request.session, to: title)
+            }
+        }
+        .sheet(item: $speakerRenameRequest) { request in
+            RenameSpeakerSheet(request: request) { name in
+                model.renameSpeaker(request.speakerID, to: name)
             }
         }
         .sheet(item: $insertionRequest) { request in
@@ -367,10 +373,58 @@ private struct MainWindow: View {
     @ViewBuilder
     private var transcriptContent: some View {
         if model.state == .ready {
-            TextEditor(text: $model.editedTranscript)
-                .font(.body.monospaced())
-                .padding(8)
-                .onChange(of: model.editedTranscript) { _, _ in model.saveEdits() }
+            VStack(spacing: 0) {
+                if !speakerIDs.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            Toggle("Speaker labels", isOn: Binding(
+                                get: { model.currentSession?.diarizationEnabled ?? false },
+                                set: { model.setDiarizationEnabled($0) }
+                            ))
+                            .toggleStyle(.switch)
+                            .disabled(!model.canToggleDiarization)
+                            if model.currentSession?.diarizationEngine == .experimentalSortformerHybrid {
+                                Text("Beta")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(.orange.opacity(0.16), in: Capsule())
+                            }
+                            Divider().frame(height: 20)
+                            Text("Speakers").font(.caption).foregroundStyle(.secondary)
+                            ForEach(speakerIDs, id: \.self) { speakerID in
+                                Button {
+                                    speakerRenameRequest = SpeakerRenameRequest(
+                                        speakerID: speakerID,
+                                        currentName: model.currentSession?.speakerNames[speakerID]
+                                            ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
+                                        otherNames: Set(model.currentSession?.speakerNames.compactMap { key, value in
+                                            key == speakerID ? nil : value
+                                        } ?? [])
+                                    )
+                                } label: {
+                                    Label(
+                                        model.currentSession?.speakerNames[speakerID]
+                                            ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
+                                        systemImage: "person.wave.2"
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(!model.canRenameSpeakers)
+                                .help("Rename this speaker throughout the session")
+                            }
+                        }
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
+                    }
+                    Divider()
+                }
+                TextEditor(text: $model.editedTranscript)
+                    .font(.body.monospaced())
+                    .padding(8)
+                    .disabled(!model.canEditTranscript)
+                    .onChange(of: model.editedTranscript) { _, _ in model.saveEdits() }
+            }
         } else if model.visibleSegments.isEmpty {
             ContentUnavailableView(
                 model.isRecording ? "Listening" : "No Transcript Selected",
@@ -386,11 +440,14 @@ private struct MainWindow: View {
                                 Text(TranscriptFormatter.timestamp(segment.startOffset))
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
-                                Text(segment.source.displayName).fontWeight(.semibold).frame(width: 54, alignment: .leading)
-                                if segment.confidence == .low {
+                                Text(TranscriptFormatter.displayName(for: segment))
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(segment.speakerAssignment?.isTentative == true ? .secondary : .primary)
+                                    .frame(width: 90, alignment: .leading)
+                                if segment.confidence == .low || segment.speakerAssignment?.confidence == .low {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .foregroundStyle(.orange)
-                                        .accessibilityLabel("Low confidence")
+                                        .accessibilityLabel("Uncertain transcription or speaker")
                                     Text(segment.text)
                                         .foregroundStyle(.orange)
                                 } else {
@@ -408,6 +465,18 @@ private struct MainWindow: View {
                 }
             }
         }
+    }
+
+    private var speakerIDs: [String] {
+        let named = Set(model.currentSession?.speakerNames.keys ?? Dictionary<String, String>().keys)
+        let assigned = Set(model.currentSession?.segments.compactMap {
+            $0.source == .others ? $0.speakerAssignment?.speakerID : nil
+        } ?? [])
+        return Array(named.union(assigned))
+            .sorted { lhs, rhs in
+                TranscriptFormatter.defaultSpeakerName(for: lhs)
+                    .localizedStandardCompare(TranscriptFormatter.defaultSpeakerName(for: rhs)) == .orderedAscending
+            }
     }
 
     private var actionBar: some View {
@@ -513,6 +582,13 @@ private struct DeletionRequest: Identifiable {
 private struct RenameRequest: Identifiable {
     let session: TranscriptSession
     var id: UUID { session.id }
+}
+
+private struct SpeakerRenameRequest: Identifiable {
+    let speakerID: String
+    let currentName: String
+    let otherNames: Set<String>
+    var id: String { speakerID }
 }
 
 private struct InsertionRequest: Identifiable {
@@ -624,6 +700,64 @@ private struct RenameSessionSheet: View {
     }
 }
 
+private struct RenameSpeakerSheet: View {
+    let request: SpeakerRenameRequest
+    let onSave: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+
+    init(request: SpeakerRenameRequest, onSave: @escaping (String) -> Void) {
+        self.request = request
+        self.onSave = onSave
+        _name = State(initialValue: request.currentName)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Rename Speaker").font(.headline)
+            TextField("Speaker name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(save)
+            if hasCollision {
+                Text("Speaker names must be unique within this session.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if hasReservedName {
+                Text("Me is reserved for the microphone speaker.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Save", action: save)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(cleanedName.isEmpty || hasCollision || hasReservedName)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private var cleanedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasCollision: Bool {
+        request.otherNames.contains { $0.caseInsensitiveCompare(cleanedName) == .orderedSame }
+    }
+
+    private var hasReservedName: Bool {
+        SessionStore.isReservedSpeakerName(cleanedName)
+    }
+
+    private func save() {
+        guard !cleanedName.isEmpty, !hasCollision, !hasReservedName else { return }
+        onSave(cleanedName)
+        dismiss()
+    }
+}
+
 private struct SettingsView: View {
     @ObservedObject var model: AppModel
 
@@ -631,12 +765,15 @@ private struct SettingsView: View {
         Form {
             Section("Local model") {
                 Text(LocalTranscriptionService.modelName).font(.body.monospaced())
+                Text("FluidAudio speaker diarization 0.15.5 (approximately 129 MB)")
+                    .font(.caption)
                 if let progress = model.modelProgress {
                     ProgressView(value: progress) { Text("Downloading…") }
                 } else {
                     Button("Download and Verify Model") { model.downloadModel() }
                 }
-                Text("Once installed, transcription runs offline.").foregroundStyle(.secondary)
+                Text("Once installed, transcription and speaker analysis run offline. Audio is never uploaded.")
+                    .foregroundStyle(.secondary)
             }
             Section("Permissions") {
                 LabeledContent("Microphone", value: PermissionManager.hasMicrophonePermission ? "Granted" : "Required")
@@ -644,6 +781,28 @@ private struct SettingsView: View {
                 Button("Request Required Permissions") { model.requestPermissions() }
                 Text("Screen & System Audio Recording permission is checked by macOS when capture starts.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Experimental speaker diarization") {
+                Toggle("Use Sortformer hybrid for future recordings", isOn: $model.experimentalSortformerEnabled)
+                    .disabled(!model.experimentalSortformerModelInstalled || !model.canManageExperimentalDiarization)
+                if model.experimentalSortformerModelProgress != nil {
+                    ProgressView("Downloading and compiling beta model…")
+                } else {
+                    Button(
+                        model.experimentalSortformerModelInstalled
+                            ? "Verify or Reinstall Beta Model"
+                            : "Install Beta Model"
+                    ) {
+                        model.downloadExperimentalSortformerModel()
+                    }
+                    .disabled(!model.canManageExperimentalDiarization)
+                }
+                Text("Optional approximately 252 MB high-context Sortformer model. It supplies speech boundaries, while the installed WeSpeaker model clusters identities beyond Sortformer's four slots. Processing remains offline and may add finalization time.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("Speaker labels can be shown or hidden for each finished transcript without rerunning inference. Transcript body edits are preserved.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             GoogleAccountSettingsView(
                 account: model.googleAccount,
@@ -656,10 +815,17 @@ private struct SettingsView: View {
             }
             Section("Diagnostics") {
                 Toggle("Save local transcription diagnostics", isOn: $model.diagnosticsEnabled)
-                Text("When enabled, Ears saves candidate text, confidence metrics, channel, and processing latency beside the session. Successful-session audio is still deleted.")
+                Text("When enabled, Ears saves candidate text, confidence metrics, channel, and processing latency beside the session. This setting does not retain audio.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text("~/Library/Application Support/Ears/Sessions/*.diagnostics.json")
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                Toggle("Retain system audio for diarization debugging", isOn: $model.diarizationDebugAudioEnabled)
+                Text("Developer setting. Retains the system-audio channel, which may contain sensitive speech from other call participants, until you delete the session. Microphone audio is still deleted. Nothing is uploaded.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("~/Library/Application Support/Ears/Sessions/*.diarization.caf\n~/Library/Application Support/Ears/Sessions/*.diarization.json")
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
             }

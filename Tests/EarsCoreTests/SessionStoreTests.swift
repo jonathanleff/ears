@@ -42,6 +42,139 @@ import Testing
     #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
 }
 
+// TS-D1: Successful finalization keeps deleting both recovery channels when debug retention is disabled.
+@Test func successfulRecoveryDeletesAllAudioWhenDiarizationDebugRetentionIsDisabled() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready)
+    let urls = try await store.audioURLs(for: session.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try Data("system".utf8).write(to: urls.system)
+
+    try await store.completeRecovery(for: session.id, retainingSystemAudio: false)
+
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+    #expect(!FileManager.default.fileExists(atPath: await store.retainedSystemAudioURL(for: session.id).path))
+}
+
+// TS-D2: Debug retention moves only the remote/system channel out of Recovery.
+@Test func successfulRecoveryRetainsOnlySystemAudioWhenDiarizationDebugRetentionIsEnabled() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready)
+    let urls = try await store.audioURLs(for: session.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try Data("system".utf8).write(to: urls.system)
+
+    try await store.completeRecovery(for: session.id, retainingSystemAudio: true)
+
+    let retainedURL = await store.retainedSystemAudioURL(for: session.id)
+    #expect(try Data(contentsOf: retainedURL) == Data("system".utf8))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+    #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Sessions/\(session.id.uuidString).microphone.caf").path))
+}
+
+// TS-D2b: Missing system audio never causes the microphone channel to be retained as a substitute.
+@Test func diarizationDebugRetentionNeverSubstitutesMicrophoneAudio() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready)
+    let urls = try await store.audioURLs(for: session.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+
+    try await store.completeRecovery(for: session.id, retainingSystemAudio: true)
+
+    #expect(!FileManager.default.fileExists(atPath: await store.retainedSystemAudioURL(for: session.id).path))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+// TS-D3: Startup cleanup of an already-saved session honors the debug retention setting.
+@Test func completedRecoveryCleanupHonorsDiarizationDebugRetention() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let interrupted = TranscriptSession(status: .interrupted)
+    let urls = try await store.audioURLs(for: interrupted.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try Data("system".utf8).write(to: urls.system)
+    try await store.writeRecovery(RecoveryRecord(
+        session: interrupted,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .meaningful
+    ))
+    var completed = interrupted
+    completed.status = .ready
+    try await store.save(completed)
+
+    let recoveries = try await store.loadRecoveries(retainingSystemAudioForCompletedSessions: true)
+
+    #expect(recoveries.isEmpty)
+    #expect(try Data(contentsOf: await store.retainedSystemAudioURL(for: completed.id)) == Data("system".utf8))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+// TS-D3b: A crash during retention transfer cannot orphan sensitive audio in a hidden staging file.
+@Test func completedRecoveryCleanupReconcilesInterruptedDiarizationAudioTransfer() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let interrupted = TranscriptSession(status: .interrupted)
+    let urls = try await store.audioURLs(for: interrupted.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try await store.writeRecovery(RecoveryRecord(
+        session: interrupted,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .meaningful
+    ))
+    let stagingURL = root.appendingPathComponent(
+        "Sessions/.\(interrupted.id.uuidString).diarization-interrupted.caf"
+    )
+    try Data("system".utf8).write(to: stagingURL)
+    var completed = interrupted
+    completed.status = .ready
+    try await store.save(completed)
+
+    let recoveries = try await store.loadRecoveries(retainingSystemAudioForCompletedSessions: true)
+
+    #expect(recoveries.isEmpty)
+    #expect(try Data(contentsOf: await store.retainedSystemAudioURL(for: completed.id)) == Data("system".utf8))
+    #expect(!FileManager.default.fileExists(atPath: stagingURL.path))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+// TS-D4: Deleting a saved session also removes its retained audio and diarization report.
+@Test func sessionDeletionRemovesDiarizationDebugArtifacts() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready)
+    try await store.save(session)
+    let urls = try await store.audioURLs(for: session.id)
+    try Data("system".utf8).write(to: urls.system)
+    try await store.completeRecovery(for: session.id, retainingSystemAudio: true)
+    let report = DiarizationDiagnosticReport(
+        isAuthoritative: true,
+        warning: nil,
+        ranges: [DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 1, qualityScore: 0.9)]
+    )
+    try await store.saveDiarizationDiagnostics(report, for: session.id)
+    let staleStagingURL = root.appendingPathComponent(
+        "Sessions/.\(session.id.uuidString).diarization-stale.caf"
+    )
+    try Data("stale system".utf8).write(to: staleStagingURL)
+
+    try await store.deleteSessions(ids: [session.id])
+
+    #expect(!FileManager.default.fileExists(atPath: await store.retainedSystemAudioURL(for: session.id).path))
+    #expect(!FileManager.default.fileExists(atPath: staleStagingURL.path))
+    #expect(try await store.diarizationDiagnostics(for: session.id) == nil)
+}
+
 @Test func legacyModelsDecodeWithoutTitlesOrRecoveryMetadata() throws {
     let sessionJSON = #"{"id":"00000000-0000-0000-0000-000000000001","startedAt":0,"status":"ready","segments":[]}"#.data(using: .utf8)!
     let recoveryJSON = #"{"session":{"id":"00000000-0000-0000-0000-000000000001","startedAt":0,"status":"interrupted","segments":[]},"microphoneAudioPath":"/tmp/mic.caf","systemAudioPath":"/tmp/system.caf","updatedAt":100}"#.data(using: .utf8)!
@@ -52,9 +185,47 @@ import Testing
     let recovery = try decoder.decode(RecoveryRecord.self, from: recoveryJSON)
 
     #expect(session.title == nil)
+    #expect(session.diarizationEnabled == false)
     #expect(recovery.audioActivityState == .unknown)
     #expect(recovery.failureReason == nil)
     #expect(recovery.expiresAt == Date(timeIntervalSince1970: 86_500))
+}
+
+// TS-B3: A post-call speaker-label toggle persists JSON and text together.
+@Test func sessionStoreTogglesDiarizationWithoutDiscardingEdits() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let assignment = SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .others,
+                startOffset: 2,
+                endOffset: 3,
+                text: "Original",
+                isFinal: true,
+                speakerAssignment: assignment
+            ),
+        ],
+        userEdits: "[00:02] Speaker 1: Edited body",
+        speakerNames: ["remote-1": "Speaker 1"],
+        diarizationEnabled: true
+    )
+    try await store.save(session)
+
+    let disabled = try await store.setDiarizationEnabled(
+        false,
+        for: session.id,
+        currentUserEdits: session.userEdits
+    )
+
+    #expect(disabled.diarizationEnabled == false)
+    #expect(disabled.userEdits == "[00:02] Others: Edited body")
+    #expect(try await store.session(id: session.id)?.diarizationEnabled == false)
+    let textURL = root.appendingPathComponent("Sessions/\(session.id.uuidString).txt")
+    #expect(try String(contentsOf: textURL, encoding: .utf8) == "[00:02] Others: Edited body")
 }
 
 @Test func generatedSessionTitleUsesDateAndCleanOpeningText() {
@@ -102,6 +273,120 @@ import Testing
     #expect(try await store.session(id: session.id) == nil)
     #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Sessions/\(session.id.uuidString).json").path))
     #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt").path))
+}
+
+// TS-55-8: Renaming a speaker updates every label while preserving transcript body edits.
+@Test func speakerRenamePersistsAcrossSessionWithoutDiscardingEdits() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let assignment = SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(source: .others, startOffset: 0, endOffset: 1, text: "Original", isFinal: true, speakerAssignment: assignment),
+            TranscriptSegment(source: .others, startOffset: 2, endOffset: 3, text: "Again", isFinal: true, speakerAssignment: assignment),
+        ],
+        userEdits: "[00:00] Speaker 1: Manually edited\n[00:02] Speaker 1?: Again"
+    )
+    try await store.save(session)
+
+    let renamed = try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "Jos\u{00E9}")
+
+    #expect(renamed.speakerNames["remote-1"] == "Jos\u{00E9}")
+    #expect(renamed.userEdits == "[00:00] Jos\u{00E9}: Manually edited\n[00:02] Jos\u{00E9}?: Again")
+    #expect(try await store.session(id: session.id)?.speakerNames["remote-1"] == "Jos\u{00E9}")
+    let text = try String(contentsOf: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt"), encoding: .utf8)
+    #expect(text.contains("Manually edited"))
+    #expect(text.contains("Jos\u{00E9}?:"))
+}
+
+// TS-55-9: Empty and colliding speaker names are rejected.
+@Test func speakerRenameValidatesNames() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready, speakerNames: ["remote-1": "Alice", "remote-2": "Bob"])
+    try await store.save(session)
+
+    await #expect(throws: SessionStoreError.emptySpeakerName) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "   ")
+    }
+    await #expect(throws: SessionStoreError.duplicateSpeakerName) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "bob")
+    }
+    await #expect(throws: SessionStoreError.reservedSpeakerName) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "mE")
+    }
+}
+
+// TS-55-17: A rename atomically includes edits still pending in the ready-state editor.
+@Test func speakerRenameIncludesPendingBodyEdits() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        userEdits: "[00:00] Speaker 1: Stored body",
+        speakerNames: ["remote-1": "Speaker 1"]
+    )
+    try await store.save(session)
+
+    let renamed = try await store.renameSpeaker(
+        sessionID: session.id,
+        speakerID: "remote-1",
+        to: "Ada",
+        currentUserEdits: "[00:00] Speaker 1: Unsaved body edit"
+    )
+
+    #expect(renamed.userEdits == "[00:00] Ada: Unsaved body edit")
+    #expect(try String(contentsOf: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt"), encoding: .utf8) == renamed.userEdits)
+}
+
+// TS-55-21: Session-aware names are used when a persisted transcript has no manual edits.
+@Test func sessionStoreFormatsSpeakerNamesWithoutUserEdits() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [TranscriptSegment(
+            source: .others,
+            startOffset: 0,
+            endOffset: 1,
+            text: "Hello",
+            isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        )],
+        speakerNames: ["remote-1": "Ada"]
+    )
+
+    try await store.save(session)
+
+    let text = try String(contentsOf: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt"), encoding: .utf8)
+    #expect(text == "[00:00] Ada: Hello")
+}
+
+// TS-55-29: A failed text replacement rolls the JSON side of a speaker rename back.
+@Test func speakerRenameRollsBackJSONWhenTextCommitFails() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        userEdits: "[00:00] Speaker 1: Body",
+        speakerNames: ["remote-1": "Speaker 1"]
+    )
+    try await store.save(session)
+    let textURL = root.appendingPathComponent("Sessions/\(session.id.uuidString).txt")
+    try FileManager.default.removeItem(at: textURL)
+    try FileManager.default.createDirectory(at: textURL, withIntermediateDirectories: false)
+
+    await #expect(throws: (any Error).self) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "Ada")
+    }
+
+    #expect(try await store.session(id: session.id)?.speakerNames["remote-1"] == "Speaker 1")
 }
 
 @Test func mixedBulkDeletionRemovesOnlySelectedData() async throws {

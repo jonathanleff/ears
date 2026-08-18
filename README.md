@@ -1,12 +1,12 @@
 # Ears
 
-Ears is a private, local-first macOS call transcription app. It captures system audio and the microphone as separate channels, transcribes both with WhisperKit, labels the result as **Me** and **Others**, and lets you review the final transcript before inserting it into another app.
+Ears is a private, local-first macOS call transcription app. It captures system audio and the microphone as separate channels, transcribes both with WhisperKit, keeps the microphone labeled **Me**, and uses FluidAudio to identify remote speakers within each session.
 
 ## Requirements
 
 - Apple-silicon Mac running macOS 15 or newer
 - Full Xcode 16 or newer (the standalone Command Line Tools are insufficient for a macOS 15 app)
-- Approximately 1 GB of free disk space for the default Core ML model and app data
+- Approximately 1 GB of free disk space for the 626 MB Whisper model, approximately 129 MB of FluidAudio diarization assets, and app data; the optional Sortformer beta adds approximately 252 MB
 
 ## Build and run
 
@@ -39,19 +39,38 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 ## Usage
 
 - Press `⌥⌘R` or choose **Start Recording** from the menu bar.
-- Keep the transcript window open to see live, timestamped hypotheses. Dim text is still unstable.
+- Keep the transcript window open to see live, timestamped hypotheses. Remote speech stays labeled `Others` while recording; dim text is still unstable.
 - Watch the independent **Me** and **Others** meters to confirm that both inputs are arriving. Amber text with a warning icon is low confidence and must be corroborated before Ears keeps it.
 - Press `⌥⌘R` or **Stop** to finalize.
+- Rename detected speakers from the ready-state speaker list. Renames update label prefixes atomically without rerunning inference or replacing body edits.
+- Use the ready-state **Speaker labels** switch to hide or restore diarization for that transcript. This changes generated prefixes only, preserves body edits, and never reruns inference.
 - Edit the transcript, then choose **Export**, **Insert…**, or **Copy**. Insertion always asks you to confirm one of the currently running foreground applications.
 - Rename saved sessions from the sidebar, or Command/Shift-select completed and interrupted sessions to delete them together. Ears always confirms whether deletion removes saved transcript files, temporary recovery audio, or both.
 
-Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save. If the app stops unexpectedly, Ears shows the recovery state, audio age, expiry time, and any known failure reason on the next launch. Empty interrupted recordings are discarded automatically, and abandoned recovery files expire after 24 hours. Recovery is idempotent: retrying a session that was already saved will not create a duplicate history entry.
+Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save unless the developer-only diarization audio setting below is enabled. If the app stops unexpectedly, Ears shows the recovery state, audio age, expiry time, and any known failure reason on the next launch. Empty interrupted recordings are discarded automatically, and abandoned recovery files expire after 24 hours. Recovery is idempotent: retrying a session that was already saved will not create a duplicate history entry.
 
 ### Local transcription diagnostics
 
-Settings can enable an opt-in diagnostic report for each session. Reports are stored beside saved sessions as `*.diagnostics.json` and contain sanitized candidate text, source channel, RMS, Whisper no-speech probability, average log probability, processing latency, and the accept/reject decision. They never contain audio. Deleting a session also deletes its report, and successful finalization continues to remove temporary recovery audio.
+Settings can enable an opt-in diagnostic report for each session. Reports are stored beside saved sessions as `*.diagnostics.json` and contain sanitized candidate text, source channel, RMS, Whisper no-speech probability, average log probability, processing latency, and the accept/reject decision. They never contain audio. Deleting a session also deletes its report.
+
+### Diarization debugging
+
+The separate **Retain system audio for diarization debugging** developer setting is off by default. When enabled, successful finalization moves only the system-audio channel to `Sessions/<session-id>.diarization.caf` and writes the model's timestamped ranges, quality scores, cluster summary, authoritative/fallback state, and warning to `<session-id>.diarization.json`. Microphone audio is still deleted and is never substituted when system audio is missing. The retained system channel can contain sensitive speech from other call participants; it remains local until the saved session is deleted, which removes both debug artifacts.
+
+### Experimental Sortformer hybrid
+
+Settings can separately install and enable the optional high-context Sortformer beta for future recordings. Sortformer supplies whole-call speech boundaries; Ears extracts WeSpeaker embeddings from clean spans and clusters them without Sortformer's four-speaker ceiling. If the beta model is unavailable, returns no speech, or fails at runtime, Ears automatically uses the standard local VBx analysis and still saves the transcript. This setting does not enable preliminary live speaker labels and does not retain audio.
 
 See [Transcription validation](Docs/TranscriptionValidation.md) for the confidence policy and repeatable smoke/endurance procedure.
+See [Diarization validation](Docs/DiarizationValidation.md) for the two-voice fixture, real-model integration gate, performance record, and bounded-memory procedure.
+
+## Third-party models
+
+- [FluidAudio](https://github.com/FluidInference/FluidAudio) 0.15.5 is used under the Apache License 2.0.
+- [FluidInference speaker diarization Core ML models](https://huggingface.co/FluidInference/speaker-diarization-coreml) are licensed CC BY 4.0. Model attribution: FluidInference.
+- [FluidInference streaming Sortformer Core ML model](https://huggingface.co/FluidInference/diar-streaming-sortformer-coreml), derived from NVIDIA Sortformer, is licensed under the NVIDIA Open Model License. Model attribution: NVIDIA and FluidInference.
+
+FluidAudio and its model assets are downloaded only during explicit standard or beta model setup. Audio, embeddings, speaker assignments, names, and transcripts remain on the Mac.
 
 ## Tests
 

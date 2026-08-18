@@ -15,6 +15,40 @@ import Testing
     #expect(TranscriptFormatter.format(segments) == "[00:01] Me: First\n[00:05] Others: Second")
 }
 
+// TS-B2: Turning speaker labels off and back on changes only generated prefixes.
+@Test func diarizationLabelTogglePreservesTranscriptBodyEdits() {
+    let assignment = SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+    var session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: "Mine", isFinal: true),
+            TranscriptSegment(
+                source: .others,
+                startOffset: 2,
+                endOffset: 3,
+                text: "Original remote text",
+                isFinal: true,
+                speakerAssignment: assignment
+            ),
+        ],
+        userEdits: "[00:00] Me: Manually edited mine\n[00:02] Casey: Manually edited remote",
+        speakerNames: ["remote-1": "Casey"],
+        diarizationEnabled: true
+    )
+
+    let disabled = TranscriptFormatter.settingDiarizationEnabled(
+        false,
+        in: session.userEdits!,
+        for: session
+    )
+    #expect(disabled == "[00:00] Me: Manually edited mine\n[00:02] Others: Manually edited remote")
+
+    session.diarizationEnabled = false
+    session.userEdits = disabled
+    let enabled = TranscriptFormatter.settingDiarizationEnabled(true, in: disabled, for: session)
+    #expect(enabled == "[00:00] Me: Manually edited mine\n[00:02] Casey: Manually edited remote")
+}
+
 @Test func whisperControlTokensAreRemoved() {
     let raw = "<|startoftranscript|><|en|><|transcribe|><|0.00|> Hello.<|7.66|><|endoftext|>"
     #expect(TranscriptSanitizer.clean(raw) == "Hello.")
