@@ -49,7 +49,7 @@ public enum TranscriptFormatter {
         return String(format: "%02d:%02d", minutes, remainingSeconds)
     }
 
-    public static func format(_ segments: [TranscriptSegment]) -> String {
+    public static func format(_ segments: [TranscriptSegment], speakerNames: [String: String] = [:]) -> String {
         segments
             .sorted { lhs, rhs in
                 if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
@@ -58,9 +58,104 @@ public enum TranscriptFormatter {
             .compactMap { segment in
                 let text = TranscriptSanitizer.clean(segment.text)
                 guard !text.isEmpty else { return nil }
-                return "[\(timestamp(segment.startOffset))] \(segment.source.displayName): \(text)"
+                return "[\(timestamp(segment.startOffset))] \(displayName(for: segment, speakerNames: speakerNames)): \(text)"
             }
             .joined(separator: "\n")
+    }
+
+    public static func format(_ session: TranscriptSession) -> String {
+        session.segments
+            .sorted { lhs, rhs in
+                if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
+                return lhs.startOffset < rhs.startOffset
+            }
+            .compactMap { segment in
+                let text = TranscriptSanitizer.clean(segment.text)
+                guard !text.isEmpty else { return nil }
+                let name = displayName(
+                    for: segment,
+                    speakerNames: session.speakerNames,
+                    diarizationEnabled: session.diarizationEnabled
+                )
+                return "[\(timestamp(segment.startOffset))] \(name): \(text)"
+            }
+            .joined(separator: "\n")
+    }
+
+    public static func displayName(for segment: TranscriptSegment, speakerNames: [String: String] = [:]) -> String {
+        displayName(for: segment, speakerNames: speakerNames, diarizationEnabled: true)
+    }
+
+    public static func displayName(
+        for segment: TranscriptSegment,
+        speakerNames: [String: String] = [:],
+        diarizationEnabled: Bool
+    ) -> String {
+        if segment.source == .others, !diarizationEnabled { return AudioSource.others.displayName }
+        guard segment.source == .others, let assignment = segment.speakerAssignment else {
+            return segment.source.displayName
+        }
+        let baseName = assignment.speakerID.map { speakerNames[$0] ?? defaultSpeakerName(for: $0) }
+            ?? (assignment.isUnknown ? "Unknown Speaker" : "Others")
+        return assignment.confidence == .low ? "\(baseName)?" : baseName
+    }
+
+    public static func defaultSpeakerName(for speakerID: String) -> String {
+        if speakerID.hasPrefix("remote-"), let number = Int(speakerID.dropFirst("remote-".count)) {
+            return "Speaker \(number)"
+        }
+        return "Speaker"
+    }
+
+    public static func replacingSpeakerName(in transcript: String, oldName: String, newName: String) -> String {
+        let escapedName = NSRegularExpression.escapedPattern(for: oldName)
+        let pattern = "(?m)^(\\[[0-9:]+\\]\\s+)\(escapedName)(\\??:)"
+        guard let expression = try? NSRegularExpression(pattern: pattern) else { return transcript }
+        let range = NSRange(transcript.startIndex..., in: transcript)
+        let replacementName = NSRegularExpression.escapedTemplate(for: newName)
+        return expression.stringByReplacingMatches(
+            in: transcript,
+            range: range,
+            withTemplate: "$1\(replacementName)$2"
+        )
+    }
+
+    public static func settingDiarizationEnabled(
+        _ enabled: Bool,
+        in transcript: String,
+        for session: TranscriptSession
+    ) -> String {
+        guard enabled != session.diarizationEnabled else { return transcript }
+        let segments = session.segments.sorted { lhs, rhs in
+            if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
+            return lhs.startOffset < rhs.startOffset
+        }
+        var lines = transcript.components(separatedBy: "\n")
+        var searchIndex = 0
+        for segment in segments where segment.source == .others {
+            let timestampPrefix = "[\(timestamp(segment.startOffset))] "
+            let currentName = displayName(
+                for: segment,
+                speakerNames: session.speakerNames,
+                diarizationEnabled: session.diarizationEnabled
+            )
+            let replacementName = displayName(
+                for: segment,
+                speakerNames: session.speakerNames,
+                diarizationEnabled: enabled
+            )
+            let currentPrefix = "\(timestampPrefix)\(currentName):"
+            guard searchIndex < lines.count,
+                  let index = lines[searchIndex...].firstIndex(where: { $0.hasPrefix(currentPrefix) }) else {
+                continue
+            }
+            lines[index].replaceSubrange(lines[index].startIndex..<lines[index].index(
+                lines[index].startIndex,
+                offsetBy: currentPrefix.count
+            ), with: "\(timestampPrefix)\(replacementName):")
+            searchIndex = index + 1
+        }
+        return lines.joined(separator: "\n")
     }
 }
 

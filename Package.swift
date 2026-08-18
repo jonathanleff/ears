@@ -9,6 +9,7 @@ let package = Package(
         .executable(name: "Ears", targets: ["Ears"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.15.5"),
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", exact: "1.1.0"),
         .package(url: "https://github.com/google/GoogleSignIn-iOS.git", exact: "9.0.0"),
     ],
@@ -18,12 +19,13 @@ let package = Package(
             name: "Ears",
             dependencies: [
                 "EarsCore",
+                .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "WhisperKit", package: "WhisperKit"),
                 .product(name: "GoogleSignIn", package: "GoogleSignIn-iOS"),
             ],
             swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]
         ),
-        .testTarget(name: "EarsTests", dependencies: ["Ears"]),
+        .testTarget(name: "EarsTests", dependencies: ["Ears"], exclude: ["Fixtures"]),
         .testTarget(name: "EarsCoreTests", dependencies: ["EarsCore"]),
         .testTarget(name: "EarsAppTests", dependencies: ["Ears"]),
     ]
