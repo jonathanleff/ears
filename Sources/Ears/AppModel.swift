@@ -26,8 +26,16 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(diarizationDebugAudioEnabled, forKey: "EarsDiarizationDebugAudioEnabled")
         }
     }
+    @Published var experimentalSortformerEnabled = UserDefaults.standard.bool(forKey: "EarsExperimentalSortformerEnabled") {
+        didSet {
+            UserDefaults.standard.set(experimentalSortformerEnabled, forKey: "EarsExperimentalSortformerEnabled")
+        }
+    }
+    @Published private(set) var experimentalSortformerModelInstalled = false
+    @Published private(set) var experimentalSortformerModelProgress: Double?
     @Published private(set) var recoveryOperations = RecoveryOperationRegistry()
     @Published private(set) var isRenamingSpeaker = false
+    @Published private(set) var isUpdatingDiarization = false
 
     let store = SessionStore()
     let tracker = FrontmostApplicationTracker()
@@ -36,6 +44,9 @@ final class AppModel: ObservableObject {
     private let postProcessor: any TranscriptPostProcessor = NoOpTranscriptPostProcessor()
     private var transcriber: LocalTranscriptionService
     private let diarizer = LocalDiarizationService()
+    private let experimentalDiarizer = LocalDiarizationService(
+        backend: ExperimentalSortformerDiarizationBackend()
+    )
     private let modelRoot: URL
     private var modelFolder: URL?
     private var timer: Timer?
@@ -49,6 +60,7 @@ final class AppModel: ObservableObject {
     private var editSaveTask: Task<Void, Never>?
     private var audioURLs: (microphone: URL, system: URL)?
     private var activeRecovery: RecoveryRecord?
+    private var experimentalDiarizationReadyForSession = false
 
     var targetApplicationName: String { tracker.target?.localizedName ?? "Previous App" }
     var isRecording: Bool { state == .recording }
@@ -57,24 +69,38 @@ final class AppModel: ObservableObject {
         Self.allowsTranscriptExport(
             isReady: state == .ready,
             hasText: !editedTranscript.isEmpty,
-            isRenamingSpeaker: isRenamingSpeaker
+            isRenamingSpeaker: isRenamingSpeaker || isUpdatingDiarization
         )
     }
     var canSelectHistory: Bool {
         state.allowsHistorySelection
-            && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker)
+            && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker || isUpdatingDiarization)
     }
     var canEditTranscript: Bool {
         state == .ready
-            && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker)
+            && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker || isUpdatingDiarization)
+    }
+    var canToggleDiarization: Bool {
+        state == .ready
+            && currentSession?.segments.contains { $0.source == .others && $0.speakerAssignment?.speakerID != nil } == true
+            && !isRenamingSpeaker
+            && !isUpdatingDiarization
+    }
+    var canRenameSpeakers: Bool {
+        state == .ready && !isRenamingSpeaker && !isUpdatingDiarization
+    }
+    var canManageExperimentalDiarization: Bool {
+        state != .recording
+            && state != .preparing
+            && state != .finalizing
+            && experimentalSortformerModelProgress == nil
     }
     var recoveringSessionID: UUID? { recoveryOperations.recoveringSessionID }
 
-    nonisolated static func applyingLiveDiarization(
-        to segments: [TranscriptSegment],
-        ranges: [DiarizationRange]
+    nonisolated static func presentingLiveTranscript(
+        _ segments: [TranscriptSegment]
     ) -> [TranscriptSegment] {
-        SpeakerAttributor.align(segments, to: ranges, tentative: true)
+        segments
     }
 
     nonisolated static func shouldPresentRenamedSession(
@@ -108,6 +134,20 @@ final class AppModel: ObservableObject {
         isReady && hasText && !isRenamingSpeaker
     }
 
+    nonisolated static func shouldUseExperimentalDiarization(
+        isEnabled: Bool,
+        modelsInstalled: Bool
+    ) -> Bool {
+        isEnabled && modelsInstalled
+    }
+
+    nonisolated static func experimentalDiarizationResultIsUsable(
+        isAuthoritative: Bool,
+        hasRanges: Bool
+    ) -> Bool {
+        isAuthoritative && hasRanges
+    }
+
     private var isFailureState: Bool {
         switch state {
         case .permissionRequired, .modelUnavailable, .failed: true
@@ -126,6 +166,9 @@ final class AppModel: ObservableObject {
     func bootstrap() async {
         do {
             try await refreshLibrary()
+            experimentalSortformerModelInstalled = ExperimentalSortformerDiarizationBackend.hasInstalledModels(
+                in: modelRoot.appendingPathComponent("SortformerAB", isDirectory: true)
+            )
             if let path = UserDefaults.standard.string(forKey: "EarsModelFolder"),
                FileManager.default.fileExists(atPath: path),
                UserDefaults.standard.bool(forKey: "EarsDiarizationModelInstalled"),
@@ -164,6 +207,25 @@ final class AppModel: ObservableObject {
                 modelProgress = nil
                 state = .modelUnavailable(error.localizedDescription)
                 statusMessage = "Model download failed"
+            }
+        }
+    }
+
+    func downloadExperimentalSortformerModel() {
+        guard canManageExperimentalDiarization else { return }
+        experimentalSortformerModelProgress = 0
+        statusMessage = "Downloading optional Sortformer beta model…"
+        Task {
+            do {
+                try await experimentalDiarizer.prepareModels(allowDownload: true)
+                await experimentalDiarizer.reset()
+                experimentalSortformerModelInstalled = true
+                experimentalSortformerModelProgress = nil
+                statusMessage = "Sortformer beta model installed"
+            } catch {
+                experimentalSortformerModelProgress = nil
+                experimentalSortformerEnabled = false
+                statusMessage = "Sortformer beta model download failed: \(error.localizedDescription)"
             }
         }
     }
@@ -207,6 +269,19 @@ final class AppModel: ObservableObject {
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 await diarizer.reset()
                 let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
+                experimentalDiarizationReadyForSession = false
+                var experimentalPreparationWarning: String?
+                if Self.shouldUseExperimentalDiarization(
+                    isEnabled: experimentalSortformerEnabled,
+                    modelsInstalled: experimentalSortformerModelInstalled
+                ) {
+                    await experimentalDiarizer.reset()
+                    let preparationFailure = await experimentalDiarizer.prepareModelsWithFallback()
+                    experimentalDiarizationReadyForSession = preparationFailure == nil
+                    if preparationFailure != nil {
+                        experimentalPreparationWarning = "Sortformer beta unavailable; standard speaker analysis will be used."
+                    }
+                }
                 let urls = try await store.audioURLs(for: session.id)
                 audioURLs = urls
                 let recovery = RecoveryRecord(
@@ -223,7 +298,9 @@ final class AppModel: ObservableObject {
                     Task { @MainActor in await self?.handleCaptureFailure(message) }
                 }
                 state = .recording
-                statusMessage = diarizationPreparationWarning ?? "Recording system audio and microphone"
+                statusMessage = experimentalPreparationWarning
+                    ?? diarizationPreparationWarning
+                    ?? "Recording system audio and microphone"
                 startTimer()
             } catch {
                 let startError = error
@@ -253,15 +330,19 @@ final class AppModel: ObservableObject {
             do {
                 try await capture.stop()
                 let transcribedSegments = try await transcriber.finalize()
-                let diarization = if let systemURL = audioURLs?.system {
-                    await diarizer.finalizeWithFallback(systemAudioURL: systemURL)
+                let diarizationResult = if let systemURL = audioURLs?.system {
+                    await finalizeDiarization(systemAudioURL: systemURL)
                 } else {
-                    DiarizationFinalization(
-                        ranges: await diarizer.currentLiveRanges(),
-                        isAuthoritative: false,
-                        warning: "Whole-call speaker analysis could not find the system-audio file."
+                    (
+                        DiarizationFinalization(
+                            ranges: await diarizer.currentLiveRanges(),
+                            isAuthoritative: false,
+                            warning: "Whole-call speaker analysis could not find the system-audio file."
+                        ),
+                        DiarizationEngine.fluidAudioVBx
                     )
                 }
+                let diarization = diarizationResult.0
                 var segments = SpeakerAttributor.align(
                     transcribedSegments,
                     to: diarization.ranges,
@@ -274,6 +355,7 @@ final class AppModel: ObservableObject {
                 session.endedAt = Date()
                 session.status = .ready
                 session.segments = segments
+                session.diarizationEngine = diarizationResult.1
                 populateDefaultSpeakerNames(in: &session)
                 let formatted = TranscriptFormatter.format(session)
                 let processed = try await postProcessor.process(formatted)
@@ -312,7 +394,7 @@ final class AppModel: ObservableObject {
         guard var session = currentSession else { return }
         session.userEdits = editedTranscript
         currentSession = session
-        guard !isRenamingSpeaker else { return }
+        guard !isRenamingSpeaker, !isUpdatingDiarization else { return }
         editSaveTask?.cancel()
         let sessionID = session.id
         let edits = editedTranscript
@@ -390,7 +472,7 @@ final class AppModel: ObservableObject {
     }
 
     func renameSpeaker(_ speakerID: String, to displayName: String) {
-        guard let session = currentSession, !isRenamingSpeaker else { return }
+        guard let session = currentSession, canRenameSpeakers else { return }
         let sessionID = session.id
         let oldName = session.speakerNames[speakerID]
             ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
@@ -428,6 +510,35 @@ final class AppModel: ObservableObject {
                 statusMessage = "Speaker renamed"
             } catch {
                 statusMessage = "Speaker rename failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func setDiarizationEnabled(_ enabled: Bool) {
+        guard let session = currentSession,
+              canToggleDiarization,
+              session.diarizationEnabled != enabled else { return }
+        let sessionID = session.id
+        isUpdatingDiarization = true
+        editSaveTask?.cancel()
+        let currentEdits = editedTranscript
+        Task {
+            defer { isUpdatingDiarization = false }
+            do {
+                let updated = try await store.setDiarizationEnabled(
+                    enabled,
+                    for: sessionID,
+                    currentUserEdits: currentEdits
+                )
+                if currentSession?.id == sessionID {
+                    currentSession = updated
+                    visibleSegments = updated.segments
+                    editedTranscript = updated.userEdits ?? TranscriptFormatter.format(updated)
+                }
+                try await refreshLibrary()
+                statusMessage = enabled ? "Speaker labels enabled" : "Speaker labels hidden"
+            } catch {
+                statusMessage = "Speaker label update failed: \(error.localizedDescription)"
             }
         }
     }
@@ -518,13 +629,27 @@ final class AppModel: ObservableObject {
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 await diarizer.reset()
                 let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
+                experimentalDiarizationReadyForSession = false
+                var experimentalPreparationWarning: String?
+                if Self.shouldUseExperimentalDiarization(
+                    isEnabled: experimentalSortformerEnabled,
+                    modelsInstalled: experimentalSortformerModelInstalled
+                ) {
+                    await experimentalDiarizer.reset()
+                    let preparationFailure = await experimentalDiarizer.prepareModelsWithFallback()
+                    experimentalDiarizationReadyForSession = preparationFailure == nil
+                    if preparationFailure != nil {
+                        experimentalPreparationWarning = "Sortformer beta unavailable; standard speaker analysis will be used."
+                    }
+                }
                 let transcribedSegments = try await transcriber.recover(
                     microphoneURL: URL(fileURLWithPath: record.microphoneAudioPath),
                     systemURL: URL(fileURLWithPath: record.systemAudioPath)
                 )
-                let diarization = await diarizer.finalizeWithFallback(
+                let diarizationResult = await finalizeDiarization(
                     systemAudioURL: URL(fileURLWithPath: record.systemAudioPath)
                 )
+                let diarization = diarizationResult.0
                 var segments = SpeakerAttributor.align(
                     transcribedSegments,
                     to: diarization.ranges,
@@ -537,6 +662,7 @@ final class AppModel: ObservableObject {
                 session.endedAt = record.updatedAt
                 session.status = .ready
                 session.segments = segments
+                session.diarizationEngine = diarizationResult.1
                 populateDefaultSpeakerNames(in: &session)
                 session.userEdits = TranscriptFormatter.format(session)
                 session.title = generatedTitle(for: session)
@@ -557,6 +683,7 @@ final class AppModel: ObservableObject {
                 state = .ready
                 statusMessage = [
                     diarizationPreparationWarning,
+                    experimentalPreparationWarning,
                     diarization.warning,
                     diagnosticsWarning,
                     diarizationDiagnosticsWarning,
@@ -600,28 +727,9 @@ final class AppModel: ObservableObject {
             }
         }
 
-        async let transcription = transcriber.ingest(chunk)
-        var receivedDiarizationUpdate = false
-        if chunk.source == .others {
-            do {
-                receivedDiarizationUpdate = try await diarizer.ingest(
-                    samples: chunk.samples,
-                    at: chunk.timestamp
-                ) != nil
-            } catch {
-                statusMessage = "Live speaker labels unavailable; whole-call analysis will retry"
-            }
-        }
-        if receivedDiarizationUpdate, state == .recording {
-            visibleSegments = Self.applyingLiveDiarization(
-                to: visibleSegments,
-                ranges: await diarizer.currentLiveRanges()
-            )
-        }
         do {
-            if let segments = try await transcription, state == .recording {
-                let ranges = await diarizer.currentLiveRanges()
-                visibleSegments = Self.applyingLiveDiarization(to: segments, ranges: ranges)
+            if let segments = try await transcriber.ingest(chunk), state == .recording {
+                visibleSegments = Self.presentingLiveTranscript(segments)
             }
         } catch {
             statusMessage = "Live transcription delayed: \(error.localizedDescription)"
@@ -634,6 +742,39 @@ final class AppModel: ObservableObject {
                 session.speakerNames[speakerID] = TranscriptFormatter.defaultSpeakerName(for: speakerID)
             }
         }
+    }
+
+    private func finalizeDiarization(
+        systemAudioURL: URL
+    ) async -> (DiarizationFinalization, DiarizationEngine) {
+        guard experimentalDiarizationReadyForSession else {
+            return (
+                await diarizer.finalizeWithFallback(systemAudioURL: systemAudioURL),
+                .fluidAudioVBx
+            )
+        }
+        let experimental = await experimentalDiarizer.finalizeWithFallback(systemAudioURL: systemAudioURL)
+        if Self.experimentalDiarizationResultIsUsable(
+            isAuthoritative: experimental.isAuthoritative,
+            hasRanges: !experimental.ranges.isEmpty
+        ) {
+            return (experimental, .experimentalSortformerHybrid)
+        }
+        let fallback = await diarizer.finalizeWithFallback(systemAudioURL: systemAudioURL)
+        let warning = [
+            "Sortformer beta analysis failed; standard speaker analysis was used.",
+            fallback.warning,
+        ]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        return (
+            DiarizationFinalization(
+                ranges: fallback.ranges,
+                isAuthoritative: fallback.isAuthoritative,
+                warning: warning
+            ),
+            .fluidAudioVBx
+        )
     }
 
     private func startTimer() {

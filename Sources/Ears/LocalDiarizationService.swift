@@ -123,7 +123,9 @@ actor LocalDiarizationService {
             return DiarizationFinalization(
                 ranges: liveRanges,
                 isAuthoritative: false,
-                warning: "Whole-call speaker analysis failed. Tentative speaker labels were preserved."
+                warning: liveRanges.isEmpty
+                    ? "Whole-call speaker analysis failed. Transcript was saved without speaker separation."
+                    : "Whole-call speaker analysis failed. Tentative speaker labels were preserved."
             )
         }
     }

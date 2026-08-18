@@ -64,10 +64,34 @@ public enum TranscriptFormatter {
     }
 
     public static func format(_ session: TranscriptSession) -> String {
-        format(session.segments, speakerNames: session.speakerNames)
+        session.segments
+            .sorted { lhs, rhs in
+                if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
+                return lhs.startOffset < rhs.startOffset
+            }
+            .compactMap { segment in
+                let text = TranscriptSanitizer.clean(segment.text)
+                guard !text.isEmpty else { return nil }
+                let name = displayName(
+                    for: segment,
+                    speakerNames: session.speakerNames,
+                    diarizationEnabled: session.diarizationEnabled
+                )
+                return "[\(timestamp(segment.startOffset))] \(name): \(text)"
+            }
+            .joined(separator: "\n")
     }
 
     public static func displayName(for segment: TranscriptSegment, speakerNames: [String: String] = [:]) -> String {
+        displayName(for: segment, speakerNames: speakerNames, diarizationEnabled: true)
+    }
+
+    public static func displayName(
+        for segment: TranscriptSegment,
+        speakerNames: [String: String] = [:],
+        diarizationEnabled: Bool
+    ) -> String {
+        if segment.source == .others, !diarizationEnabled { return AudioSource.others.displayName }
         guard segment.source == .others, let assignment = segment.speakerAssignment else {
             return segment.source.displayName
         }
@@ -94,6 +118,44 @@ public enum TranscriptFormatter {
             range: range,
             withTemplate: "$1\(replacementName)$2"
         )
+    }
+
+    public static func settingDiarizationEnabled(
+        _ enabled: Bool,
+        in transcript: String,
+        for session: TranscriptSession
+    ) -> String {
+        guard enabled != session.diarizationEnabled else { return transcript }
+        let segments = session.segments.sorted { lhs, rhs in
+            if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
+            return lhs.startOffset < rhs.startOffset
+        }
+        var lines = transcript.components(separatedBy: "\n")
+        var searchIndex = 0
+        for segment in segments where segment.source == .others {
+            let timestampPrefix = "[\(timestamp(segment.startOffset))] "
+            let currentName = displayName(
+                for: segment,
+                speakerNames: session.speakerNames,
+                diarizationEnabled: session.diarizationEnabled
+            )
+            let replacementName = displayName(
+                for: segment,
+                speakerNames: session.speakerNames,
+                diarizationEnabled: enabled
+            )
+            let currentPrefix = "\(timestampPrefix)\(currentName):"
+            guard searchIndex < lines.count,
+                  let index = lines[searchIndex...].firstIndex(where: { $0.hasPrefix(currentPrefix) }) else {
+                continue
+            }
+            lines[index].replaceSubrange(lines[index].startIndex..<lines[index].index(
+                lines[index].startIndex,
+                offsetBy: currentPrefix.count
+            ), with: "\(timestampPrefix)\(replacementName):")
+            searchIndex = index + 1
+        }
+        return lines.joined(separator: "\n")
     }
 }
 

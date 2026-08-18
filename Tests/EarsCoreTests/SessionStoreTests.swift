@@ -185,9 +185,47 @@ import Testing
     let recovery = try decoder.decode(RecoveryRecord.self, from: recoveryJSON)
 
     #expect(session.title == nil)
+    #expect(session.diarizationEnabled == false)
     #expect(recovery.audioActivityState == .unknown)
     #expect(recovery.failureReason == nil)
     #expect(recovery.expiresAt == Date(timeIntervalSince1970: 86_500))
+}
+
+// TS-B3: A post-call speaker-label toggle persists JSON and text together.
+@Test func sessionStoreTogglesDiarizationWithoutDiscardingEdits() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let assignment = SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .others,
+                startOffset: 2,
+                endOffset: 3,
+                text: "Original",
+                isFinal: true,
+                speakerAssignment: assignment
+            ),
+        ],
+        userEdits: "[00:02] Speaker 1: Edited body",
+        speakerNames: ["remote-1": "Speaker 1"],
+        diarizationEnabled: true
+    )
+    try await store.save(session)
+
+    let disabled = try await store.setDiarizationEnabled(
+        false,
+        for: session.id,
+        currentUserEdits: session.userEdits
+    )
+
+    #expect(disabled.diarizationEnabled == false)
+    #expect(disabled.userEdits == "[00:02] Others: Edited body")
+    #expect(try await store.session(id: session.id)?.diarizationEnabled == false)
+    let textURL = root.appendingPathComponent("Sessions/\(session.id.uuidString).txt")
+    #expect(try String(contentsOf: textURL, encoding: .utf8) == "[00:02] Others: Edited body")
 }
 
 @Test func generatedSessionTitleUsesDateAndCleanOpeningText() {

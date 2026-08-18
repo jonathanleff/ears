@@ -2,6 +2,8 @@
 
 TSK-55 adds local speaker diarization for the system-audio channel. The microphone channel is never submitted to speaker inference and remains labeled `Me`.
 
+Preliminary live speaker labels are disabled while the low-latency approach is reevaluated. During recording, system-audio transcript rows remain labeled `Others`; finalization applies the authoritative whole-call speaker assignments before the session is saved.
+
 ## Repeatable fixture and integration test
 
 Generate a 16 kHz mono fixture from two installed macOS system voices. It includes alternating turns, a short interjection, and an overlapping turn:
@@ -9,9 +11,22 @@ Generate a 16 kHz mono fixture from two installed macOS system voices. It includ
 ```sh
 swift Scripts/generate-diarization-fixture.swift
 EARS_RUN_DIARIZATION_INTEGRATION=1 swift test --filter realModelDiarizationDetectsTwoFixtureSpeakers
+EARS_RUN_SORTFORMER_INTEGRATION=1 swift test --filter realExperimentalSortformerHybridDetectsTwoFixtureSpeakers
 ```
 
 The generated WAV is intentionally ignored by source control. The integration test passes when the real offline model returns timestamped ranges for at least two speakers.
+
+The experimental gate repeats the short fixture to exceed high-context Sortformer's approximately 30-second context window, then verifies that the Sortformer-boundary/WeSpeaker-clustering hybrid emits at least two timestamped speakers. Its optional fp16 model occupies approximately 252 MB locally.
+
+## Experimental hybrid configuration
+
+- Sortformer preset: `highContextV2_1`, fp16, complete-buffer streaming-state processing.
+- Embedding windows: non-overlapping single-speaker spans, 0.8–8 seconds each.
+- Clustering: duration-weighted centroid agglomeration, cosine-distance threshold 0.55.
+- Cleanup: clusters with under 10 seconds of clean speech merge into their nearest centroid.
+- UI: inference is selected before recording, while the saved session's labels can be hidden or restored afterward without inference or audio retention.
+
+The retained Outcomes and Product Sync experiments scored 96.48% and 89.96% respectively on monotonically matched remote-word attribution proxies. Product Sync still split one real participant into two substantial identities; this is why the engine remains explicitly beta and why each finished transcript exposes a speaker-label switch.
 
 ## Validation record
 
@@ -26,10 +41,8 @@ The RSS delta subtracts `/usr/bin/time -l` peak RSS for a small baseline Swift t
 Acceptance criteria:
 
 - FluidAudio diarization assets occupy approximately 129 MB; record the measured cache size rather than relying on the published estimate.
-- Live P95 processing finishes within the two-second cadence.
 - Offline elapsed time is less than the input duration (real-time factor below 1.0).
-- The 30–60 minute run keeps the live PCM buffer at or below 160,000 samples (10 seconds at 16 kHz), with no sustained RSS growth after model warm-up.
-- Final speaker assignments replace live tentative assignments, while microphone segments remain `Me`.
+- Final speaker assignments are applied only after recording, while microphone segments remain `Me` throughout.
 - Simulated live and offline failures still produce and save a transcript. With debug retention disabled, no successful-session recovery audio remains.
 
 ## Troubleshooting a real-call result

@@ -103,6 +103,61 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     func resetSession() async {}
 }
 
+// TS-B4: The beta clusterer is not capped at Sortformer's four output slots.
+@Test func experimentalClustererSupportsMoreThanFourSpeakers() {
+    let embeddings: [[Float]] = [
+        [1, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0],
+        [0, 0, 1, 0, 0],
+        [0, 0, 0, 1, 0],
+        [0, 0, 0, 0, 1],
+    ]
+    let assignments = ExperimentalSortformerClustering.assignments(
+        embeddings: embeddings,
+        durations: Array(repeating: 12, count: embeddings.count),
+        threshold: 0.55,
+        minimumClusterDuration: 10
+    )
+
+    #expect(Set(assignments).count == 5)
+}
+
+// TS-B4b: Brief fragments are folded into their nearest substantial voice cluster.
+@Test func experimentalClustererMergesShortClusters() {
+    let assignments = ExperimentalSortformerClustering.assignments(
+        embeddings: [[1, 0], [0.99, 0.01], [0, 1]],
+        durations: [12, 1, 12],
+        threshold: 0.000001,
+        minimumClusterDuration: 10
+    )
+
+    #expect(assignments[0] == assignments[1])
+    #expect(assignments[2] != assignments[0])
+}
+
+// TS-B5: A partial Sortformer cache is never offered as an installed beta model.
+@Test func experimentalSortformerVerificationRejectsPartialInstallation() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let required = [
+        "sortformer/config.json",
+        "sortformer/v3/fp16/SortformerNvidiaHigh_v2.1.mlmodelc/coremldata.bin",
+        "sortformer/v3/fp16/SortformerNvidiaHigh_v2.1.mlmodelc/model0/coremldata.bin",
+        "sortformer/v3/fp16/SortformerNvidiaHigh_v2.1.mlmodelc/model1/coremldata.bin",
+    ]
+    for path in required.dropLast() {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([0x01]).write(to: url)
+    }
+    #expect(!ExperimentalSortformerDiarizationBackend.hasInstalledModels(in: root))
+
+    let finalURL = root.appendingPathComponent(required.last!)
+    try FileManager.default.createDirectory(at: finalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data([0x01]).write(to: finalURL)
+    #expect(ExperimentalSortformerDiarizationBackend.hasInstalledModels(in: root))
+}
+
 // TS-55-10: Live diarization starts at ten seconds, advances every two seconds, and bounds audio memory.
 @Test func liveDiarizationUsesBoundedOverlappingWindows() async throws {
     let backend = FakeDiarizationBackend()
@@ -193,6 +248,21 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(result.ranges.map(\.speakerID) == ["remote-1"])
     #expect(result.isAuthoritative == false)
     #expect(result.warning != nil)
+}
+
+// TS-55-35: With preliminary diarization disabled, an offline failure reports unseparated speakers.
+@Test func offlineDiarizationFailureWithoutLiveRangesExplainsFallback() async {
+    let backend = FakeDiarizationBackend()
+    await backend.setFailFileDiarization(true)
+    let service = LocalDiarizationService(backend: backend)
+
+    let result = await service.finalizeWithFallback(
+        systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf")
+    )
+
+    #expect(result.ranges.isEmpty)
+    #expect(result.isAuthoritative == false)
+    #expect(result.warning == "Whole-call speaker analysis failed. Transcript was saved without speaker separation.")
 }
 
 // TS-55-16: A failed live pass does not retry on every incoming audio chunk.
@@ -341,8 +411,8 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(await service.bufferedSampleCount <= 10 * LocalDiarizationService.sampleRate)
 }
 
-// TS-55-23: A new diarization range can relabel an already-visible live row immediately.
-@Test @MainActor func liveDiarizationRangeUpdatesExistingTranscriptRows() {
+// TS-55-23: Preliminary diarization stays hidden until whole-call finalization.
+@Test @MainActor func liveTranscriptRowsRemainOthersUntilFinalization() {
     let visible = [TranscriptSegment(
         source: .others,
         startOffset: 0,
@@ -351,17 +421,10 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
         isFinal: false,
         words: [TranscriptWord(text: "Already visible", startOffset: 0, endOffset: 1, probability: 0.9)]
     )]
-    let ranges = [DiarizationRange(
-        speakerID: "remote-1",
-        startOffset: 0,
-        endOffset: 1,
-        qualityScore: 0.9
-    )]
+    let updated = AppModel.presentingLiveTranscript(visible)
 
-    let updated = AppModel.applyingLiveDiarization(to: visible, ranges: ranges)
-
-    #expect(updated[0].speakerAssignment?.speakerID == "remote-1")
-    #expect(updated[0].speakerAssignment?.isTentative == true)
+    #expect(updated[0].speakerAssignment == nil)
+    #expect(TranscriptFormatter.displayName(for: updated[0]) == "Others")
 }
 
 // TS-55-24: Actor reentrancy never allows concurrent access to a model backend.
@@ -454,4 +517,18 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
 @Test @MainActor func speakerRenameTemporarilyLocksTranscriptExport() {
     #expect(AppModel.allowsTranscriptExport(isReady: true, hasText: true, isRenamingSpeaker: false))
     #expect(!AppModel.allowsTranscriptExport(isReady: true, hasText: true, isRenamingSpeaker: true))
+}
+
+// TS-B6: The beta engine is selected only after explicit enablement and verified installation.
+@Test @MainActor func experimentalDiarizationSelectionRequiresOptInAndModels() {
+    #expect(AppModel.shouldUseExperimentalDiarization(isEnabled: true, modelsInstalled: true))
+    #expect(!AppModel.shouldUseExperimentalDiarization(isEnabled: false, modelsInstalled: true))
+    #expect(!AppModel.shouldUseExperimentalDiarization(isEnabled: true, modelsInstalled: false))
+}
+
+// TS-B7: An empty high-context result falls back instead of erasing standard assignments.
+@Test @MainActor func experimentalDiarizationRejectsEmptyAuthoritativeResults() {
+    #expect(AppModel.experimentalDiarizationResultIsUsable(isAuthoritative: true, hasRanges: true))
+    #expect(!AppModel.experimentalDiarizationResultIsUsable(isAuthoritative: true, hasRanges: false))
+    #expect(!AppModel.experimentalDiarizationResultIsUsable(isAuthoritative: false, hasRanges: true))
 }

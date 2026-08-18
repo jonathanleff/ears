@@ -21,7 +21,7 @@ struct EarsApp: App {
 
         Settings {
             SettingsView(model: model)
-                .frame(width: 520, height: 390)
+                .frame(width: 540, height: 560)
         }
     }
 }
@@ -318,6 +318,20 @@ private struct MainWindow: View {
                 if !speakerIDs.isEmpty {
                     ScrollView(.horizontal) {
                         HStack(spacing: 8) {
+                            Toggle("Speaker labels", isOn: Binding(
+                                get: { model.currentSession?.diarizationEnabled ?? false },
+                                set: { model.setDiarizationEnabled($0) }
+                            ))
+                            .toggleStyle(.switch)
+                            .disabled(!model.canToggleDiarization)
+                            if model.currentSession?.diarizationEngine == .experimentalSortformerHybrid {
+                                Text("Beta")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(.orange.opacity(0.16), in: Capsule())
+                            }
+                            Divider().frame(height: 20)
                             Text("Speakers").font(.caption).foregroundStyle(.secondary)
                             ForEach(speakerIDs, id: \.self) { speakerID in
                                 Button {
@@ -337,6 +351,7 @@ private struct MainWindow: View {
                                     )
                                 }
                                 .buttonStyle(.bordered)
+                                .disabled(!model.canRenameSpeakers)
                                 .help("Rename this speaker throughout the session")
                             }
                         }
@@ -394,7 +409,11 @@ private struct MainWindow: View {
     }
 
     private var speakerIDs: [String] {
-        Array(model.currentSession?.speakerNames.keys ?? Dictionary<String, String>().keys)
+        let named = Set(model.currentSession?.speakerNames.keys ?? Dictionary<String, String>().keys)
+        let assigned = Set(model.currentSession?.segments.compactMap {
+            $0.source == .others ? $0.speakerAssignment?.speakerID : nil
+        } ?? [])
+        return Array(named.union(assigned))
             .sorted { lhs, rhs in
                 TranscriptFormatter.defaultSpeakerName(for: lhs)
                     .localizedStandardCompare(TranscriptFormatter.defaultSpeakerName(for: rhs)) == .orderedAscending
@@ -584,6 +603,28 @@ private struct SettingsView: View {
                 Button("Request Required Permissions") { model.requestPermissions() }
                 Text("Screen & System Audio Recording permission is checked by macOS when capture starts.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Experimental speaker diarization") {
+                Toggle("Use Sortformer hybrid for future recordings", isOn: $model.experimentalSortformerEnabled)
+                    .disabled(!model.experimentalSortformerModelInstalled || !model.canManageExperimentalDiarization)
+                if model.experimentalSortformerModelProgress != nil {
+                    ProgressView("Downloading and compiling beta model…")
+                } else {
+                    Button(
+                        model.experimentalSortformerModelInstalled
+                            ? "Verify or Reinstall Beta Model"
+                            : "Install Beta Model"
+                    ) {
+                        model.downloadExperimentalSortformerModel()
+                    }
+                    .disabled(!model.canManageExperimentalDiarization)
+                }
+                Text("Optional approximately 252 MB high-context Sortformer model. It supplies speech boundaries, while the installed WeSpeaker model clusters identities beyond Sortformer's four slots. Processing remains offline and may add finalization time.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("Speaker labels can be shown or hidden for each finished transcript without rerunning inference. Transcript body edits are preserved.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Section("Shortcut") {
                 LabeledContent("Start / Stop", value: "⌥⌘R")

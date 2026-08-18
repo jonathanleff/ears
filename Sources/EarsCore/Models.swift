@@ -19,6 +19,11 @@ public enum SessionStatus: String, Codable, Sendable {
     case failed
 }
 
+public enum DiarizationEngine: String, Codable, Hashable, Sendable {
+    case fluidAudioVBx
+    case experimentalSortformerHybrid
+}
+
 public struct TranscriptWord: Codable, Hashable, Sendable {
     public var text: String
     public var startOffset: TimeInterval
@@ -150,6 +155,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
     public var segments: [TranscriptSegment]
     public var userEdits: String?
     public var speakerNames: [String: String]
+    public var diarizationEnabled: Bool
+    public var diarizationEngine: DiarizationEngine?
 
     public init(
         id: UUID = UUID(),
@@ -159,7 +166,9 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         status: SessionStatus,
         segments: [TranscriptSegment] = [],
         userEdits: String? = nil,
-        speakerNames: [String: String] = [:]
+        speakerNames: [String: String] = [:],
+        diarizationEnabled: Bool = true,
+        diarizationEngine: DiarizationEngine? = nil
     ) {
         self.id = id
         self.title = title
@@ -169,6 +178,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         self.segments = segments
         self.userEdits = userEdits
         self.speakerNames = speakerNames
+        self.diarizationEnabled = diarizationEnabled
+        self.diarizationEngine = diarizationEngine
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -180,6 +191,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         case segments
         case userEdits
         case speakerNames
+        case diarizationEnabled
+        case diarizationEngine
     }
 
     public init(from decoder: Decoder) throws {
@@ -192,6 +205,9 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         segments = try container.decodeIfPresent([TranscriptSegment].self, forKey: .segments) ?? []
         userEdits = try container.decodeIfPresent(String.self, forKey: .userEdits)
         speakerNames = try container.decodeIfPresent([String: String].self, forKey: .speakerNames) ?? [:]
+        diarizationEnabled = try container.decodeIfPresent(Bool.self, forKey: .diarizationEnabled)
+            ?? segments.contains { $0.source == .others && $0.speakerAssignment?.speakerID != nil }
+        diarizationEngine = try container.decodeIfPresent(DiarizationEngine.self, forKey: .diarizationEngine)
     }
 }
 

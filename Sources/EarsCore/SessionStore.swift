@@ -138,6 +138,25 @@ public actor SessionStore {
     }
 
     @discardableResult
+    public func setDiarizationEnabled(
+        _ enabled: Bool,
+        for id: UUID,
+        currentUserEdits: String? = nil
+    ) throws -> TranscriptSession {
+        guard var existing = try session(id: id) else { throw SessionStoreError.sessionNotFound(id) }
+        guard existing.diarizationEnabled != enabled else { return existing }
+        let currentTranscript = currentUserEdits ?? existing.userEdits ?? TranscriptFormatter.format(existing)
+        existing.userEdits = TranscriptFormatter.settingDiarizationEnabled(
+            enabled,
+            in: currentTranscript,
+            for: existing
+        )
+        existing.diarizationEnabled = enabled
+        try save(existing)
+        return existing
+    }
+
+    @discardableResult
     public func renameSpeaker(
         sessionID: UUID,
         speakerID: String,
