@@ -1,6 +1,13 @@
 import AppKit
 import EarsCore
 import Foundation
+import UniformTypeIdentifiers
+
+enum TranscriptActionFeedback: Equatable {
+    case working(String)
+    case success(String)
+    case failure(String)
+}
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -13,6 +20,7 @@ final class AppModel: ObservableObject {
     @Published var modelProgress: Double?
     @Published var statusMessage = "Local model not installed"
     @Published var elapsed: TimeInterval = 0
+    @Published var searchQuery = ""
     @Published private(set) var inputLevels: [AudioSource: Float] = [.me: 0, .others: 0]
     @Published var diagnosticsEnabled = UserDefaults.standard.bool(forKey: "EarsDiagnosticsEnabled") {
         didSet {
@@ -36,9 +44,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var recoveryOperations = RecoveryOperationRegistry()
     @Published private(set) var isRenamingSpeaker = false
     @Published private(set) var isUpdatingDiarization = false
+    @Published private(set) var actionFeedback: TranscriptActionFeedback?
+    @Published private(set) var isTranscriptActionInProgress = false
+    @Published private(set) var lastGoogleDocumentURL: URL?
 
     let store = SessionStore()
     let tracker = FrontmostApplicationTracker()
+    let googleAccount = GoogleAccountService()
     private let capture = AudioCaptureService()
     private let hotkey = GlobalHotkey()
     private let postProcessor: any TranscriptPostProcessor = NoOpTranscriptPostProcessor()
@@ -58,11 +70,14 @@ final class AppModel: ObservableObject {
         .others: AudioMeterSmoother(),
     ]
     private var editSaveTask: Task<Void, Never>?
+    private var actionFeedbackTask: Task<Void, Never>?
     private var audioURLs: (microphone: URL, system: URL)?
     private var activeRecovery: RecoveryRecord?
     private var experimentalDiarizationReadyForSession = false
+    private let transcriptExporter: any TranscriptExporting = DefaultTranscriptExporter()
+    private let sessionSearcher: any SessionSearching = LocalSessionSearcher()
+    private let googleDocumentExporter: any GoogleDocumentExporting = GoogleDriveDocumentExporter()
 
-    var targetApplicationName: String { tracker.target?.localizedName ?? "Previous App" }
     var isRecording: Bool { state == .recording }
     var canStart: Bool { state == .idle || state == .ready || isFailureState }
     var canInsert: Bool {
@@ -71,6 +86,15 @@ final class AppModel: ObservableObject {
             hasText: !editedTranscript.isEmpty,
             isRenamingSpeaker: isRenamingSpeaker || isUpdatingDiarization
         )
+            && !isTranscriptActionInProgress
+    }
+    var canExport: Bool {
+        state == .ready
+            && currentSession != nil
+            && !isTranscriptActionInProgress
+            && Self.allowsTranscriptInteraction(
+                isRenamingSpeaker: isRenamingSpeaker || isUpdatingDiarization
+            )
     }
     var canSelectHistory: Bool {
         state.allowsHistorySelection
@@ -96,6 +120,16 @@ final class AppModel: ObservableObject {
             && experimentalSortformerModelProgress == nil
     }
     var recoveringSessionID: UUID? { recoveryOperations.recoveringSessionID }
+    var searchResults: [SessionSearchResult] {
+        let titledHistory = history.map { session in
+            var titledSession = session
+            titledSession.title = title(for: session)
+            return titledSession
+        }
+        return sessionSearcher.search(query: searchQuery, sessions: titledHistory)
+    }
+    var insertionDestinations: [InsertionDestination] { tracker.availableDestinations }
+    var suggestedInsertionDestination: InsertionDestination? { tracker.suggestedDestination }
 
     nonisolated static func presentingLiveTranscript(
         _ segments: [TranscriptSegment]
@@ -416,24 +450,110 @@ final class AppModel: ObservableObject {
 
     func copyTranscript() {
         guard canInsert else { return }
+        lastGoogleDocumentURL = nil
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(editedTranscript, forType: .string)
-        statusMessage = "Transcript copied"
+        showSuccess("Transcript copied")
     }
 
-    func insertTranscript() {
+    func insertTranscript(into destination: InsertionDestination) {
         guard canInsert else { return }
-        let target = tracker.target
+        let text = editedTranscript
+        beginAction("Inserting into \(destination.name)…")
         Task {
             do {
-                try await TextInsertionService.insert(editedTranscript, into: target)
-                statusMessage = "Inserted into \(target?.localizedName ?? "application")"
+                try await TextInsertionService.insert(text, into: destination, using: tracker)
+                finishAction(success: "Inserted into \(destination.name)")
             } catch {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(editedTranscript, forType: .string)
-                state = .failed("\(error.localizedDescription) The transcript was copied instead.")
+                NSPasteboard.general.setString(text, forType: .string)
+                finishAction(failure: "\(error.localizedDescription) The transcript was copied instead.")
             }
         }
+    }
+
+    func exportLocally(format: TranscriptExportFormat) {
+        guard canExport, format != .googleDoc, let session = currentSession else { return }
+        do {
+            let payload = try transcriptExporter.makePayload(
+                format: format,
+                session: session,
+                editedText: editedTranscript
+            )
+            let panel = NSSavePanel()
+            panel.title = "Export Transcript"
+            panel.nameFieldStringValue = payload.suggestedFilename
+            panel.canCreateDirectories = true
+            panel.allowedContentTypes = [contentType(for: format)]
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            beginAction("Exporting \(format.displayName)…")
+            try payload.data.write(to: url, options: .atomic)
+            finishAction(success: "Exported \(url.lastPathComponent)")
+        } catch {
+            finishAction(failure: "Export failed: \(error.localizedDescription)")
+        }
+    }
+
+    func exportToGoogle() {
+        guard canExport, let session = currentSession else { return }
+        let editedText = editedTranscript
+        beginAction("Exporting to Google Docs…")
+        lastGoogleDocumentURL = nil
+        Task {
+            do {
+                let window = NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible)
+                let token = try await googleAccount.accessToken(presenting: window)
+                let payload = try transcriptExporter.makePayload(
+                    format: .googleDoc,
+                    session: session,
+                    editedText: editedText
+                )
+                guard let uploadText = String(data: payload.data, encoding: .utf8) else {
+                    throw CocoaError(.fileReadInapplicableStringEncoding)
+                }
+                let document = try await googleDocumentExporter.export(
+                    title: payload.suggestedFilename,
+                    editedText: uploadText,
+                    accessToken: token
+                )
+                lastGoogleDocumentURL = document.webViewLink
+                finishAction(success: "Created Google Doc “\(document.name)”")
+            } catch {
+                finishAction(failure: "Google Docs export failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func connectGoogleAccount() {
+        guard !isTranscriptActionInProgress else { return }
+        beginAction("Connecting Google account…")
+        Task {
+            do {
+                let window = NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible)
+                try await googleAccount.connect(presenting: window)
+                finishAction(success: "Google account connected")
+            } catch {
+                finishAction(failure: error.localizedDescription)
+            }
+        }
+    }
+
+    func disconnectGoogleAccount() {
+        guard !isTranscriptActionInProgress else { return }
+        beginAction("Disconnecting Google account…")
+        Task {
+            do {
+                try await googleAccount.disconnect()
+                finishAction(success: "Google account disconnected and access revoked")
+            } catch {
+                finishAction(failure: "Google account could not be disconnected: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    @discardableResult
+    func handleGoogleSignInURL(_ url: URL) -> Bool {
+        googleAccount.handle(url)
     }
 
     func selectHistory(_ session: TranscriptSession) {
@@ -899,6 +1019,57 @@ final class AppModel: ObservableObject {
         recoveries = try await store.loadRecoveries(
             excluding: excludedIDs,
             retainingSystemAudioForCompletedSessions: diarizationDebugAudioEnabled
+        )
+    }
+
+    private func contentType(for format: TranscriptExportFormat) -> UTType {
+        switch format {
+        case .plainText: .plainText
+        case .markdown: UTType(filenameExtension: "md") ?? .plainText
+        case .structuredJSON: .json
+        case .googleDoc: .plainText
+        }
+    }
+
+    private func beginAction(_ message: String) {
+        actionFeedbackTask?.cancel()
+        lastGoogleDocumentURL = nil
+        isTranscriptActionInProgress = true
+        actionFeedback = .working(message)
+        announceForAccessibility(message)
+    }
+
+    private func finishAction(success message: String) {
+        isTranscriptActionInProgress = false
+        showSuccess(message)
+    }
+
+    private func showSuccess(_ message: String) {
+        actionFeedbackTask?.cancel()
+        actionFeedback = .success(message)
+        announceForAccessibility(message)
+        actionFeedbackTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.actionFeedback = nil
+        }
+    }
+
+    private func finishAction(failure message: String) {
+        actionFeedbackTask?.cancel()
+        isTranscriptActionInProgress = false
+        actionFeedback = .failure(message)
+        announceForAccessibility(message)
+    }
+
+    private func announceForAccessibility(_ message: String) {
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
         )
     }
 

@@ -16,12 +16,14 @@ struct EarsApp: App {
         Window("Ears", id: "transcript") {
             MainWindow(model: model)
                 .frame(minWidth: 720, minHeight: 540)
+                .onOpenURL { model.handleGoogleSignInURL($0) }
         }
         .defaultSize(width: 860, height: 680)
 
         Settings {
             SettingsView(model: model)
                 .frame(width: 540, height: 560)
+                .onOpenURL { model.handleGoogleSignInURL($0) }
         }
     }
 }
@@ -57,33 +59,50 @@ private struct MainWindow: View {
     @State private var deletionRequest: DeletionRequest?
     @State private var renameRequest: RenameRequest?
     @State private var speakerRenameRequest: SpeakerRenameRequest?
+    @State private var insertionRequest: InsertionRequest?
 
     var body: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
                 List(selection: $selection) {
                     Section("History") {
-                        ForEach(model.history) { session in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(model.title(for: session)).lineLimit(2)
-                                Text("\(session.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(session.segments.count) segments")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .tag(SidebarItemID.session(session.id))
-                            .contextMenu {
-                                Button("Rename…") { renameRequest = RenameRequest(session: session) }
-                                    .disabled(!model.canSelectHistory)
-                                Divider()
-                                Button("Delete…", role: .destructive) {
-                                    deletionRequest = DeletionRequest(sessionIDs: [session.id], recoveryIDs: [])
+                        if model.searchResults.isEmpty {
+                            Text(model.searchQuery.isEmpty ? "No saved transcripts" : "No matching transcripts")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(model.searchResults) { result in
+                                if let session = model.history.first(where: { $0.id == result.sessionID }) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        highlightedText(result.title, range: result.titleMatch)
+                                            .lineLimit(2)
+                                        if model.searchQuery.isEmpty {
+                                            Text("\(session.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(session.segments.count) segments")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            highlightedText(result.snippet, range: result.snippetMatch)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(3)
+                                        }
+                                    }
+                                    .tag(SidebarItemID.session(session.id))
+                                    .contextMenu {
+                                        Button("Rename…") { renameRequest = RenameRequest(session: session) }
+                                            .disabled(!model.canSelectHistory)
+                                        Divider()
+                                        Button("Delete…", role: .destructive) {
+                                            deletionRequest = DeletionRequest(sessionIDs: [session.id], recoveryIDs: [])
+                                        }
+                                        .disabled(!model.canSelectHistory)
+                                    }
                                 }
-                                .disabled(!model.canSelectHistory)
                             }
                         }
                     }
 
-                    if !model.recoveries.isEmpty {
+                    if model.searchQuery.isEmpty, !model.recoveries.isEmpty {
                         Section("Interrupted") {
                             ForEach(model.recoveries, id: \.session.id) { record in
                                 VStack(alignment: .leading, spacing: 5) {
@@ -122,6 +141,16 @@ private struct MainWindow: View {
                             }
                         }
                     }
+                }
+                .searchable(text: $model.searchQuery, placement: .sidebar, prompt: "Search transcripts")
+                .onChange(of: model.searchQuery) { _, _ in
+                    pruneSelectionToVisibleItems()
+                }
+                .onChange(of: model.searchResults.map(\.sessionID)) { _, _ in
+                    pruneSelectionToVisibleItems()
+                }
+                .onChange(of: model.recoveries.map(\.session.id)) { _, _ in
+                    pruneSelectionToVisibleItems()
                 }
                 .onChange(of: selection) { _, newSelection in
                     let historySelections = Set(newSelection.filter { item in
@@ -183,6 +212,11 @@ private struct MainWindow: View {
         .sheet(item: $speakerRenameRequest) { request in
             RenameSpeakerSheet(request: request) { name in
                 model.renameSpeaker(request.speakerID, to: name)
+            }
+        }
+        .sheet(item: $insertionRequest) { request in
+            InsertionDestinationSheet(request: request) { destination in
+                model.insertTranscript(into: destination)
             }
         }
     }
@@ -263,6 +297,31 @@ private struct MainWindow: View {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .full
         return formatter.localizedString(for: date, relativeTo: now)
+    }
+
+    private func pruneSelectionToVisibleItems() {
+        let visibleSessionIDs = Set(model.searchResults.map(\.sessionID))
+        let visibleRecoveryIDs = model.searchQuery.isEmpty
+            ? Set(model.recoveries.map(\.session.id))
+            : []
+        selection = Set(selection.filter { item in
+            switch item {
+            case let .session(id): visibleSessionIDs.contains(id)
+            case let .recovery(id): visibleRecoveryIDs.contains(id)
+            }
+        })
+    }
+
+    private func highlightedText(_ text: String, range: TextMatchRange?) -> Text {
+        guard let range,
+              range.start >= 0,
+              range.length > 0,
+              range.start + range.length <= text.count else { return Text(text) }
+        let start = text.index(text.startIndex, offsetBy: range.start)
+        let end = text.index(start, offsetBy: range.length)
+        return Text(String(text[..<start]))
+            + Text(String(text[start..<end])).bold().foregroundColor(.accentColor)
+            + Text(String(text[end...]))
     }
 
     private var statusBar: some View {
@@ -431,13 +490,54 @@ private struct MainWindow: View {
                 Text(message).foregroundStyle(.orange).lineLimit(2)
                 Button("Download Model") { model.downloadModel() }
             }
+            if let feedback = model.actionFeedback {
+                HStack(spacing: 6) {
+                    actionFeedback(feedback)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(feedback.accessibilityText)
+            }
             Spacer()
-            Button("Copy") { model.copyTranscript() }.disabled(!model.canInsert)
-            Button("Insert into \(model.targetApplicationName)") { model.insertTranscript() }
+            Menu("Export") {
+                Button("Plain Text…") { model.exportLocally(format: .plainText) }
+                Button("Markdown…") { model.exportLocally(format: .markdown) }
+                Button("Structured JSON…") { model.exportLocally(format: .structuredJSON) }
+                Divider()
+                Button("Google Docs…") { model.exportToGoogle() }
+            }
+            .disabled(!model.canExport)
+            Button("Copy") { model.copyTranscript() }
+                .disabled(!model.canInsert || model.isTranscriptActionInProgress)
+            Button("Insert…") {
+                insertionRequest = InsertionRequest(
+                    destinations: model.insertionDestinations,
+                    suggested: model.suggestedInsertionDestination
+                )
+            }
                 .buttonStyle(.borderedProminent)
-                .disabled(!model.canInsert)
+                .disabled(!model.canInsert || model.isTranscriptActionInProgress)
         }
         .padding()
+    }
+
+    @ViewBuilder
+    private func actionFeedback(_ feedback: TranscriptActionFeedback) -> some View {
+        switch feedback {
+        case let .working(message):
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text(message).foregroundStyle(.secondary).lineLimit(2)
+        case let .success(message):
+            Label(message, systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .lineLimit(2)
+            if let url = model.lastGoogleDocumentURL {
+                Link("Open", destination: url)
+            }
+        case let .failure(message):
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+                .lineLimit(3)
+        }
     }
 
     private var statusColor: Color {
@@ -453,6 +553,16 @@ private struct MainWindow: View {
 private enum SidebarItemID: Hashable {
     case session(UUID)
     case recovery(UUID)
+}
+
+private extension TranscriptActionFeedback {
+    var accessibilityText: String {
+        switch self {
+        case let .working(message): "In progress: \(message)"
+        case let .success(message): "Success: \(message)"
+        case let .failure(message): "Error: \(message)"
+        }
+    }
 }
 
 private struct DeletionRequest: Identifiable {
@@ -479,6 +589,74 @@ private struct SpeakerRenameRequest: Identifiable {
     let currentName: String
     let otherNames: Set<String>
     var id: String { speakerID }
+}
+
+private struct InsertionRequest: Identifiable {
+    let id = UUID()
+    let destinations: [InsertionDestination]
+    let suggested: InsertionDestination?
+}
+
+private struct InsertionDestinationSheet: View {
+    let request: InsertionRequest
+    let onInsert: (InsertionDestination) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedID: InsertionDestination.ID?
+
+    init(request: InsertionRequest, onInsert: @escaping (InsertionDestination) -> Void) {
+        self.request = request
+        self.onInsert = onInsert
+        let initial = InsertionDestinationCatalog.preselectedID(
+            in: request.destinations,
+            suggested: request.suggested
+        )
+        _selectedID = State(initialValue: initial)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Choose Insertion Destination").font(.headline)
+            Text("Ears will activate the app you confirm and insert the current editor contents.")
+                .foregroundStyle(.secondary)
+            if request.destinations.isEmpty {
+                ContentUnavailableView(
+                    "No Eligible Applications",
+                    systemImage: "macwindow.badge.xmark",
+                    description: Text("Open the foreground application where you want to insert this transcript, then try again.")
+                )
+            } else {
+                List(request.destinations, selection: $selectedID) { destination in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(destination.name)
+                        Text(destination.bundleIdentifier)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .tag(destination.id)
+                }
+                .frame(minHeight: 180)
+                .accessibilityLabel("Eligible insertion destinations")
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Insert") {
+                    guard let selectedDestination else { return }
+                    onInsert(selectedDestination)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedDestination == nil)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 480, height: request.destinations.isEmpty ? 330 : 360)
+    }
+
+    private var selectedDestination: InsertionDestination? {
+        request.destinations.first { $0.id == selectedID }
+    }
 }
 
 private struct RenameSessionSheet: View {
@@ -626,6 +804,12 @@ private struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            GoogleAccountSettingsView(
+                account: model.googleAccount,
+                isActionInProgress: model.isTranscriptActionInProgress,
+                connect: model.connectGoogleAccount,
+                disconnect: model.disconnectGoogleAccount
+            )
             Section("Shortcut") {
                 LabeledContent("Start / Stop", value: "⌥⌘R")
             }
@@ -648,5 +832,46 @@ private struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding()
+    }
+}
+
+private struct GoogleAccountSettingsView: View {
+    @ObservedObject var account: GoogleAccountService
+    let isActionInProgress: Bool
+    let connect: () -> Void
+    let disconnect: () -> Void
+
+    var body: some View {
+        Section("Google Docs") {
+            switch account.state {
+            case let .unconfigured(message):
+                Label("Not configured", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            case .signedOut:
+                LabeledContent("Account", value: "Not connected")
+                Button("Connect Google Account", action: connect)
+                    .disabled(isActionInProgress)
+            case .connecting:
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Connecting…")
+                }
+            case let .connected(accountName):
+                LabeledContent("Account", value: accountName)
+                Button("Disconnect", action: disconnect)
+                    .disabled(isActionInProgress)
+            case let .failed(message):
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                Button("Try Again", action: connect)
+                    .disabled(isActionInProgress)
+                Button("Disconnect", action: disconnect)
+                    .disabled(isActionInProgress)
+            }
+            Text("Google export sends the current transcript only after you choose Google Docs and grant Drive file access.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 }
