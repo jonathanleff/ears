@@ -348,7 +348,8 @@ public actor SessionStore {
             options: [.skipsHiddenFiles]
         )
         for directory in directories {
-            if let id = UUID(uuidString: directory.lastPathComponent), excludedIDs.contains(id) { continue }
+            guard let id = UUID(uuidString: directory.lastPathComponent) else { continue }
+            if excludedIDs.contains(id) { continue }
             let manifest = directory.appendingPathComponent("recovery.json")
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .secondsSince1970
