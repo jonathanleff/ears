@@ -47,9 +47,8 @@ public struct SegmentStabilizer: Sendable {
         } else {
             for pending in old {
                 if let match = strongestMatch(for: pending, among: candidates), match.isStrongMatch {
-                    if consumedCandidateIDs.insert(match.candidate.id).inserted {
-                        continue
-                    }
+                    consumedCandidateIDs.insert(match.candidate.id)
+                    continue
                 }
 
                 if pending.confidence == .high && pending.endOffset <= cutoff {
@@ -67,12 +66,9 @@ public struct SegmentStabilizer: Sendable {
 
         for var candidate in candidates.sorted(by: { $0.startOffset < $1.startOffset }) where !candidate.text.isEmpty {
             let strongMatchToPending = consumedCandidateIDs.contains(candidate.id) || strongestMatch(for: candidate, among: old)?.isStrongMatch == true
-            candidate.isFinal = forceFinal
-                || candidate.endOffset <= cutoff
-                || strongMatchToPending
-
-            if candidate.confidence == .low {
-                candidate.isFinal = candidate.isFinal || strongMatchToPending
+            candidate.isFinal = forceFinal || strongMatchToPending
+            if candidate.confidence == .high {
+                candidate.isFinal = candidate.isFinal || candidate.endOffset <= cutoff
             }
 
             if !candidate.isFinal {
