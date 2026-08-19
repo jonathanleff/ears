@@ -737,6 +737,7 @@ final class AppModel: ObservableObject {
         recoveryOperations = operations
         state = .finalizing
         statusMessage = "Recovering interrupted transcript…"
+        captureDiagnosticEvents = []
         Task {
             defer {
                 var operations = recoveryOperations
