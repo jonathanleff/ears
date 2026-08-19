@@ -2,6 +2,25 @@ import EarsCore
 import Foundation
 import WhisperKit
 
+public struct TranscriptionFinalization: Sendable {
+    public let segments: [TranscriptSegment]
+    public let usedAuthoritativePass: Bool
+    public let warning: String?
+    public let latencies: [String: TimeInterval]
+
+    public init(
+        segments: [TranscriptSegment],
+        usedAuthoritativePass: Bool,
+        warning: String?,
+        latencies: [String: TimeInterval]
+    ) {
+        self.segments = segments
+        self.usedAuthoritativePass = usedAuthoritativePass
+        self.warning = warning
+        self.latencies = latencies
+    }
+}
+
 actor LocalTranscriptionService {
     static let modelName = "large-v3-v20240930_626MB"
     static let sampleRate = 16_000
@@ -20,6 +39,7 @@ actor LocalTranscriptionService {
     private var decodeWaiters: [AudioSource: [CheckedContinuation<Void, Never>]] = [:]
     private var isFinalizing = false
     private var stabilizer = SegmentStabilizer(overlap: 2)
+    private let transcriptReconciler = TranscriptReconciler()
     private let confidencePolicy = TranscriptionConfidencePolicy()
     private var diagnosticsEnabled = false
     private var diagnosticRecords: [SegmentDiagnostics] = []
@@ -124,16 +144,74 @@ actor LocalTranscriptionService {
         }
     }
 
-    func finalize() async throws -> [TranscriptSegment] {
+    func finalize(
+        microphoneAudioURL: URL? = nil,
+        systemAudioURL: URL? = nil
+    ) async throws -> TranscriptionFinalization {
+        let startedAt = ProcessInfo.processInfo.systemUptime
         isFinalizing = true
         for source in AudioSource.allCases {
             await waitForActiveDecode(source: source)
             _ = try await decode(source: source, forceFinal: true)
         }
-        return stabilizer.finalSegments
+        let live = stabilizer.finalSegments
+        let liveFinalizeLatency = ProcessInfo.processInfo.systemUptime - startedAt
+        var latencies: [String: TimeInterval] = [
+            "live-finalize": liveFinalizeLatency
+        ]
+
+        guard shouldAttemptAuthoritativePass(
+            microphoneAudioURL: microphoneAudioURL,
+            systemAudioURL: systemAudioURL
+        ) else {
+            return TranscriptionFinalization(
+                segments: live,
+                usedAuthoritativePass: false,
+                warning: nil,
+                latencies: latencies
+            )
+        }
+
+        let authoritativeStart = ProcessInfo.processInfo.systemUptime
+        do {
+            let authoritative = try await recover(
+                microphoneURL: microphoneAudioURL,
+                systemURL: systemAudioURL
+            )
+            latencies["authoritative-pass"] = ProcessInfo.processInfo.systemUptime - authoritativeStart
+            return TranscriptionFinalization(
+                segments: transcriptReconciler.reconcile(
+                    stabilized: live,
+                    authoritative: authoritative
+                ),
+                usedAuthoritativePass: true,
+                warning: nil,
+                latencies: latencies
+            )
+        } catch {
+            latencies["authoritative-pass"] = ProcessInfo.processInfo.systemUptime - authoritativeStart
+            return TranscriptionFinalization(
+                segments: live,
+                usedAuthoritativePass: false,
+                warning: "Authoritative transcript pass failed: \(error.localizedDescription)",
+                latencies: latencies
+            )
+        }
     }
 
-    func recover(microphoneURL: URL, systemURL: URL) async throws -> [TranscriptSegment] {
+    private func shouldAttemptAuthoritativePass(
+        microphoneAudioURL: URL?,
+        systemAudioURL: URL?
+    ) -> Bool {
+        recoveryAudioReadable(microphoneAudioURL) || recoveryAudioReadable(systemAudioURL)
+    }
+
+    private func recoveryAudioReadable(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func recover(microphoneURL: URL?, systemURL: URL?) async throws -> [TranscriptSegment] {
         var recovered: [TranscriptSegment] = []
         var readableSourceCount = 0
         let options = DecodingOptions(
@@ -148,6 +226,7 @@ actor LocalTranscriptionService {
             chunkingStrategy: .vad
         )
         for (source, url) in [(AudioSource.me, microphoneURL), (.others, systemURL)] {
+            guard let url else { continue }
             guard FileManager.default.fileExists(atPath: url.path), let engine = engines[source] else { continue }
             readableSourceCount += 1
             let startedAt = ProcessInfo.processInfo.systemUptime
