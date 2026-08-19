@@ -1042,25 +1042,23 @@ final class AppModel: ObservableObject {
         guard state == .recording else { return }
         switch event.severity {
         case .warning:
-                let warning = "Capture warning: \(event.details)"
-                statusMessage = warning
-                switch event.kind {
-                case .microphoneRouteChanged, .callbackStarvation, .timestampDiscontinuity, .restartAttempt:
-                    guard var recovery = activeRecovery else { return }
-                    recovery.markMicrophoneCaptureIncomplete(nil)
-                    activeRecovery = recovery
-                    do {
-                        try await store.writeRecovery(recovery)
-                    } catch {
-                        statusMessage = "Capture warning was detected, but recovery metadata could not be saved."
+            let warning = "Capture warning: \(event.details)"
+            statusMessage = warning
+            switch event.kind {
+            case .engineConfigurationChanged, .microphoneRouteChanged, .callbackStarvation, .timestampDiscontinuity, .restartAttempt:
+                guard var recovery = activeRecovery else { return }
+                recovery.markMicrophoneCaptureIncomplete(nil)
+                activeRecovery = recovery
+                do {
+                    try await store.writeRecovery(recovery)
+                } catch {
+                    statusMessage = "Capture warning was detected, but recovery metadata could not be saved."
                 }
             case .engineStopped, .identitySnapshot, .restartSucceeded, .unknown:
                 break
-            case .restartFailed:
-                await handleCaptureFailure(warning)
             }
         case .error:
-            if event.kind == .restartFailed || event.kind == .engineStopped {
+            if event.kind == .restartFailed {
                 await handleCaptureFailure(event.details)
             }
         case .info:

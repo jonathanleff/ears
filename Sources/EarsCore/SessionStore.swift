@@ -355,6 +355,7 @@ public actor SessionStore {
             let recordDate = (try? decoder.decode(RecoveryRecord.self, from: Data(contentsOf: manifest)))?.updatedAt
             let values = try directory.resourceValues(forKeys: [.contentModificationDateKey])
             if let modified = recordDate ?? values.contentModificationDate, now.timeIntervalSince(modified) > maxAge {
+                try removeIfPresent(retainedMicrophoneAudioURL(for: id))
                 try FileManager.default.removeItem(at: directory)
             }
         }
