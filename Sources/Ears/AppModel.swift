@@ -1045,7 +1045,7 @@ final class AppModel: ObservableObject {
             let warning = "Capture warning: \(event.details)"
             statusMessage = warning
             switch event.kind {
-            case .engineConfigurationChanged, .microphoneRouteChanged, .callbackStarvation, .timestampDiscontinuity, .restartAttempt:
+            case .engineConfigurationChanged, .microphoneRouteChanged, .callbackStarvation, .timestampDiscontinuity, .restartAttempt, .restartFailed:
                 guard var recovery = activeRecovery else { return }
                 recovery.markMicrophoneCaptureIncomplete(nil)
                 activeRecovery = recovery
@@ -1058,8 +1058,11 @@ final class AppModel: ObservableObject {
                 break
             }
         case .error:
-            if event.kind == .restartFailed {
+            switch event.kind {
+            case .restartFailed:
                 await handleCaptureFailure(event.details)
+            default:
+                statusMessage = "Capture error: \(event.details)"
             }
         case .info:
             break
