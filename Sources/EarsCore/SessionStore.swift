@@ -327,6 +327,7 @@ public actor SessionStore {
     public func deleteRecoveries(ids: Set<UUID>) throws {
         for id in ids {
             try removeRecovery(for: id)
+            try removeIfPresent(captureDiagnosticsURL(for: id))
             try removeIfPresent(retainedMicrophoneAudioURL(for: id))
         }
     }
@@ -356,6 +357,7 @@ public actor SessionStore {
             let recordDate = (try? decoder.decode(RecoveryRecord.self, from: Data(contentsOf: manifest)))?.updatedAt
             let values = try directory.resourceValues(forKeys: [.contentModificationDateKey])
             if let modified = recordDate ?? values.contentModificationDate, now.timeIntervalSince(modified) > maxAge {
+                try removeIfPresent(captureDiagnosticsURL(for: id))
                 try removeIfPresent(retainedMicrophoneAudioURL(for: id))
                 try FileManager.default.removeItem(at: directory)
             }
