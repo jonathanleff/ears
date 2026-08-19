@@ -95,7 +95,8 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
             systemURL: systemURL,
             handler: handler,
             failureHandler: failureHandler,
-            eventHandler: eventHandler
+            eventHandler: eventHandler,
+            isRestart: false
         )
     }
 
@@ -104,19 +105,22 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         systemURL: URL,
         handler: @escaping ChunkHandler,
         failureHandler: @escaping @Sendable (String) -> Void,
-        eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void
+        eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void,
+        isRestart: Bool
     ) async throws {
         lock.withLock {
             microphoneOutputURL = microphoneURL
             systemOutputURL = systemURL
             isStopping = false
             isRestarting = false
-            startedAt = nil
             hasStreamStarted = true
-            microphoneStartedAt = nil
-            microphoneFrameOffset = 0
-            microphoneLastSampleTime = nil
-            microphoneLastFrameLength = 0
+            if !isRestart {
+                startedAt = nil
+                microphoneStartedAt = nil
+                microphoneFrameOffset = 0
+                microphoneLastSampleTime = nil
+                microphoneLastFrameLength = 0
+            }
             lastMicrophoneCallbackAt = Date()
             watchdogWarningObserved = false
             restartFailureCount = 0
@@ -124,7 +128,9 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
             self.eventHandler = eventHandler
             self.failureHandler = failureHandler
             self.converters.removeAll()
-            self.recoveryFiles.removeAll()
+            if !isRestart {
+                self.recoveryFiles.removeAll()
+            }
         }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -139,24 +145,37 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let configuration = Self.makeStreamConfiguration()
 
         let recoveryFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
-        recoveryFiles[.me] = try AVAudioFile(
-            forWriting: microphoneURL,
-            settings: recoveryFormat.settings,
-            commonFormat: .pcmFormatInt16,
-            interleaved: false
-        )
-        recoveryFiles[.others] = try AVAudioFile(
-            forWriting: systemURL,
-            settings: recoveryFormat.settings,
-            commonFormat: .pcmFormatInt16,
-            interleaved: false
-        )
+        let microphoneRecoveryFile: AVAudioFile?
+        let systemRecoveryFile: AVAudioFile?
+        if !isRestart {
+            microphoneRecoveryFile = try AVAudioFile(
+                forWriting: microphoneURL,
+                settings: recoveryFormat.settings,
+                commonFormat: .pcmFormatInt16,
+                interleaved: false
+            )
+            systemRecoveryFile = try AVAudioFile(
+                forWriting: systemURL,
+                settings: recoveryFormat.settings,
+                commonFormat: .pcmFormatInt16,
+                interleaved: false
+            )
+        } else {
+            microphoneRecoveryFile = nil
+            systemRecoveryFile = nil
+        }
 
         let captureStream = SCStream(filter: filter, configuration: configuration, delegate: self)
         for outputType in Self.screenCaptureOutputTypes {
             try captureStream.addStreamOutput(self, type: outputType, sampleHandlerQueue: outputQueue)
         }
-        stream = captureStream
+        lock.withLock {
+            stream = captureStream
+            if let microphoneRecoveryFile, let systemRecoveryFile {
+                recoveryFiles[.me] = microphoneRecoveryFile
+                recoveryFiles[.others] = systemRecoveryFile
+            }
+        }
 
         registerCaptureObservers()
         try await captureStream.startCapture()
@@ -215,7 +234,6 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
             self.microphoneLastFrameLength = 0
             self.lastMicrophoneCallbackAt = Date()
             self.watchdogWarningObserved = false
-            self.isStopping = false
             self.isRestarting = false
         }
     }
@@ -224,7 +242,7 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         emitCaptureEvent(
             .init(
                 kind: .engineStopped,
-                severity: .error,
+                severity: .warning,
                 details: "System capture stream stopped: \(error.localizedDescription)"
             )
         )
@@ -248,6 +266,8 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         case .microphone: source = .me
         default: return
         }
+        let handler = lock.withLock { self.handler }
+        let failureHandler = lock.withLock { self.failureHandler }
 
         do {
             let timestamp = sampleBuffer.presentationTimeStamp
@@ -317,8 +337,10 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         sampleTime: AVAudioFramePosition,
         sampleRate: Double
     ) {
+        let failureHandler = lock.withLock { self.failureHandler }
+        let handler = lock.withLock { self.handler }
         do {
-            let discontinuity = lock.withLock {
+            let (sessionStart, discontinuity) = lock.withLock {
                 if microphoneStartedAt == nil {
                     microphoneStartedAt = sampleTime
                 }
@@ -347,8 +369,6 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     )
                 )
             }
-            let sessionStart = discontinuity.0
-
             if sampleRate <= 0 {
                 throw AudioCaptureError.invalidAudioFormat
             }
@@ -465,7 +485,7 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         controlQueue.async { [weak self] in
             guard let self else { return }
             let canRestart = self.lock.withLock {
-                guard !self.isStopping && !self.isRestarting else { return false }
+                guard self.hasStreamStarted, !self.isStopping, !self.isRestarting else { return false }
                 self.isRestarting = true
                 return true
             }
@@ -499,6 +519,8 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
                 var lastFailure: Error?
                 for attempt in 1...Self.maxRestartAttempts {
+                    let shouldContinue = self.lock.withLock { self.hasStreamStarted && !self.isStopping }
+                    if !shouldContinue { return }
                     self.emitCaptureEvent(
                         .init(
                             kind: .restartAttempt,
@@ -557,6 +579,7 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         failureHandler: @escaping @Sendable (String) -> Void,
         eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void
     ) async throws {
+        stopWatchdog()
         let streamToStop = lock.withLock {
             let current = stream
             stream = nil
@@ -581,7 +604,8 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
             systemURL: systemURL,
             handler: handler,
             failureHandler: failureHandler,
-            eventHandler: eventHandler
+            eventHandler: eventHandler,
+            isRestart: true
         )
     }
 
