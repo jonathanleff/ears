@@ -249,6 +249,10 @@ private struct MainWindow: View {
                 Text("Recovering")
             }
             .font(.caption)
+        } else if !record.isMicrophoneCaptureComplete {
+            Label("Microphone capture was incomplete", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
         } else if record.failureReason != nil {
             Label("Recovery failed — ready to retry", systemImage: "exclamationmark.triangle.fill")
                 .font(.caption)

@@ -76,6 +76,25 @@ import Testing
     #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Sessions/\(session.id.uuidString).microphone.caf").path))
 }
 
+@Test func incompleteRecoveryRetainsMicrophoneWhenDiarizationDebugRetentionIsDisabled() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready)
+    let urls = try await store.audioURLs(for: session.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try Data("system".utf8).write(to: urls.system)
+
+    try await store.completeRecovery(
+        for: session.id,
+        retainingSystemAudio: false,
+        preserveMicrophoneAudio: true
+    )
+
+    #expect(try Data(contentsOf: await store.retainedMicrophoneAudioURL(for: session.id)) == Data("microphone".utf8))
+    #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Recovery/\(session.id.uuidString)").path))
+}
+
 // TS-D2b: Missing system audio never causes the microphone channel to be retained as a substitute.
 @Test func diarizationDebugRetentionNeverSubstitutesMicrophoneAudio() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -88,6 +107,32 @@ import Testing
     try await store.completeRecovery(for: session.id, retainingSystemAudio: true)
 
     #expect(!FileManager.default.fileExists(atPath: await store.retainedSystemAudioURL(for: session.id).path))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
+}
+
+@Test func incompleteRecoveryIsPreservedWhenStartupCleansCompletedSessions() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let interrupted = TranscriptSession(status: .interrupted)
+    let urls = try await store.audioURLs(for: interrupted.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try Data("system".utf8).write(to: urls.system)
+    try await store.writeRecovery(RecoveryRecord(
+        session: interrupted,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .meaningful,
+        microphoneCaptureState: .incomplete
+    ))
+    var completed = interrupted
+    completed.status = .ready
+    try await store.save(completed)
+
+    let recoveries = try await store.loadRecoveries(retainingSystemAudioForCompletedSessions: false)
+
+    #expect(recoveries.isEmpty)
+    #expect(try Data(contentsOf: await store.retainedMicrophoneAudioURL(for: interrupted.id)) == Data("microphone".utf8))
     #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
 }
 
