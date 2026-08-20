@@ -217,6 +217,50 @@ public enum RecoveryAudioActivityState: String, Codable, Sendable {
     case meaningful
 }
 
+public enum RecoveryMicrophoneCaptureState: String, Codable, Sendable {
+    case complete
+    case incomplete
+    case unknown
+}
+
+public struct AudioCaptureDiagnosticEvent: Codable, Equatable, Sendable {
+    public enum Severity: String, Codable, Sendable {
+        case info
+        case warning
+        case error
+    }
+
+    public enum Kind: String, Codable, Sendable {
+        case engineConfigurationChanged
+        case microphoneRouteChanged
+        case engineStopped
+        case callbackStarvation
+        case timestampDiscontinuity
+        case identitySnapshot
+        case restartAttempt
+        case restartSucceeded
+        case restartFailed
+        case unknown
+    }
+
+    public let timestamp: Date
+    public let kind: Kind
+    public let severity: Severity
+    public let details: String
+
+    public init(
+        timestamp: Date = Date(),
+        kind: Kind,
+        severity: Severity,
+        details: String
+    ) {
+        self.timestamp = timestamp
+        self.kind = kind
+        self.severity = severity
+        self.details = details
+    }
+}
+
 public struct LibraryDeletionSummary: Equatable, Sendable {
     public let sessionCount: Int
     public let recoveryCount: Int
@@ -308,6 +352,7 @@ public struct RecoveryRecord: Codable, Sendable {
     public var updatedAt: Date
     public var audioActivityState: RecoveryAudioActivityState
     public var failureReason: String?
+    public var microphoneCaptureState: RecoveryMicrophoneCaptureState
 
     public var expiresAt: Date {
         updatedAt.addingTimeInterval(Self.retentionInterval)
@@ -317,13 +362,23 @@ public struct RecoveryRecord: Codable, Sendable {
         failureReason = reason
     }
 
+    public mutating func markMicrophoneCaptureIncomplete(_ reason: String?) {
+        microphoneCaptureState = .incomplete
+        if let reason { failureReason = reason }
+    }
+
+    public var isMicrophoneCaptureComplete: Bool {
+        microphoneCaptureState == .complete || microphoneCaptureState == .unknown
+    }
+
     public init(
         session: TranscriptSession,
         microphoneAudioPath: String,
         systemAudioPath: String,
         updatedAt: Date = Date(),
         audioActivityState: RecoveryAudioActivityState = .unknown,
-        failureReason: String? = nil
+        failureReason: String? = nil,
+        microphoneCaptureState: RecoveryMicrophoneCaptureState = .complete
     ) {
         self.session = session
         self.microphoneAudioPath = microphoneAudioPath
@@ -331,6 +386,7 @@ public struct RecoveryRecord: Codable, Sendable {
         self.updatedAt = updatedAt
         self.audioActivityState = audioActivityState
         self.failureReason = failureReason
+        self.microphoneCaptureState = microphoneCaptureState
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -340,6 +396,7 @@ public struct RecoveryRecord: Codable, Sendable {
         case updatedAt
         case audioActivityState
         case failureReason
+        case microphoneCaptureState
     }
 
     public init(from decoder: Decoder) throws {
@@ -350,5 +407,9 @@ public struct RecoveryRecord: Codable, Sendable {
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
         audioActivityState = try container.decodeIfPresent(RecoveryAudioActivityState.self, forKey: .audioActivityState) ?? .unknown
         failureReason = try container.decodeIfPresent(String.self, forKey: .failureReason)
+        microphoneCaptureState = try container.decodeIfPresent(
+            RecoveryMicrophoneCaptureState.self,
+            forKey: .microphoneCaptureState
+        ) ?? .complete
     }
 }
