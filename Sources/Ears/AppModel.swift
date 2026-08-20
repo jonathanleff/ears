@@ -1022,6 +1022,7 @@ final class AppModel: ObservableObject {
     }
 
     private func handleCaptureFailure(_ message: String) async {
+        guard state == .recording else { return }
         state = .failed(message)
         statusMessage = "Capture stopped; recovery audio was retained"
         stopTimer()
@@ -1046,7 +1047,7 @@ final class AppModel: ObservableObject {
             let warning = "Capture warning: \(event.details)"
             statusMessage = warning
             switch event.kind {
-            case .engineConfigurationChanged, .microphoneRouteChanged, .callbackStarvation, .timestampDiscontinuity, .restartAttempt, .restartFailed:
+            case .engineConfigurationChanged, .microphoneRouteChanged, .callbackStarvation, .timestampDiscontinuity, .restartAttempt:
                 guard var recovery = activeRecovery else { return }
                 recovery.markMicrophoneCaptureIncomplete(nil)
                 activeRecovery = recovery
