@@ -367,7 +367,11 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await capture.stop()
-                let transcribedSegments = try await transcriber.finalize()
+                let finalization = try await transcriber.finalize(
+                    microphoneAudioURL: audioURLs?.microphone,
+                    systemAudioURL: audioURLs?.system
+                )
+                let transcribedSegments = finalization.segments
                 let diarizationResult = if let systemURL = audioURLs?.system {
                     await finalizeDiarization(systemAudioURL: systemURL)
                 } else {
@@ -405,13 +409,29 @@ final class AppModel: ObservableObject {
                     diarization,
                     for: session.id
                 )
+                let totalLatency = finalization.latencies.values.reduce(0, +)
+                let authoritativeLatency = finalization.latencies["authoritative-pass"] ?? 0
+                let sessionDuration = max(0.1, Date().timeIntervalSince(session.startedAt))
+                let rtf = totalLatency / sessionDuration
+                let finalizationMetrics = String(
+                    format: "TRANSCRIBE_FINALIZATION_METRICS total=%.3fs authoritative=%.3fs rtf=%.3f",
+                    totalLatency,
+                    authoritativeLatency,
+                    rtf
+                )
+                print(String(
+                    format: "TRANSCRIBE_FINALIZATION_METRICS total=%.3fs authoritative=%.3fs rtf=%.3f",
+                    totalLatency,
+                    authoritativeLatency,
+                    rtf
+                ))
                 let captureDiagnosticsWarning = await persistCaptureDiagnosticsIfEnabled(for: session.id)
                 let microphoneIncompleteWarning = activeRecovery?.isMicrophoneCaptureComplete == false
                     ? "Microphone capture was interrupted and may be incomplete."
                     : nil
                 try await store.completeRecovery(
                     for: session.id,
-                    retainingSystemAudio: diarizationDebugAudioEnabled,
+                    retainingSystemAudio: finalization.warning != nil || diarizationDebugAudioEnabled,
                     preserveMicrophoneAudio: activeRecovery?.isMicrophoneCaptureComplete == false
                 )
                 activeRecovery = nil
@@ -422,11 +442,13 @@ final class AppModel: ObservableObject {
                 audioURLs = nil
                 state = .ready
                 statusMessage = [
+                    finalization.warning,
                     diarization.warning,
                     diagnosticsWarning,
                     captureDiagnosticsWarning,
                     microphoneIncompleteWarning,
                     diarizationDiagnosticsWarning,
+                    finalizationMetrics
                 ]
                     .compactMap { $0 }
                     .joined(separator: " ")

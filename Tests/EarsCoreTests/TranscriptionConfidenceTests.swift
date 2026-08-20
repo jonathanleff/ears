@@ -179,6 +179,25 @@ import Testing
     #expect(stabilizer.finalSegments.isEmpty)
 }
 
+// TS-51-6b: Non-final passes should not finalize uncorroborated low-confidence segments when silence advances.
+@Test func stabilizerPreservesUncorroboratedLowConfidenceSegmentDuringBoundaryAging() {
+    var stabilizer = SegmentStabilizer()
+    let segment = TranscriptSegment(
+        source: .me,
+        startOffset: 8,
+        endOffset: 10,
+        text: "possible hallucination",
+        isFinal: false,
+        confidence: .low
+    )
+
+    _ = stabilizer.update(source: .me, candidates: [segment], latestAudioTime: 10)
+    let visible = stabilizer.update(source: .me, candidates: [], latestAudioTime: 13, forceFinal: false)
+
+    #expect(!visible.contains(where: { $0.text == "possible hallucination" }))
+    #expect(stabilizer.finalSegments.isEmpty)
+}
+
 // TS-51-7: Matching low-confidence text on a later decode is accepted.
 @Test func stabilizerCommitsCorroboratedLowConfidenceSegment() {
     var stabilizer = SegmentStabilizer()
