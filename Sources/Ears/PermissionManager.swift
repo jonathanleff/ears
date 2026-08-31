@@ -5,6 +5,10 @@ import Foundation
 
 @MainActor
 enum PermissionManager {
+    static let systemAudioRecordingSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"
+    )!
+
     static var hasMicrophonePermission: Bool {
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
@@ -21,8 +25,7 @@ enum PermissionManager {
         return AXIsProcessTrustedWithOptions(options)
     }
 
-    static func openScreenRecordingSettings() {
-        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
-        NSWorkspace.shared.open(url)
+    static func openSystemAudioRecordingSettings() {
+        NSWorkspace.shared.open(systemAudioRecordingSettingsURL)
     }
 }
