@@ -1,8 +1,6 @@
 @preconcurrency import AVFoundation
-import CoreMedia
 import EarsCore
 import Foundation
-import ScreenCaptureKit
 
 struct AudioChunk: Sendable {
     let source: AudioSource
@@ -10,48 +8,96 @@ struct AudioChunk: Sendable {
     let timestamp: TimeInterval
 }
 
+struct SystemAudioTimestampClock {
+    private var startedAtHostTime: UInt64?
+    private var lastTimestamp: TimeInterval = 0
+
+    mutating func timestamp(for hostTime: UInt64) -> TimeInterval {
+        if startedAtHostTime == nil { startedAtHostTime = hostTime }
+        let start = startedAtHostTime ?? hostTime
+        let elapsed = max(
+            0,
+            AVAudioTime.seconds(forHostTime: hostTime)
+                - AVAudioTime.seconds(forHostTime: start)
+        )
+        lastTimestamp = max(lastTimestamp, elapsed)
+        return lastTimestamp
+    }
+}
+
 enum AudioCaptureError: LocalizedError {
-    case noDisplay
     case noMicrophone
     case captureStopped
     case invalidAudioFormat
     case conversionFailed
+    case systemAudioPermissionDenied
+    case systemAudioCaptureFailed(String)
 
     var errorDescription: String? {
         switch self {
-        case .noDisplay: "No display is available for system-audio capture."
         case .noMicrophone: "The default microphone does not provide a usable audio format."
         case .captureStopped: "Microphone capture was stopped before the restart could complete."
-        case .invalidAudioFormat: "ScreenCaptureKit returned an unsupported audio format."
+        case .invalidAudioFormat: "Audio capture returned an unsupported audio format."
         case .conversionFailed: "Audio could not be converted to the transcription format."
+        case .systemAudioPermissionDenied:
+            "System Audio Recording permission is required. Grant Ears access in System Settings, then try again."
+        case let .systemAudioCaptureFailed(message): message
         }
     }
 }
 
-final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+final class CaptureStartupFailureGate: @unchecked Sendable {
+    private enum Phase {
+        case starting
+        case active
+        case cancelled
+    }
+
+    private let lock = NSLock()
+    private var phase: Phase = .starting
+    private var pendingFailure: Error?
+
+    func shouldDeliver(_ error: Error) -> Bool {
+        lock.withLock {
+            switch phase {
+            case .starting:
+                if pendingFailure == nil { pendingFailure = error }
+                return false
+            case .active:
+                return true
+            case .cancelled:
+                return false
+            }
+        }
+    }
+
+    func finishStartup() throws {
+        let failure = lock.withLock { () -> Error? in
+            if let pendingFailure {
+                phase = .cancelled
+                return pendingFailure
+            }
+            guard phase == .starting else { return nil }
+            phase = .active
+            return nil
+        }
+        if let failure { throw failure }
+    }
+
+    func cancel() {
+        lock.withLock { phase = .cancelled }
+    }
+}
+
+final class AudioCaptureService: @unchecked Sendable {
     typealias ChunkHandler = @Sendable (AudioChunk) -> Void
     typealias CaptureEventHandler = @Sendable (AudioCaptureDiagnosticEvent) -> Void
+    typealias SystemCaptureFactory = @Sendable () -> CoreAudioSystemCapture
 
-    // Keep microphone capture independent: ScreenCaptureKit can terminate its
-    // microphone session immediately for an active Bluetooth default device.
-    static let screenCaptureOutputTypes: [SCStreamOutputType] = [.audio]
     private static let maxRestartAttempts: Int = 2
     private static let callbackWatchdogInterval: TimeInterval = 0.5
     private static let callbackWatchdogThreshold: TimeInterval = 1.8
     private static let restartBackoffNanoseconds: UInt64 = 150_000_000
-
-    static func makeStreamConfiguration() -> SCStreamConfiguration {
-        let configuration = SCStreamConfiguration()
-        configuration.capturesAudio = true
-        configuration.captureMicrophone = false
-        configuration.excludesCurrentProcessAudio = true
-        configuration.sampleRate = 48_000
-        configuration.channelCount = 2
-        configuration.width = 2
-        configuration.height = 2
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-        return configuration
-    }
 
     private let outputQueue = DispatchQueue(label: "com.ears.capture.output", qos: .userInitiated)
     private let eventQueue: OperationQueue = {
@@ -60,18 +106,16 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         queue.maxConcurrentOperationCount = 1
         return queue
     }()
-    private let controlQueue = DispatchQueue(label: "com.ears.capture.control", qos: .userInitiated)
     private let diagnosticsQueue = DispatchQueue(label: "com.ears.capture.diagnostics", qos: .utility)
+    private let systemCaptureFactory: SystemCaptureFactory
     private let lock = NSLock()
-    private var microphoneOutputURL: URL?
-    private var systemOutputURL: URL?
-    private var stream: SCStream?
+    private var systemCapture: CoreAudioSystemCapture?
     private var microphoneEngine: AVAudioEngine?
     private var converters: [AudioSource: AVAudioConverter] = [:]
     private var recoveryFiles: [AudioSource: AVAudioFile] = [:]
     private var handler: ChunkHandler?
     private var eventHandler: CaptureEventHandler?
-    private var startedAt: CMTime?
+    private var systemTimestampClock = SystemAudioTimestampClock()
     private var hasStreamStarted = false
     private var microphoneStartedAt: AVAudioFramePosition?
     private var microphoneFrameOffset: AVAudioFramePosition = 0
@@ -85,13 +129,19 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var isStopping = false
     private var isRestarting = false
     private var restartFailureCount = 0
-    private var restartStreamStoppedUnexpectedly = false
     private var restartTask: Task<Void, Never>?
-    private var intentionallyStoppedStreamIds: Set<ObjectIdentifier> = []
     private var configurationChangeObserver: NSObjectProtocol?
     private var watchdog: DispatchSourceTimer?
     private var watchdogWarningObserved = false
     private var lastMicrophoneCallbackAt = Date()
+
+    init(
+        systemCapture: CoreAudioSystemCapture? = nil,
+        systemCaptureFactory: @escaping SystemCaptureFactory = { CoreAudioSystemCapture() }
+    ) {
+        self.systemCapture = systemCapture
+        self.systemCaptureFactory = systemCaptureFactory
+    }
 
     func start(
         microphoneURL: URL,
@@ -100,45 +150,22 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         failureHandler: @escaping @Sendable (String) -> Void,
         eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void = { _ in }
     ) async throws {
-        try await resetAndStartCapture(
-            microphoneURL: microphoneURL,
-            systemURL: systemURL,
-            handler: handler,
-            failureHandler: failureHandler,
-            eventHandler: eventHandler,
-            isRestart: false
-        )
-    }
-
-    private func resetAndStartCapture(
-        microphoneURL: URL,
-        systemURL: URL,
-        handler: @escaping ChunkHandler,
-        failureHandler: @escaping @Sendable (String) -> Void,
-        eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void,
-        isRestart: Bool
-    ) async throws {
+        try finishPendingSystemCaptureCleanup()
+        let systemCapture = systemCaptureFactory()
+        let startupFailureGate = CaptureStartupFailureGate()
         lock.withLock {
-            microphoneOutputURL = microphoneURL
-            systemOutputURL = systemURL
-            if !isRestart {
-                isStopping = false
-            }
-            if !isRestart {
-                isRestarting = false
-            }
+            isStopping = false
+            isRestarting = false
             hasStreamStarted = true
-            if !isRestart {
-                startedAt = nil
-                microphoneStartedAt = nil
-                microphoneFrameOffset = 0
-                microphoneStartedHostTime = nil
-                microphoneHostOffsetSeconds = 0
-                microphoneLastHostTime = nil
-                microphoneLastSampleTime = nil
-                microphoneLastFrameLength = 0
-                microphoneLastSampleRate = 0
-            }
+            systemTimestampClock = SystemAudioTimestampClock()
+            microphoneStartedAt = nil
+            microphoneFrameOffset = 0
+            microphoneStartedHostTime = nil
+            microphoneHostOffsetSeconds = 0
+            microphoneLastHostTime = nil
+            microphoneLastSampleTime = nil
+            microphoneLastFrameLength = 0
+            microphoneLastSampleRate = 0
             lastMicrophoneCallbackAt = Date()
             watchdogWarningObserved = false
             restartFailureCount = 0
@@ -146,75 +173,96 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
             self.eventHandler = eventHandler
             self.failureHandler = failureHandler
             self.converters.removeAll()
-            if !isRestart {
-                self.recoveryFiles.removeAll()
-            }
+            self.recoveryFiles.removeAll()
         }
-        guard lock.withLock({ hasStreamStarted && !isStopping }) else { return }
-
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let display = content.displays.first else { throw AudioCaptureError.noDisplay }
-        let ownApplication = content.applications.first { $0.processID == getpid() }
-        let filter = SCContentFilter(
-            display: display,
-            excludingApplications: ownApplication.map { [$0] } ?? [],
-            exceptingWindows: []
-        )
-
-        let configuration = Self.makeStreamConfiguration()
-
-        let recoveryFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
-        let microphoneRecoveryFile: AVAudioFile?
-        let systemRecoveryFile: AVAudioFile?
-        if !isRestart {
-            microphoneRecoveryFile = try AVAudioFile(
+        do {
+            let recoveryFormat = AVAudioFormat(
+                commonFormat: .pcmFormatInt16,
+                sampleRate: 16_000,
+                channels: 1,
+                interleaved: false
+            )!
+            let microphoneRecoveryFile = try AVAudioFile(
                 forWriting: microphoneURL,
                 settings: recoveryFormat.settings,
                 commonFormat: .pcmFormatInt16,
                 interleaved: false
             )
-            systemRecoveryFile = try AVAudioFile(
+            let systemRecoveryFile = try AVAudioFile(
                 forWriting: systemURL,
                 settings: recoveryFormat.settings,
                 commonFormat: .pcmFormatInt16,
                 interleaved: false
             )
-        } else {
-            microphoneRecoveryFile = nil
-            systemRecoveryFile = nil
-        }
-
-        let captureStream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        for outputType in Self.screenCaptureOutputTypes {
-            try captureStream.addStreamOutput(self, type: outputType, sampleHandlerQueue: outputQueue)
-        }
-        lock.withLock {
-            stream = captureStream
-            if let microphoneRecoveryFile, let systemRecoveryFile {
+            lock.withLock {
                 recoveryFiles[.me] = microphoneRecoveryFile
                 recoveryFiles[.others] = systemRecoveryFile
             }
-        }
-        guard lock.withLock({ hasStreamStarted && !isStopping }) else {
-            try? await captureStream.stopCapture()
-            return
-        }
 
-        try await captureStream.startCapture()
-        startWatchdog()
-        let engine = try startMicrophoneCapture()
-        registerCaptureObservers(for: engine)
+            try systemCapture.start(
+                handler: { [weak self] buffer, hostTime in
+                    guard let self else { return }
+                    self.outputQueue.async { [weak self] in
+                        self?.processSystemAudio(buffer, hostTime: hostTime)
+                    }
+                },
+                failureHandler: { [weak self] error in
+                    guard let self, startupFailureGate.shouldDeliver(error) else { return }
+                    let failureHandler = self.lock.withLock { self.failureHandler }
+                    failureHandler?(error.localizedDescription)
+                }
+            )
+            lock.withLock { self.systemCapture = systemCapture }
+            let engine = try startMicrophoneCapture()
+            registerCaptureObservers(for: engine)
+            startWatchdog()
+            try startupFailureGate.finishStartup()
+        } catch {
+            startupFailureGate.cancel()
+            var systemCleanupFailed = false
+            do {
+                try systemCapture.stop()
+            } catch {
+                systemCleanupFailed = true
+            }
+            let microphoneEngine = lock.withLock { () -> AVAudioEngine? in
+                let current = self.microphoneEngine
+                self.microphoneEngine = nil
+                return current
+            }
+            microphoneEngine?.inputNode.removeTap(onBus: 0)
+            microphoneEngine?.stop()
+            outputQueue.sync {}
+            if systemCleanupFailed {
+                lock.withLock { self.systemCapture = systemCapture }
+            }
+            clearCaptureState(preservingSystemCapture: systemCleanupFailed)
+            throw error
+        }
+    }
+
+    private func finishPendingSystemCaptureCleanup() throws {
+        let pendingCapture = try lock.withLock { () throws -> CoreAudioSystemCapture? in
+            guard !hasStreamStarted else {
+                throw AudioCaptureError.systemAudioCaptureFailed(
+                    "System audio capture is already running."
+                )
+            }
+            return systemCapture
+        }
+        guard let pendingCapture else { return }
+        try pendingCapture.stop()
+        lock.withLock {
+            if systemCapture === pendingCapture { systemCapture = nil }
+        }
     }
 
     func stop() async throws {
-        defer { clearCaptureState() }
         let pendingRestartTask = lock.withLock {
             isStopping = true
             hasStreamStarted = false
             restartFailureCount = 0
             isRestarting = false
-            intentionallyStoppedStreamIds.removeAll()
-            restartStreamStoppedUnexpectedly = false
             let task = restartTask
             restartTask = nil
             return task
@@ -224,42 +272,32 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
             await pendingRestartTask.value
         }
 
-        let microphoneEngine: AVAudioEngine? = lock.withLock {
+        stopWatchdog()
+        removeCaptureObservers()
+        let captures = lock.withLock { () -> (AVAudioEngine?, CoreAudioSystemCapture?) in
             let currentEngine = self.microphoneEngine
+            let currentSystemCapture = self.systemCapture
             self.microphoneEngine = nil
-            isStopping = true
-            hasStreamStarted = false
-            restartFailureCount = 0
-            return currentEngine
+            return (currentEngine, currentSystemCapture)
         }
-        let streamToStop: SCStream? = lock.withLock {
-            if let currentStream = stream {
-                intentionallyStoppedStreamIds.insert(ObjectIdentifier(currentStream))
-            }
-            let currentStream = stream
-            stream = nil
-            return currentStream
-        }
+        let microphoneEngine = captures.0
+        let systemCapture = captures.1
         microphoneEngine?.inputNode.removeTap(onBus: 0)
         microphoneEngine?.stop()
-        controlQueue.sync {}
         var stopError: Error?
         do {
-            if let streamToStop { try await streamToStop.stopCapture() }
+            try systemCapture?.stop()
         } catch {
             stopError = error
         }
         outputQueue.sync {}
+        clearCaptureState(preservingSystemCapture: stopError != nil)
         if let stopError { throw stopError }
     }
 
-    private func clearCaptureState() {
+    private func clearCaptureState(preservingSystemCapture: Bool = false) {
         stopWatchdog()
         removeCaptureObservers()
-        lock.withLock {
-            intentionallyStoppedStreamIds.removeAll()
-            restartStreamStoppedUnexpectedly = false
-        }
         let engine = lock.withLock { () -> AVAudioEngine? in
             let currentEngine = microphoneEngine
             microphoneEngine = nil
@@ -271,16 +309,14 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
 
         lock.withLock {
-            self.stream = nil
+            if !preservingSystemCapture { self.systemCapture = nil }
             self.handler = nil
             self.eventHandler = nil
             self.failureHandler = nil
             self.converters.removeAll()
             self.recoveryFiles.removeAll()
-            self.startedAt = nil
+            self.systemTimestampClock = SystemAudioTimestampClock()
             self.hasStreamStarted = false
-            self.microphoneOutputURL = nil
-            self.systemOutputURL = nil
             self.microphoneStartedAt = nil
             self.microphoneFrameOffset = 0
             self.microphoneStartedHostTime = nil
@@ -296,70 +332,18 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        emitCaptureEvent(
-            .init(
-                kind: .engineStopped,
-                severity: .warning,
-                details: "System capture stream stopped: \(error.localizedDescription)"
-            )
-        )
-
-        enum StreamStopAction {
-            case ignore
-            case restart
-        }
-        let action = lock.withLock { () -> StreamStopAction? in
-            guard let currentStream = self.stream, currentStream === stream else { return nil }
-            let streamIdentifier = ObjectIdentifier(stream)
-            if intentionallyStoppedStreamIds.contains(streamIdentifier) {
-                intentionallyStoppedStreamIds.remove(streamIdentifier)
-                return nil
-            }
-            if isRestarting {
-                restartStreamStoppedUnexpectedly = true
-                return nil
-            }
-            if !hasStreamStarted || isStopping {
-                return nil
-            }
-            return .restart
-        }
-
-        guard let action else { return }
-        if action == .restart {
-            restartCapture(reason: "audio stream stopped")
-            return
-        }
-        let shouldFail: (@Sendable (String) -> Void)? = lock.withLock {
-            guard let currentStream = self.stream, currentStream === stream, !isStopping && !isRestarting else { return nil }
-            return self.failureHandler
-        }
-        shouldFail?(error.localizedDescription)
-    }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+    private func processSystemAudio(_ buffer: AVAudioPCMBuffer, hostTime: UInt64) {
         guard lock.withLock({ hasStreamStarted && !isStopping }) else { return }
-        let source: AudioSource
-        switch type {
-        case .audio: source = .others
-        case .microphone: source = .me
-        default: return
-        }
         let handler = lock.withLock { self.handler }
         let failureHandler = lock.withLock { self.failureHandler }
 
         do {
-            let timestamp = sampleBuffer.presentationTimeStamp
-            let sessionStart = lock.withLock { () -> CMTime in
-                if startedAt == nil { startedAt = timestamp }
-                return startedAt!
-            }
-            let samples = try convert(sampleBuffer, source: source)
+            let samples = try convert(buffer, source: .others)
             guard !samples.isEmpty else { return }
-            let seconds = max(0, CMTimeGetSeconds(timestamp - sessionStart))
-            handler?(AudioChunk(source: source, samples: samples, timestamp: seconds))
+            let seconds = lock.withLock {
+                systemTimestampClock.timestamp(for: hostTime)
+            }
+            handler?(AudioChunk(source: .others, samples: samples, timestamp: seconds))
         } catch {
             failureHandler?(error.localizedDescription)
         }
@@ -614,23 +598,6 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         var started = false
         lock.withLock {
             guard hasStreamStarted, !isStopping, !isRestarting else { return }
-            guard
-                let microphoneOutputURL,
-                let systemOutputURL,
-                let handler,
-                let eventHandler,
-                let failureHandler
-            else {
-                emitCaptureEvent(
-                    .init(
-                        kind: .restartFailed,
-                        severity: .error,
-                        details: "Microphone capture could not be restarted: capture session metadata is unavailable."
-                    )
-                )
-                return
-            }
-
             isRestarting = true
             restartTask = Task { [weak self] in
                 guard let self else { return }
@@ -657,20 +624,7 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     )
 
                     do {
-                        try await self.teardownCaptureAndRestart(
-                            microphoneURL: microphoneOutputURL,
-                            systemURL: systemOutputURL,
-                            handler: handler,
-                            failureHandler: failureHandler,
-                            eventHandler: eventHandler
-                        )
-                        let stoppedDuringRestart = self.lock.withLock {
-                            defer { self.restartStreamStoppedUnexpectedly = false }
-                            return self.restartStreamStoppedUnexpectedly
-                        }
-                        if stoppedDuringRestart {
-                            throw AudioCaptureError.captureStopped
-                        }
+                        try self.teardownMicrophoneAndRestart()
                         self.lock.withLock {
                             self.restartFailureCount = 0
                             self.watchdogWarningObserved = false
@@ -709,34 +663,8 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         guard started else { return }
     }
 
-    private func teardownCaptureAndRestart(
-        microphoneURL: URL,
-        systemURL: URL,
-        handler: @escaping ChunkHandler,
-        failureHandler: @escaping @Sendable (String) -> Void,
-        eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void
-    ) async throws {
+    private func teardownMicrophoneAndRestart() throws {
         stopWatchdog()
-        let streamToStop = lock.withLock {
-            let current = stream
-            if let current {
-                intentionallyStoppedStreamIds.insert(ObjectIdentifier(current))
-            }
-            stream = nil
-            return current
-        }
-        if let streamToStop {
-            do { try await streamToStop.stopCapture() } catch {
-                emitCaptureEvent(
-                    .init(
-                        kind: .engineStopped,
-                        severity: .warning,
-                        details: "Microphone stream stop failed before restart: \(error.localizedDescription)"
-                    )
-                )
-            }
-        }
-
         let microphoneEngineToStop = lock.withLock {
             let current = microphoneEngine
             microphoneEngine = nil
@@ -746,15 +674,13 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
         microphoneEngineToStop?.stop()
         outputQueue.sync {}
         removeCaptureObservers()
-
-        try await resetAndStartCapture(
-            microphoneURL: microphoneURL,
-            systemURL: systemURL,
-            handler: handler,
-            failureHandler: failureHandler,
-            eventHandler: eventHandler,
-            isRestart: true
-        )
+        try Task.checkCancellation()
+        guard lock.withLock({ hasStreamStarted && !isStopping }) else {
+            throw AudioCaptureError.captureStopped
+        }
+        let engine = try startMicrophoneCapture()
+        registerCaptureObservers(for: engine)
+        startWatchdog()
     }
 
     private func emitCaptureEvent(_ event: AudioCaptureDiagnosticEvent) {
@@ -766,24 +692,6 @@ final class AudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
     private func captureIdentity(from format: AVAudioFormat) -> String {
         "\(Int(format.sampleRate))hz \(format.channelCount)ch \(format.commonFormat)"
-    }
-
-    private func convert(_ sampleBuffer: CMSampleBuffer, source: AudioSource) throws -> [Float] {
-        guard let description = sampleBuffer.formatDescription,
-              let input = AVAudioPCMBuffer(
-                pcmFormat: AVAudioFormat(cmAudioFormatDescription: description),
-                frameCapacity: AVAudioFrameCount(sampleBuffer.numSamples)
-              ) else { throw AudioCaptureError.invalidAudioFormat }
-        input.frameLength = input.frameCapacity
-        let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
-            sampleBuffer,
-            at: 0,
-            frameCount: Int32(sampleBuffer.numSamples),
-            into: input.mutableAudioBufferList
-        )
-        guard status == noErr else { throw AudioCaptureError.conversionFailed }
-
-        return try convert(input, source: source)
     }
 
     private func convert(_ input: AVAudioPCMBuffer, source: AudioSource) throws -> [Float] {

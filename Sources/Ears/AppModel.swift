@@ -74,6 +74,7 @@ final class AppModel: ObservableObject {
     private var audioURLs: (microphone: URL, system: URL)?
     private var activeRecovery: RecoveryRecord?
     private var captureDiagnosticEvents: [AudioCaptureDiagnosticEvent] = []
+    private var pendingCaptureFailure: String?
     private var experimentalDiarizationReadyForSession = false
     private let transcriptExporter: any TranscriptExporting = DefaultTranscriptExporter()
     private let sessionSearcher: any SessionSearching = LocalSessionSearcher()
@@ -236,7 +237,7 @@ final class AppModel: ObservableObject {
                 UserDefaults.standard.set(folder.path, forKey: "EarsModelFolder")
                 UserDefaults.standard.set(true, forKey: "EarsDiarizationModelInstalled")
                 modelProgress = nil
-                state = .permissionRequired("Grant Microphone, Screen & System Audio Recording, and Accessibility permissions.")
+                state = .permissionRequired("Grant Microphone, System Audio Recording, and Accessibility permissions.")
                 statusMessage = "Local model verified"
             } catch {
                 modelProgress = nil
@@ -269,7 +270,7 @@ final class AppModel: ObservableObject {
         Task {
             _ = await PermissionManager.requestMicrophonePermission()
             _ = PermissionManager.requestAccessibilityPermission()
-            PermissionManager.openScreenRecordingSettings()
+            PermissionManager.openSystemAudioRecordingSettings()
         }
     }
 
@@ -283,12 +284,13 @@ final class AppModel: ObservableObject {
             return
         }
         guard PermissionManager.hasMicrophonePermission else {
-            state = .permissionRequired("Microphone permission is required. Screen & System Audio Recording permission is also required by macOS.")
+            state = .permissionRequired("Microphone permission is required. System Audio Recording permission is also required by macOS.")
             requestPermissions()
             return
         }
 
         state = .preparing
+        pendingCaptureFailure = nil
         statusMessage = "Loading local model…"
         let session = TranscriptSession(status: .recording)
         currentSession = session
@@ -335,6 +337,10 @@ final class AppModel: ObservableObject {
                 } eventHandler: { [weak self] event in
                     Task { @MainActor in await self?.handleCaptureEvent(event) }
                 }
+                if let pendingCaptureFailure {
+                    self.pendingCaptureFailure = nil
+                    throw AudioCaptureError.systemAudioCaptureFailed(pendingCaptureFailure)
+                }
                 state = .recording
                 statusMessage = experimentalPreparationWarning
                     ?? diarizationPreparationWarning
@@ -348,6 +354,7 @@ final class AppModel: ObservableObject {
                 } catch {
                     stopError = error
                 }
+                pendingCaptureFailure = nil
                 state = permissionOrFailure(startError)
                 if let stopError {
                     statusMessage = "\(startError.localizedDescription) Capture cleanup also failed: \(stopError.localizedDescription)"
@@ -1025,6 +1032,10 @@ final class AppModel: ObservableObject {
     }
 
     private func permissionOrFailure(_ error: Error) -> AppSessionState {
+        if let captureError = error as? AudioCaptureError,
+           case .systemAudioPermissionDenied = captureError {
+            return .permissionRequired(captureError.localizedDescription)
+        }
         let message = error.localizedDescription
         if message.localizedCaseInsensitiveContains("permission") || message.localizedCaseInsensitiveContains("declined") {
             return .permissionRequired(message)
@@ -1044,6 +1055,10 @@ final class AppModel: ObservableObject {
     }
 
     private func handleCaptureFailure(_ message: String) async {
+        if state == .preparing {
+            if pendingCaptureFailure == nil { pendingCaptureFailure = message }
+            return
+        }
         guard state == .recording else { return }
         state = .failed(message)
         statusMessage = "Capture stopped; recovery audio was retained"
@@ -1078,7 +1093,7 @@ final class AppModel: ObservableObject {
                 } catch {
                     statusMessage = "Capture warning was detected, but recovery metadata could not be saved."
                 }
-            case .engineStopped, .identitySnapshot, .restartSucceeded, .unknown:
+            case .engineStopped, .identitySnapshot, .restartSucceeded, .restartFailed, .unknown:
                 break
             }
         case .error:
