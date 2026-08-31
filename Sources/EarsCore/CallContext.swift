@@ -206,6 +206,7 @@ public enum CallContextTemplateStoreError: LocalizedError, Equatable {
     case duplicateName
     case templateLimitReached
     case documentTooLarge
+    case unsupportedSchemaVersion(Int)
     case notFound(UUID)
 
     public var errorDescription: String? {
@@ -215,12 +216,15 @@ public enum CallContextTemplateStoreError: LocalizedError, Equatable {
         case .duplicateName: "Template names must be unique."
         case .templateLimitReached: "You can save up to 100 call context templates."
         case .documentTooLarge: "Saved call context templates exceed the 16 MB storage limit."
+        case let .unsupportedSchemaVersion(version):
+            "Call context template schema version \(version) is not supported."
         case let .notFound(id): "Template \(id.uuidString) was not found."
         }
     }
 }
 
 public actor CallContextTemplateStore {
+    private static let currentDocumentSchemaVersion = 1
     public static let maximumTemplateCount = 100
     public static let maximumDocumentByteCount = 16 * 1_024 * 1_024
 
@@ -249,7 +253,11 @@ public actor CallContextTemplateStore {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        let templates = try decoder.decode(Document.self, from: data).templates
+        let document = try decoder.decode(Document.self, from: data)
+        guard document.schemaVersion == Self.currentDocumentSchemaVersion else {
+            throw CallContextTemplateStoreError.unsupportedSchemaVersion(document.schemaVersion)
+        }
+        let templates = document.templates
         guard templates.count <= Self.maximumTemplateCount else {
             throw CallContextTemplateStoreError.templateLimitReached
         }
@@ -312,7 +320,10 @@ public actor CallContextTemplateStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .secondsSince1970
-        let document = Document(schemaVersion: 1, templates: templates)
+        let document = Document(
+            schemaVersion: Self.currentDocumentSchemaVersion,
+            templates: templates
+        )
         let data = try encoder.encode(document)
         guard data.count <= Self.maximumDocumentByteCount else {
             throw CallContextTemplateStoreError.documentTooLarge

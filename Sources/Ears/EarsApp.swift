@@ -958,6 +958,7 @@ private struct CallContextEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(isSaving)
 
             Divider()
 
@@ -971,6 +972,7 @@ private struct CallContextEditorSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { cancel() }
                     .keyboardShortcut(.cancelAction)
+                    .disabled(isSaving)
                 if mode == .oneSession {
                     Button("Apply") { applyOneSession() }
                         .buttonStyle(.borderedProminent)
@@ -1116,13 +1118,17 @@ private struct CallContextEditorSheet: View {
     }
 
     private func saveTemplate() {
+        guard !isSaving else { return }
+        let submittedTemplateID = selectedTemplateID
+        let submittedName = cleanedTemplateName
+        let submittedContext = context
         isSaving = true
         Task {
             do {
                 _ = try await model.saveContextTemplate(
-                    id: selectedTemplateID,
-                    name: cleanedTemplateName,
-                    context: context
+                    id: submittedTemplateID,
+                    name: submittedName,
+                    context: submittedContext
                 )
                 dismiss()
             } catch {
@@ -1133,6 +1139,7 @@ private struct CallContextEditorSheet: View {
     }
 
     private func deleteTemplate() {
+        guard !isSaving else { return }
         guard let selectedTemplateID else { return }
         isSaving = true
         Task {
@@ -1151,6 +1158,7 @@ private struct CallContextEditorSheet: View {
     }
 
     private func cancel() {
+        guard !isSaving else { return }
         if isDirty {
             pendingDiscardAction = .dismiss
             showDiscardConfirmation = true

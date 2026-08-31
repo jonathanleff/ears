@@ -179,6 +179,12 @@ import Testing
         ))
     }
 
+    try Data(#"{"schemaVersion":2,"templates":[]}"#.utf8)
+        .write(to: await store.templatesURL, options: .atomic)
+    await #expect(throws: CallContextTemplateStoreError.unsupportedSchemaVersion(2)) {
+        _ = try await store.loadTemplates()
+    }
+
     try Data(repeating: 0x20, count: CallContextTemplateStore.maximumDocumentByteCount + 1)
         .write(to: await store.templatesURL, options: .atomic)
     await #expect(throws: CallContextTemplateStoreError.documentTooLarge) {
@@ -186,7 +192,7 @@ import Testing
     }
 }
 
-@Test func structuredExportsOmitAppliedCallContext() throws {
+@Test func everyExportFormatOmitsAppliedCallContext() throws {
     let session = TranscriptSession(
         status: .ready,
         appliedCallContext: AppliedCallContext(
@@ -198,16 +204,18 @@ import Testing
         )
     )
 
-    let payload = try DefaultTranscriptExporter().makePayload(
-        format: .structuredJSON,
-        session: session,
-        editedText: "Exported transcript"
-    )
-    let json = try #require(String(data: payload.data, encoding: .utf8))
+    for format in TranscriptExportFormat.allCases {
+        let payload = try DefaultTranscriptExporter().makePayload(
+            format: format,
+            session: session,
+            editedText: "Exported transcript"
+        )
+        let exported = try #require(String(data: payload.data, encoding: .utf8))
 
-    #expect(!json.contains("appliedCallContext"))
-    #expect(!json.contains("Private Person"))
-    #expect(!json.contains("Private instruction"))
+        #expect(!exported.contains("appliedCallContext"))
+        #expect(!exported.contains("Private Person"))
+        #expect(!exported.contains("Private instruction"))
+    }
 }
 
 @Test func deletionConfirmationDisclosesAttachedContextRemoval() {
