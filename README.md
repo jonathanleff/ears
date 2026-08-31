@@ -39,6 +39,7 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 ## Usage
 
 - Press `⌥⌘R` or choose **Start Recording** from the menu bar.
+- Optionally choose **Context…** before starting. **This session only** applies a one-call draft; **Saved template** stores reusable context locally and remains selected for future calls. Starting never requires context.
 - Keep the transcript window open to see live, timestamped hypotheses. Remote speech stays labeled `Others` while recording; dim text is still unstable.
 - Watch the independent **Me** and **Others** meters to confirm that both inputs are arriving. Amber text with a warning icon is low confidence and must be corroborated before Ears keeps it.
 - Press `⌥⌘R` or **Stop** to finalize.
@@ -48,6 +49,14 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 - Rename saved sessions from the sidebar, or Command/Shift-select completed and interrupted sessions to delete them together. Ears always confirms whether deletion removes saved transcript files, temporary recovery audio, or both.
 
 Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save unless the developer-only diarization audio setting below is enabled. If the app stops unexpectedly, Ears shows the recovery state, audio age, expiry time, and any known failure reason on the next launch. Empty interrupted recordings are discarded automatically, and abandoned recovery files expire after 24 hours. Recovery is idempotent: retrying a session that was already saved will not create a duplicate history entry.
+
+### Pre-call context and privacy
+
+Pre-call context is optional and local to this Mac. Templates are stored atomically in `~/Library/Application Support/Ears/CallContext/templates.json`. Up to 100 templates are supported; names are limited to 128 Unicode scalar values, and the template document is capped at 16 MB. If the document cannot be decoded, Ears moves it to a uniquely named `templates-unreadable-<UUID>.json` backup in the same directory before starting with an empty template list. Each recording and recovery manifest owns an immutable snapshot of the context that was applied when recording began; later template edits or deletion do not alter historical snapshots. Deleting a saved session, deleting interrupted recovery data, or automatic recovery expiry removes the snapshot owned by that record. Deleting a template does not delete historical sessions.
+
+Only normalized participant names and vocabulary influence local Whisper decoding. Ears keeps up to 128 entries per list and 128 Unicode scalar values per entry, trims empty entries, removes duplicates, filters special/control tokens, and caps the prompt to Whisper's supported token budget separately for each audio channel. Meeting purpose, desired outcomes, and instructions are limited to 8,000 Unicode scalar values per field; they remain structured context for future local coaching and never enter Whisper. Prompt state is cleared between calls.
+
+Plain text, Markdown, structured JSON, insertion, clipboard, and Google Docs exports omit call context. Ears does not transmit templates or snapshots. A one-session draft clears only after capture starts successfully; a failed start preserves it. Saved-template selection persists until changed or the template is deleted.
 
 ### Local transcription diagnostics
 

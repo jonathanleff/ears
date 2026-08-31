@@ -9,8 +9,21 @@ enum TranscriptActionFeedback: Equatable {
     case failure(String)
 }
 
+enum CallContextMutationError: LocalizedError {
+    case inProgress
+
+    var errorDescription: String? {
+        "Another call context change is still in progress."
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
+    struct CallContextStartReservation {
+        let appliedContext: AppliedCallContext?
+        fileprivate let oneSessionRevision: Int
+    }
+
     @Published var state: AppSessionState = .idle
     @Published var currentSession: TranscriptSession?
     @Published var visibleSegments: [TranscriptSegment] = []
@@ -47,8 +60,15 @@ final class AppModel: ObservableObject {
     @Published private(set) var actionFeedback: TranscriptActionFeedback?
     @Published private(set) var isTranscriptActionInProgress = false
     @Published private(set) var lastGoogleDocumentURL: URL?
+    @Published private(set) var contextTemplates: [CallContextTemplate] = []
+    @Published private(set) var selectedContextTemplateID: UUID?
+    @Published private(set) var oneSessionCallContext = CallContext()
+    @Published private(set) var isContextMutationInProgress = false
+    @Published private(set) var isContextEditorPresented = false
+    private var oneSessionCallContextRevision = 0
 
     let store = SessionStore()
+    private let contextTemplateStore: CallContextTemplateStore
     let tracker = FrontmostApplicationTracker()
     let googleAccount = GoogleAccountService()
     private let capture = AudioCaptureService()
@@ -81,7 +101,11 @@ final class AppModel: ObservableObject {
     private let googleDocumentExporter: any GoogleDocumentExporting = GoogleDriveDocumentExporter()
 
     var isRecording: Bool { state == .recording }
-    var canStart: Bool { state == .idle || state == .ready || isFailureState }
+    var canStart: Bool {
+        (state == .idle || state == .ready || isFailureState)
+            && !isContextMutationInProgress
+            && !isContextEditorPresented
+    }
     var canInsert: Bool {
         Self.allowsTranscriptExport(
             isReady: state == .ready,
@@ -122,6 +146,15 @@ final class AppModel: ObservableObject {
             && experimentalSortformerModelProgress == nil
     }
     var recoveringSessionID: UUID? { recoveryOperations.recoveringSessionID }
+    var nextCallContextSummary: String {
+        if let template = selectedContextTemplate {
+            return "\(template.name): \(template.context.summary)"
+        }
+        return oneSessionCallContext.isEmpty ? "None" : oneSessionCallContext.summary
+    }
+    var selectedContextTemplate: CallContextTemplate? {
+        contextTemplates.first { $0.id == selectedContextTemplateID }
+    }
     var searchResults: [SessionSearchResult] {
         let titledHistory = history.map { session in
             var titledSession = session
@@ -191,17 +224,112 @@ final class AppModel: ObservableObject {
         }
     }
 
-    init() {
+    nonisolated static func appliedCallContext(
+        oneSessionContext: CallContext,
+        selectedTemplate: CallContextTemplate?,
+        appliedAt: Date = Date()
+    ) -> AppliedCallContext? {
+        if let template = selectedTemplate, !template.context.isEmpty {
+            return AppliedCallContext(
+                context: template.context,
+                appliedAt: appliedAt,
+                source: .savedTemplate(id: template.id, name: template.name)
+            )
+        }
+        guard !oneSessionContext.isEmpty else { return nil }
+        return AppliedCallContext(context: oneSessionContext, appliedAt: appliedAt, source: .oneSession)
+    }
+
+    nonisolated static func shouldClearOneSessionContextAfterStart(
+        succeeded: Bool,
+        appliedContext: AppliedCallContext?,
+        currentRevision: Int,
+        capturedRevision: Int
+    ) -> Bool {
+        succeeded
+            && appliedContext?.source.kind == .oneSession
+            && currentRevision == capturedRevision
+    }
+
+    func reserveCallContextForStart(appliedAt: Date = Date()) -> CallContextStartReservation {
+        CallContextStartReservation(
+            appliedContext: Self.appliedCallContext(
+                oneSessionContext: oneSessionCallContext,
+                selectedTemplate: selectedContextTemplate,
+                appliedAt: appliedAt
+            ),
+            oneSessionRevision: oneSessionCallContextRevision
+        )
+    }
+
+    func completeCallContextStart(
+        _ reservation: CallContextStartReservation,
+        succeeded: Bool
+    ) {
+        guard Self.shouldClearOneSessionContextAfterStart(
+            succeeded: succeeded,
+            appliedContext: reservation.appliedContext,
+            currentRevision: oneSessionCallContextRevision,
+            capturedRevision: reservation.oneSessionRevision
+        ) else { return }
+        oneSessionCallContext = CallContext()
+        oneSessionCallContextRevision &+= 1
+    }
+
+    private func setSelectedContextTemplate(_ id: UUID?) {
+        if id != nil, !oneSessionCallContext.isEmpty {
+            oneSessionCallContext = CallContext()
+            oneSessionCallContextRevision &+= 1
+        }
+        selectedContextTemplateID = id
+        if let id {
+            UserDefaults.standard.set(id.uuidString, forKey: "EarsSelectedCallContextTemplateID")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "EarsSelectedCallContextTemplateID")
+        }
+    }
+
+    init(
+        contextTemplateStore: CallContextTemplateStore = CallContextTemplateStore(),
+        automaticallyBootstrap: Bool = true
+    ) {
+        self.contextTemplateStore = contextTemplateStore
         modelRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Ears/Models", isDirectory: true)
         transcriber = LocalTranscriptionService(modelDirectory: modelRoot)
+        selectedContextTemplateID = UserDefaults.standard.string(forKey: "EarsSelectedCallContextTemplateID")
+            .flatMap(UUID.init(uuidString:))
         hotkey.register { [weak self] in self?.toggleRecording() }
-        Task { await bootstrap() }
+        if automaticallyBootstrap {
+            Task { await bootstrap() }
+        }
+    }
+
+    func loadContextTemplatesForBootstrap() async -> String? {
+        do {
+            contextTemplates = try await contextTemplateStore.loadTemplates()
+            if selectedContextTemplateID != nil && selectedContextTemplate == nil {
+                setSelectedContextTemplate(nil)
+            }
+            return nil
+        } catch {
+            contextTemplates = []
+            setSelectedContextTemplate(nil)
+            do {
+                if let quarantineURL = try await contextTemplateStore.quarantineUnreadableDocument() {
+                    return "Saved call context templates were unreadable and reset. The original was preserved at \(quarantineURL.path). Recording remains available."
+                }
+                return "Saved call context templates were unreadable and reset. Recording remains available."
+            } catch {
+                return "Saved call context templates could not be loaded or reset. Recording remains available."
+            }
+        }
     }
 
     func bootstrap() async {
         do {
             try await refreshLibrary()
+            let contextWarning = await loadContextTemplatesForBootstrap()
             experimentalSortformerModelInstalled = ExperimentalSortformerDiarizationBackend.hasInstalledModels(
                 in: modelRoot.appendingPathComponent("SortformerAB", isDirectory: true)
             )
@@ -210,9 +338,10 @@ final class AppModel: ObservableObject {
                UserDefaults.standard.bool(forKey: "EarsDiarizationModelInstalled"),
                LocalDiarizationService.modelsAreInstalled(in: modelRoot) {
                 modelFolder = URL(fileURLWithPath: path)
-                statusMessage = "Local model installed"
+                statusMessage = contextWarning ?? "Local model installed"
             } else {
                 state = .modelUnavailable("Download and verify the local model to begin.")
+                if let contextWarning { statusMessage = contextWarning }
             }
         } catch {
             state = .failed(error.localizedDescription)
@@ -278,7 +407,72 @@ final class AppModel: ObservableObject {
         if isRecording { stopRecording() } else if canStart { startRecording() }
     }
 
+    func applyOneSessionContext(_ context: CallContext) {
+        oneSessionCallContext = context.normalized
+        oneSessionCallContextRevision &+= 1
+        setSelectedContextTemplate(nil)
+    }
+
+    func selectContextTemplate(_ id: UUID?) {
+        setSelectedContextTemplate(id)
+    }
+
+    func setContextEditorPresented(_ isPresented: Bool) {
+        isContextEditorPresented = isPresented
+    }
+
+    func saveContextTemplate(
+        id: UUID?,
+        name: String,
+        context: CallContext
+    ) throws -> Task<CallContextTemplate, Error> {
+        guard !isContextMutationInProgress else { throw CallContextMutationError.inProgress }
+        isContextMutationInProgress = true
+        return Task { @MainActor [self] in
+            defer { isContextMutationInProgress = false }
+            let existing = id.flatMap { templateID in
+                contextTemplates.first { $0.id == templateID }
+            }
+            let template = CallContextTemplate(
+                id: existing?.id ?? UUID(),
+                name: name,
+                createdAt: existing?.createdAt ?? Date(),
+                updatedAt: Date(),
+                context: context
+            )
+            let saved = try await contextTemplateStore.save(template)
+            contextTemplates = try await contextTemplateStore.loadTemplates()
+            setSelectedContextTemplate(saved.id)
+            return saved
+        }
+    }
+
+    func deleteContextTemplate(id: UUID) throws -> Task<Void, Error> {
+        guard !isContextMutationInProgress else { throw CallContextMutationError.inProgress }
+        isContextMutationInProgress = true
+        return Task { @MainActor [self] in
+            defer { isContextMutationInProgress = false }
+            try await contextTemplateStore.delete(id: id)
+            contextTemplates = try await contextTemplateStore.loadTemplates()
+            if selectedContextTemplateID == id { setSelectedContextTemplate(nil) }
+        }
+    }
+
+    func clearNextCallContext() {
+        oneSessionCallContext = CallContext()
+        oneSessionCallContextRevision &+= 1
+        setSelectedContextTemplate(nil)
+    }
+
     func startRecording() {
+        guard !isContextEditorPresented else {
+            statusMessage = "Apply or cancel call context edits before starting a recording."
+            return
+        }
+        guard !isContextMutationInProgress else {
+            statusMessage = "Finish saving call context before starting a recording."
+            return
+        }
         guard let modelFolder else {
             state = .modelUnavailable("Download the local model before recording.")
             return
@@ -292,7 +486,9 @@ final class AppModel: ObservableObject {
         state = .preparing
         pendingCaptureFailure = nil
         statusMessage = "Loading local model…"
-        let session = TranscriptSession(status: .recording)
+        let contextReservation = reserveCallContextForStart()
+        let appliedContext = contextReservation.appliedContext
+        let session = TranscriptSession(status: .recording, appliedCallContext: appliedContext)
         currentSession = session
         visibleSegments = []
         editedTranscript = ""
@@ -302,7 +498,7 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await transcriber.load(modelFolder: modelFolder)
-                await transcriber.reset()
+                await transcriber.reset(context: appliedContext?.context)
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 await diarizer.reset()
                 let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
@@ -342,12 +538,14 @@ final class AppModel: ObservableObject {
                     throw AudioCaptureError.systemAudioCaptureFailed(pendingCaptureFailure)
                 }
                 state = .recording
+                completeCallContextStart(contextReservation, succeeded: true)
                 statusMessage = experimentalPreparationWarning
                     ?? diarizationPreparationWarning
                     ?? "Recording system audio and microphone"
                 startTimer()
             } catch {
                 let startError = error
+                completeCallContextStart(contextReservation, succeeded: false)
                 var stopError: Error?
                 do {
                     try await capture.stop()
@@ -791,7 +989,7 @@ final class AppModel: ObservableObject {
                     throw RecoveryOperationError.noReadableAudio
                 }
                 try await transcriber.load(modelFolder: modelFolder)
-                await transcriber.reset()
+                await transcriber.reset(context: record.session.appliedCallContext?.context)
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 await diarizer.reset()
                 let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
