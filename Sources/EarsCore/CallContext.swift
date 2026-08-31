@@ -1,5 +1,9 @@
 import Foundation
 
+private func caseInsensitiveKey(_ value: String) -> String {
+    value.folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+}
+
 public struct CallContext: Codable, Hashable, Sendable {
     public static let currentSchemaVersion = 1
     public static let maximumEntryCount = 128
@@ -74,7 +78,7 @@ public struct CallContext: Codable, Hashable, Sendable {
     public static func entries(from text: String) -> [String] {
         let entries = bounded(text, maximumUnicodeScalarCount: maximumListTextUnicodeScalarCount)
             .split(whereSeparator: { $0 == "\n" || $0 == "," })
-            .map { bounded(String($0), maximumUnicodeScalarCount: maximumEntryUnicodeScalarCount) }
+            .map(String.init)
         return normalizedEntries(entries)
     }
 
@@ -92,7 +96,7 @@ public struct CallContext: Codable, Hashable, Sendable {
                 cleaned,
                 maximumUnicodeScalarCount: maximumEntryUnicodeScalarCount
             )
-            let key = boundedEntry.lowercased()
+            let key = caseInsensitiveKey(boundedEntry)
             guard seen.insert(key).inserted else { continue }
             normalized.append(boundedEntry)
         }
@@ -387,8 +391,9 @@ public actor CallContextTemplateStore {
         guard cleanedName.unicodeScalars.count <= CallContextTemplate.maximumNameUnicodeScalarCount else {
             throw CallContextTemplateStoreError.nameTooLong
         }
+        let cleanedNameKey = caseInsensitiveKey(cleanedName)
         guard !templates.contains(where: {
-            $0.id != template.id && $0.name.caseInsensitiveCompare(cleanedName) == .orderedSame
+            $0.id != template.id && caseInsensitiveKey($0.name) == cleanedNameKey
         }) else { throw CallContextTemplateStoreError.duplicateName }
 
         var saved = template
@@ -448,7 +453,7 @@ public actor CallContextTemplateStore {
             guard ids.insert(template.id).inserted else {
                 throw CallContextTemplateStoreError.duplicateStoredTemplateID
             }
-            guard names.insert(cleanedName.lowercased()).inserted else {
+            guard names.insert(caseInsensitiveKey(cleanedName)).inserted else {
                 throw CallContextTemplateStoreError.duplicateStoredTemplateName
             }
         }

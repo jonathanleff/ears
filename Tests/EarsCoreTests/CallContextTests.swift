@@ -34,6 +34,7 @@ import Testing
 
 @Test func callContextTrimsBeforeApplyingFieldLimits() {
     let leadingWhitespace = String(repeating: " ", count: 256)
+    let maximumLengthEntry = String(repeating: "x", count: CallContext.maximumEntryUnicodeScalarCount)
     let context = CallContext(
         participantNames: [leadingWhitespace + "Ada"],
         meetingPurpose: leadingWhitespace + "Planning"
@@ -41,6 +42,22 @@ import Testing
 
     #expect(context.participantNames == ["Ada"])
     #expect(context.meetingPurpose == "Planning")
+    #expect(CallContext.entries(from: " " + maximumLengthEntry) == [maximumLengthEntry])
+}
+
+@Test func callContextUsesConsistentUnicodeCaseInsensitiveDeduplication() async throws {
+    let context = CallContext(participantNames: ["Σ", "ς", "ß", "SS"]).normalized
+
+    #expect(context.participantNames == ["Σ", "ß"])
+
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = CallContextTemplateStore(baseURL: directory)
+    _ = try await store.save(CallContextTemplate(name: "Straße", context: CallContext(participantNames: ["Ada"])))
+    await #expect(throws: CallContextTemplateStoreError.duplicateName) {
+        _ = try await store.save(CallContextTemplate(name: "STRASSE", context: CallContext(participantNames: ["Grace"])))
+    }
 }
 
 @Test func callContextBoundsEntryCountsAndLengthsBeforePersistenceOrPrompting() throws {
