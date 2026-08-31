@@ -47,8 +47,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var actionFeedback: TranscriptActionFeedback?
     @Published private(set) var isTranscriptActionInProgress = false
     @Published private(set) var lastGoogleDocumentURL: URL?
+    @Published private(set) var contextTemplates: [CallContextTemplate] = []
+    @Published private(set) var selectedContextTemplateID: UUID?
+    @Published private(set) var oneSessionCallContext = CallContext()
 
     let store = SessionStore()
+    let contextTemplateStore = CallContextTemplateStore()
     let tracker = FrontmostApplicationTracker()
     let googleAccount = GoogleAccountService()
     private let capture = AudioCaptureService()
@@ -121,6 +125,15 @@ final class AppModel: ObservableObject {
             && experimentalSortformerModelProgress == nil
     }
     var recoveringSessionID: UUID? { recoveryOperations.recoveringSessionID }
+    var nextCallContextSummary: String {
+        if let template = selectedContextTemplate {
+            return "\(template.name): \(template.context.summary)"
+        }
+        return oneSessionCallContext.isEmpty ? "None" : oneSessionCallContext.summary
+    }
+    var selectedContextTemplate: CallContextTemplate? {
+        contextTemplates.first { $0.id == selectedContextTemplateID }
+    }
     var searchResults: [SessionSearchResult] {
         let titledHistory = history.map { session in
             var titledSession = session
@@ -190,10 +203,45 @@ final class AppModel: ObservableObject {
         }
     }
 
+    nonisolated static func appliedCallContext(
+        oneSessionContext: CallContext,
+        selectedTemplate: CallContextTemplate?,
+        appliedAt: Date = Date()
+    ) -> AppliedCallContext? {
+        if let template = selectedTemplate, !template.context.isEmpty {
+            return AppliedCallContext(
+                context: template.context,
+                appliedAt: appliedAt,
+                source: .savedTemplate(id: template.id, name: template.name)
+            )
+        }
+        guard !oneSessionContext.isEmpty else { return nil }
+        return AppliedCallContext(context: oneSessionContext, appliedAt: appliedAt, source: .oneSession)
+    }
+
+    nonisolated static func oneSessionContextAfterStartAttempt(
+        _ context: CallContext,
+        succeeded: Bool,
+        appliedContext: AppliedCallContext?
+    ) -> CallContext {
+        succeeded && appliedContext?.source.kind == .oneSession ? CallContext() : context
+    }
+
+    private func setSelectedContextTemplate(_ id: UUID?) {
+        selectedContextTemplateID = id
+        if let id {
+            UserDefaults.standard.set(id.uuidString, forKey: "EarsSelectedCallContextTemplateID")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "EarsSelectedCallContextTemplateID")
+        }
+    }
+
     init() {
         modelRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Ears/Models", isDirectory: true)
         transcriber = LocalTranscriptionService(modelDirectory: modelRoot)
+        selectedContextTemplateID = UserDefaults.standard.string(forKey: "EarsSelectedCallContextTemplateID")
+            .flatMap(UUID.init(uuidString:))
         hotkey.register { [weak self] in self?.toggleRecording() }
         Task { await bootstrap() }
     }
@@ -201,6 +249,10 @@ final class AppModel: ObservableObject {
     func bootstrap() async {
         do {
             try await refreshLibrary()
+            contextTemplates = try await contextTemplateStore.loadTemplates()
+            if selectedContextTemplateID != nil && selectedContextTemplate == nil {
+                setSelectedContextTemplate(nil)
+            }
             experimentalSortformerModelInstalled = ExperimentalSortformerDiarizationBackend.hasInstalledModels(
                 in: modelRoot.appendingPathComponent("SortformerAB", isDirectory: true)
             )
@@ -277,6 +329,42 @@ final class AppModel: ObservableObject {
         if isRecording { stopRecording() } else if canStart { startRecording() }
     }
 
+    func applyOneSessionContext(_ context: CallContext) {
+        oneSessionCallContext = context.normalized
+        setSelectedContextTemplate(nil)
+    }
+
+    func selectContextTemplate(_ id: UUID?) {
+        setSelectedContextTemplate(id)
+    }
+
+    @discardableResult
+    func saveContextTemplate(id: UUID?, name: String, context: CallContext) async throws -> CallContextTemplate {
+        let existing = id.flatMap { templateID in contextTemplates.first { $0.id == templateID } }
+        let template = CallContextTemplate(
+            id: existing?.id ?? UUID(),
+            name: name,
+            createdAt: existing?.createdAt ?? Date(),
+            updatedAt: Date(),
+            context: context
+        )
+        let saved = try await contextTemplateStore.save(template)
+        contextTemplates = try await contextTemplateStore.loadTemplates()
+        setSelectedContextTemplate(saved.id)
+        return saved
+    }
+
+    func deleteContextTemplate(id: UUID) async throws {
+        try await contextTemplateStore.delete(id: id)
+        contextTemplates = try await contextTemplateStore.loadTemplates()
+        if selectedContextTemplateID == id { setSelectedContextTemplate(nil) }
+    }
+
+    func clearNextCallContext() {
+        oneSessionCallContext = CallContext()
+        setSelectedContextTemplate(nil)
+    }
+
     func startRecording() {
         guard let modelFolder else {
             state = .modelUnavailable("Download the local model before recording.")
@@ -290,7 +378,11 @@ final class AppModel: ObservableObject {
 
         state = .preparing
         statusMessage = "Loading local model…"
-        let session = TranscriptSession(status: .recording)
+        let appliedContext = Self.appliedCallContext(
+            oneSessionContext: oneSessionCallContext,
+            selectedTemplate: selectedContextTemplate
+        )
+        let session = TranscriptSession(status: .recording, appliedCallContext: appliedContext)
         currentSession = session
         visibleSegments = []
         editedTranscript = ""
@@ -300,7 +392,7 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await transcriber.load(modelFolder: modelFolder)
-                await transcriber.reset()
+                await transcriber.reset(context: appliedContext?.context)
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 await diarizer.reset()
                 let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
@@ -336,6 +428,11 @@ final class AppModel: ObservableObject {
                     Task { @MainActor in await self?.handleCaptureEvent(event) }
                 }
                 state = .recording
+                oneSessionCallContext = Self.oneSessionContextAfterStartAttempt(
+                    oneSessionCallContext,
+                    succeeded: true,
+                    appliedContext: appliedContext
+                )
                 statusMessage = experimentalPreparationWarning
                     ?? diarizationPreparationWarning
                     ?? "Recording system audio and microphone"
@@ -784,7 +881,7 @@ final class AppModel: ObservableObject {
                     throw RecoveryOperationError.noReadableAudio
                 }
                 try await transcriber.load(modelFolder: modelFolder)
-                await transcriber.reset()
+                await transcriber.reset(context: record.session.appliedCallContext?.context)
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 await diarizer.reset()
                 let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
@@ -1078,7 +1175,7 @@ final class AppModel: ObservableObject {
                 } catch {
                     statusMessage = "Capture warning was detected, but recovery metadata could not be saved."
                 }
-            case .engineStopped, .identitySnapshot, .restartSucceeded, .unknown:
+            case .engineStopped, .identitySnapshot, .restartSucceeded, .restartFailed, .unknown:
                 break
             }
         case .error:

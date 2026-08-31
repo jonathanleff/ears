@@ -60,6 +60,8 @@ private struct MainWindow: View {
     @State private var renameRequest: RenameRequest?
     @State private var speakerRenameRequest: SpeakerRenameRequest?
     @State private var insertionRequest: InsertionRequest?
+    @State private var isContextEditorPresented = false
+    @State private var viewedCallContext: ViewedCallContextRequest?
 
     var body: some View {
         NavigationSplitView {
@@ -93,7 +95,7 @@ private struct MainWindow: View {
                                             .disabled(!model.canSelectHistory)
                                         Divider()
                                         Button("Delete…", role: .destructive) {
-                                            deletionRequest = DeletionRequest(sessionIDs: [session.id], recoveryIDs: [])
+                                            deletionRequest = makeDeletionRequest(sessionIDs: [session.id], recoveryIDs: [])
                                         }
                                         .disabled(!model.canSelectHistory)
                                     }
@@ -134,7 +136,7 @@ private struct MainWindow: View {
                                         .disabled(!model.canRecover(record))
                                     Divider()
                                     Button("Delete Temporary Audio…", role: .destructive) {
-                                        deletionRequest = DeletionRequest(sessionIDs: [], recoveryIDs: [record.session.id])
+                                        deletionRequest = makeDeletionRequest(sessionIDs: [], recoveryIDs: [record.session.id])
                                     }
                                     .disabled(model.isRecovering(record) || model.isDeleting(record))
                                 }
@@ -219,6 +221,12 @@ private struct MainWindow: View {
                 model.insertTranscript(into: destination)
             }
         }
+        .sheet(isPresented: $isContextEditorPresented) {
+            CallContextEditorSheet(model: model)
+        }
+        .sheet(item: $viewedCallContext) { request in
+            AppliedCallContextSheet(appliedContext: request.appliedContext)
+        }
     }
 
     @ViewBuilder
@@ -232,7 +240,10 @@ private struct MainWindow: View {
             }
             Spacer()
             Button(role: .destructive) {
-                deletionRequest = DeletionRequest(sessionIDs: selectedSessionIDs, recoveryIDs: selectedRecoveryIDs)
+                deletionRequest = makeDeletionRequest(
+                    sessionIDs: selectedSessionIDs,
+                    recoveryIDs: selectedRecoveryIDs
+                )
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -303,6 +314,23 @@ private struct MainWindow: View {
         return formatter.localizedString(for: date, relativeTo: now)
     }
 
+    private func makeDeletionRequest(
+        sessionIDs: Set<UUID>,
+        recoveryIDs: Set<UUID>
+    ) -> DeletionRequest {
+        let sessionContextCount = model.history.filter {
+            sessionIDs.contains($0.id) && $0.appliedCallContext != nil
+        }.count
+        let recoveryContextCount = model.recoveries.filter {
+            recoveryIDs.contains($0.session.id) && $0.session.appliedCallContext != nil
+        }.count
+        return DeletionRequest(
+            sessionIDs: sessionIDs,
+            recoveryIDs: recoveryIDs,
+            contextCount: sessionContextCount + recoveryContextCount
+        )
+    }
+
     private func pruneSelectionToVisibleItems() {
         let visibleSessionIDs = Set(model.searchResults.map(\.sessionID))
         let visibleRecoveryIDs = model.searchQuery.isEmpty
@@ -339,6 +367,18 @@ private struct MainWindow: View {
             }
             Spacer()
             Text(model.statusMessage).foregroundStyle(.secondary).lineLimit(1)
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("Next call")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(model.nextCallContextSummary)
+                    .font(.caption)
+                    .lineLimit(1)
+                    .frame(maxWidth: 190, alignment: .trailing)
+            }
+            Button("Context…") { isContextEditorPresented = true }
+                .disabled(!model.canStart)
+                .help("Set names, terminology, and goals for the next call")
             Button(model.isRecording ? "Stop" : "Start") { model.toggleRecording() }
                 .buttonStyle(.borderedProminent)
                 .tint(model.isRecording ? .red : .accentColor)
@@ -378,44 +418,56 @@ private struct MainWindow: View {
     private var transcriptContent: some View {
         if model.state == .ready {
             VStack(spacing: 0) {
-                if !speakerIDs.isEmpty {
+                if !speakerIDs.isEmpty || model.currentSession?.appliedCallContext != nil {
                     ScrollView(.horizontal) {
                         HStack(spacing: 8) {
-                            Toggle("Speaker labels", isOn: Binding(
-                                get: { model.currentSession?.diarizationEnabled ?? false },
-                                set: { model.setDiarizationEnabled($0) }
-                            ))
-                            .toggleStyle(.switch)
-                            .disabled(!model.canToggleDiarization)
-                            if model.currentSession?.diarizationEngine == .experimentalSortformerHybrid {
-                                Text("Beta")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.orange.opacity(0.16), in: Capsule())
+                            if !speakerIDs.isEmpty {
+                                Toggle("Speaker labels", isOn: Binding(
+                                    get: { model.currentSession?.diarizationEnabled ?? false },
+                                    set: { model.setDiarizationEnabled($0) }
+                                ))
+                                .toggleStyle(.switch)
+                                .disabled(!model.canToggleDiarization)
+                                if model.currentSession?.diarizationEngine == .experimentalSortformerHybrid {
+                                    Text("Beta")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.orange.opacity(0.16), in: Capsule())
+                                }
+                                Divider().frame(height: 20)
+                                Text("Speakers").font(.caption).foregroundStyle(.secondary)
+                                ForEach(speakerIDs, id: \.self) { speakerID in
+                                    Button {
+                                        speakerRenameRequest = SpeakerRenameRequest(
+                                            speakerID: speakerID,
+                                            currentName: model.currentSession?.speakerNames[speakerID]
+                                                ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
+                                            otherNames: Set(model.currentSession?.speakerNames.compactMap { key, value in
+                                                key == speakerID ? nil : value
+                                            } ?? [])
+                                        )
+                                    } label: {
+                                        Label(
+                                            model.currentSession?.speakerNames[speakerID]
+                                                ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
+                                            systemImage: "person.wave.2"
+                                        )
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(!model.canRenameSpeakers)
+                                    .help("Rename this speaker throughout the session")
+                                }
                             }
-                            Divider().frame(height: 20)
-                            Text("Speakers").font(.caption).foregroundStyle(.secondary)
-                            ForEach(speakerIDs, id: \.self) { speakerID in
+                            if let appliedContext = model.currentSession?.appliedCallContext {
+                                if !speakerIDs.isEmpty { Divider().frame(height: 20) }
                                 Button {
-                                    speakerRenameRequest = SpeakerRenameRequest(
-                                        speakerID: speakerID,
-                                        currentName: model.currentSession?.speakerNames[speakerID]
-                                            ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
-                                        otherNames: Set(model.currentSession?.speakerNames.compactMap { key, value in
-                                            key == speakerID ? nil : value
-                                        } ?? [])
-                                    )
+                                    viewedCallContext = ViewedCallContextRequest(appliedContext: appliedContext)
                                 } label: {
-                                    Label(
-                                        model.currentSession?.speakerNames[speakerID]
-                                            ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
-                                        systemImage: "person.wave.2"
-                                    )
+                                    Label("Call Context", systemImage: "text.badge.checkmark")
                                 }
                                 .buttonStyle(.bordered)
-                                .disabled(!model.canRenameSpeakers)
-                                .help("Rename this speaker throughout the session")
+                                .help("View the immutable context applied to this recording")
                             }
                         }
                         .padding(.horizontal)
@@ -573,9 +625,14 @@ private struct DeletionRequest: Identifiable {
     let id = UUID()
     let sessionIDs: Set<UUID>
     let recoveryIDs: Set<UUID>
+    let contextCount: Int
 
     var summary: LibraryDeletionSummary {
-        LibraryDeletionSummary(sessionCount: sessionIDs.count, recoveryCount: recoveryIDs.count)
+        LibraryDeletionSummary(
+            sessionCount: sessionIDs.count,
+            recoveryCount: recoveryIDs.count,
+            contextCount: contextCount
+        )
     }
 
     var sidebarIDs: Set<SidebarItemID> {
@@ -599,6 +656,11 @@ private struct InsertionRequest: Identifiable {
     let id = UUID()
     let destinations: [InsertionDestination]
     let suggested: InsertionDestination?
+}
+
+private struct ViewedCallContextRequest: Identifiable {
+    let id = UUID()
+    let appliedContext: AppliedCallContext
 }
 
 private struct InsertionDestinationSheet: View {
@@ -759,6 +821,393 @@ private struct RenameSpeakerSheet: View {
         guard !cleanedName.isEmpty, !hasCollision, !hasReservedName else { return }
         onSave(cleanedName)
         dismiss()
+    }
+}
+
+private struct CallContextEditorSheet: View {
+    private enum Mode: String, CaseIterable, Identifiable {
+        case oneSession = "This session only"
+        case savedTemplate = "Saved template"
+
+        var id: Self { self }
+    }
+
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: Mode
+    @State private var selectedTemplateID: UUID?
+    @State private var templateName: String
+    @State private var participantNames: String
+    @State private var vocabulary: String
+    @State private var meetingPurpose: String
+    @State private var desiredOutcomes: String
+    @State private var instructions: String
+    @State private var initialState: EditorState
+    @State private var isSaving = false
+    @State private var showDiscardConfirmation = false
+    @State private var showDeleteConfirmation = false
+    @State private var errorMessage: String?
+
+    init(model: AppModel) {
+        self.model = model
+        let template = model.selectedContextTemplate
+        let mode: Mode = template == nil ? .oneSession : .savedTemplate
+        let context = template?.context ?? model.oneSessionCallContext
+        let state = EditorState(
+            mode: mode,
+            selectedTemplateID: template?.id,
+            templateName: template?.name ?? "",
+            context: context
+        )
+        _mode = State(initialValue: mode)
+        _selectedTemplateID = State(initialValue: template?.id)
+        _templateName = State(initialValue: template?.name ?? "")
+        _participantNames = State(initialValue: context.participantNames.joined(separator: "\n"))
+        _vocabulary = State(initialValue: context.vocabulary.joined(separator: "\n"))
+        _meetingPurpose = State(initialValue: context.meetingPurpose)
+        _desiredOutcomes = State(initialValue: context.desiredOutcomes)
+        _instructions = State(initialValue: context.instructions)
+        _initialState = State(initialValue: state)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Pre-call Context").font(.title2.weight(.semibold))
+                    Text("Optional details for the next recording. Start remains one click.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(20)
+
+            Divider()
+
+            Form {
+                Picker("Use context for", selection: $mode) {
+                    ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .onChange(of: mode) { _, newMode in switchMode(to: newMode) }
+
+                if mode == .savedTemplate {
+                    Section("Template") {
+                        Picker("Saved template", selection: $selectedTemplateID) {
+                            Text("New template").tag(nil as UUID?)
+                            ForEach(model.contextTemplates) { template in
+                                Text(template.name).tag(template.id as UUID?)
+                            }
+                        }
+                        .onChange(of: selectedTemplateID) { _, id in loadTemplate(id) }
+                        TextField("Template name", text: $templateName)
+                    }
+                }
+
+                Section("People and terminology") {
+                    MultilineContextListEditor(
+                        title: "Participant names",
+                        prompt: "One name per line. Press Return after each name.",
+                        placeholder: "Jake\nSam\nPriya",
+                        text: $participantNames
+                    )
+                    MultilineContextListEditor(
+                        title: "Vocabulary",
+                        prompt: "One name, acronym, or specialized term per line. Commas also work.",
+                        placeholder: "XCODA\nWhisperKit\nProject Atlas",
+                        text: $vocabulary
+                    )
+                    Text("Only normalized participant names and vocabulary guide local transcription. Duplicate entries are removed.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Meeting context") {
+                    TextField("Meeting purpose", text: $meetingPurpose, axis: .vertical)
+                        .lineLimit(1...3)
+                    TextField("Desired outcomes", text: $desiredOutcomes, axis: .vertical)
+                        .lineLimit(1...4)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Instructions")
+                        TextEditor(text: $instructions)
+                            .frame(minHeight: 72)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 5)
+                                    .stroke(.quaternary)
+                            }
+                    }
+                    Text("Purpose, outcomes, and instructions stay structured and local. They are not sent to Whisper or included in transcript exports.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                if mode == .savedTemplate, selectedTemplateID != nil {
+                    Button("Delete Template…", role: .destructive) { showDeleteConfirmation = true }
+                        .disabled(isSaving)
+                } else if mode == .oneSession, !context.isEmpty {
+                    Button("Clear", role: .destructive) { setFields(from: CallContext()) }
+                }
+                Spacer()
+                Button("Cancel", role: .cancel) { cancel() }
+                    .keyboardShortcut(.cancelAction)
+                if mode == .oneSession {
+                    Button("Apply") { applyOneSession() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("Save Template") { saveTemplate() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(cleanedTemplateName.isEmpty || context.isEmpty || isSaving)
+                }
+            }
+            .padding(20)
+        }
+        .frame(width: 620, height: 700)
+        .interactiveDismissDisabled(isDirty || isSaving)
+        .confirmationDialog("Discard unsaved context?", isPresented: $showDiscardConfirmation) {
+            Button("Discard Changes", role: .destructive) { dismiss() }
+            Button("Keep Editing", role: .cancel) {}
+        } message: {
+            Text("Your changes have not been applied to the next call.")
+        }
+        .confirmationDialog("Delete this template?", isPresented: $showDeleteConfirmation) {
+            Button("Delete Template", role: .destructive) { deleteTemplate() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Historical sessions keep their immutable context snapshots. This action cannot be undone.")
+        }
+        .alert("Context could not be saved", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "Unknown error")
+        }
+    }
+
+    private var context: CallContext {
+        CallContext(
+            participantNames: CallContext.entries(from: participantNames),
+            vocabulary: CallContext.entries(from: vocabulary),
+            meetingPurpose: meetingPurpose,
+            desiredOutcomes: desiredOutcomes,
+            instructions: instructions
+        ).normalized
+    }
+
+    private var cleanedTemplateName: String {
+        templateName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var currentState: EditorState {
+        EditorState(
+            mode: mode,
+            selectedTemplateID: selectedTemplateID,
+            templateName: templateName,
+            context: context
+        )
+    }
+
+    private var isDirty: Bool { currentState != initialState }
+
+    private func setFields(from context: CallContext) {
+        let normalized = context.normalized
+        participantNames = normalized.participantNames.joined(separator: "\n")
+        vocabulary = normalized.vocabulary.joined(separator: "\n")
+        meetingPurpose = normalized.meetingPurpose
+        desiredOutcomes = normalized.desiredOutcomes
+        instructions = normalized.instructions
+    }
+
+    private func switchMode(to newMode: Mode) {
+        if newMode == .oneSession {
+            selectedTemplateID = nil
+            templateName = ""
+            setFields(from: model.oneSessionCallContext)
+        } else if let template = model.selectedContextTemplate ?? model.contextTemplates.first {
+            selectedTemplateID = template.id
+            templateName = template.name
+            setFields(from: template.context)
+        } else {
+            selectedTemplateID = nil
+            templateName = ""
+            setFields(from: CallContext())
+        }
+    }
+
+    private func loadTemplate(_ id: UUID?) {
+        guard mode == .savedTemplate else { return }
+        guard let id, let template = model.contextTemplates.first(where: { $0.id == id }) else {
+            templateName = ""
+            setFields(from: CallContext())
+            return
+        }
+        templateName = template.name
+        setFields(from: template.context)
+    }
+
+    private func applyOneSession() {
+        model.applyOneSessionContext(context)
+        dismiss()
+    }
+
+    private func saveTemplate() {
+        isSaving = true
+        Task {
+            do {
+                _ = try await model.saveContextTemplate(
+                    id: selectedTemplateID,
+                    name: cleanedTemplateName,
+                    context: context
+                )
+                dismiss()
+            } catch {
+                isSaving = false
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func deleteTemplate() {
+        guard let selectedTemplateID else { return }
+        isSaving = true
+        Task {
+            do {
+                try await model.deleteContextTemplate(id: selectedTemplateID)
+                isSaving = false
+                self.selectedTemplateID = nil
+                templateName = ""
+                setFields(from: CallContext())
+                initialState = currentState
+            } catch {
+                isSaving = false
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func cancel() {
+        if isDirty { showDiscardConfirmation = true } else { dismiss() }
+    }
+
+    private struct EditorState: Equatable {
+        let mode: Mode
+        let selectedTemplateID: UUID?
+        let templateName: String
+        let context: CallContext
+    }
+}
+
+private struct MultilineContextListEditor: View {
+    let title: String
+    let prompt: String
+    let placeholder: String
+    @Binding var text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.body.weight(.medium))
+            Text(prompt)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ZStack(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text(placeholder)
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                TextEditor(text: $text)
+                    .font(.body)
+                    .scrollContentBackground(.hidden)
+                    .padding(4)
+                    .accessibilityLabel(title)
+                    .accessibilityHint(prompt)
+            }
+            .frame(minHeight: 82, maxHeight: 110)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(.quaternary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct AppliedCallContextSheet: View {
+    let appliedContext: AppliedCallContext
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Call Context").font(.title2.weight(.semibold))
+                    Text(sourceDescription).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(20)
+            Divider()
+            Form {
+                contextSection("Participant names", values: appliedContext.context.participantNames)
+                contextSection("Vocabulary", values: appliedContext.context.vocabulary)
+                textSection("Meeting purpose", value: appliedContext.context.meetingPurpose)
+                textSection("Desired outcomes", value: appliedContext.context.desiredOutcomes)
+                textSection("Instructions", value: appliedContext.context.instructions)
+                Section("Snapshot") {
+                    LabeledContent("Applied", value: appliedContext.appliedAt.formatted(date: .abbreviated, time: .shortened))
+                    Text("This is the immutable local snapshot used for this recording. Transcript exports omit it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+            Divider()
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(20)
+        }
+        .frame(width: 540, height: 560)
+    }
+
+    private var sourceDescription: String {
+        switch appliedContext.source.kind {
+        case .oneSession: "Applied for this session only"
+        case .savedTemplate: "Saved template: \(appliedContext.source.templateName ?? "Unknown")"
+        }
+    }
+
+    @ViewBuilder
+    private func contextSection(_ title: String, values: [String]) -> some View {
+        if !values.isEmpty {
+            Section(title) {
+                ForEach(Array(values.enumerated()), id: \.offset) { _, value in Text(value) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func textSection(_ title: String, value: String) -> some View {
+        if !value.isEmpty {
+            Section(title) { Text(value).textSelection(.enabled) }
+        }
     }
 }
 

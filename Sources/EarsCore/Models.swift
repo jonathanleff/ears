@@ -157,6 +157,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
     public var speakerNames: [String: String]
     public var diarizationEnabled: Bool
     public var diarizationEngine: DiarizationEngine?
+    public let appliedCallContext: AppliedCallContext?
 
     public init(
         id: UUID = UUID(),
@@ -168,7 +169,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         userEdits: String? = nil,
         speakerNames: [String: String] = [:],
         diarizationEnabled: Bool = true,
-        diarizationEngine: DiarizationEngine? = nil
+        diarizationEngine: DiarizationEngine? = nil,
+        appliedCallContext: AppliedCallContext? = nil
     ) {
         self.id = id
         self.title = title
@@ -180,6 +182,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         self.speakerNames = speakerNames
         self.diarizationEnabled = diarizationEnabled
         self.diarizationEngine = diarizationEngine
+        self.appliedCallContext = appliedCallContext
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -193,6 +196,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         case speakerNames
         case diarizationEnabled
         case diarizationEngine
+        case appliedCallContext
     }
 
     public init(from decoder: Decoder) throws {
@@ -208,6 +212,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         diarizationEnabled = try container.decodeIfPresent(Bool.self, forKey: .diarizationEnabled)
             ?? segments.contains { $0.source == .others && $0.speakerAssignment?.speakerID != nil }
         diarizationEngine = try container.decodeIfPresent(DiarizationEngine.self, forKey: .diarizationEngine)
+        appliedCallContext = try container.decodeIfPresent(AppliedCallContext.self, forKey: .appliedCallContext)
     }
 }
 
@@ -264,10 +269,12 @@ public struct AudioCaptureDiagnosticEvent: Codable, Equatable, Sendable {
 public struct LibraryDeletionSummary: Equatable, Sendable {
     public let sessionCount: Int
     public let recoveryCount: Int
+    public let contextCount: Int
 
-    public init(sessionCount: Int, recoveryCount: Int) {
+    public init(sessionCount: Int, recoveryCount: Int, contextCount: Int = 0) {
         self.sessionCount = sessionCount
         self.recoveryCount = recoveryCount
+        self.contextCount = contextCount
     }
 
     public var confirmationMessage: String {
@@ -280,7 +287,10 @@ public struct LibraryDeletionSummary: Equatable, Sendable {
         case let (sessions, recoveries):
             consequence = "\(sessions) saved transcript\(sessions == 1 ? "" : "s") and temporary audio for \(recoveries) interrupted session\(recoveries == 1 ? "" : "s")"
         }
-        return "This permanently removes \(consequence). This cannot be undone."
+        let contextConsequence = contextCount > 0
+            ? " This also removes call context attached to \(contextCount) item\(contextCount == 1 ? "" : "s")."
+            : ""
+        return "This permanently removes \(consequence).\(contextConsequence) This cannot be undone."
     }
 }
 
