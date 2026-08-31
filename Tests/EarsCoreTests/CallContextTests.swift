@@ -192,6 +192,68 @@ import Testing
     }
 }
 
+@Test func templateStoreRejectsSemanticallyInvalidDocuments() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = CallContextTemplateStore(baseURL: root)
+    _ = try await store.save(CallContextTemplate(
+        name: "First",
+        context: CallContext(participantNames: ["Ada"])
+    ))
+    _ = try await store.save(CallContextTemplate(
+        name: "Second",
+        context: CallContext(participantNames: ["Grace"])
+    ))
+    let templatesURL = await store.templatesURL
+    let validData = try Data(contentsOf: templatesURL)
+    let validDocument = try #require(
+        JSONSerialization.jsonObject(with: validData) as? [String: Any]
+    )
+
+    func mutatedDocument(
+        _ mutation: (inout [[String: Any]]) throws -> Void
+    ) throws -> Data {
+        var document = validDocument
+        var templates = try #require(document["templates"] as? [[String: Any]])
+        try mutation(&templates)
+        document["templates"] = templates
+        return try JSONSerialization.data(withJSONObject: document)
+    }
+
+    try mutatedDocument { $0[0]["schemaVersion"] = 2 }
+        .write(to: templatesURL, options: .atomic)
+    await #expect(throws: CallContextTemplateStoreError.unsupportedTemplateSchemaVersion(2)) {
+        _ = try await store.loadTemplates()
+    }
+
+    try mutatedDocument {
+        var context = try #require($0[0]["context"] as? [String: Any])
+        context["schemaVersion"] = 2
+        $0[0]["context"] = context
+    }.write(to: templatesURL, options: .atomic)
+    await #expect(throws: CallContextTemplateStoreError.unsupportedContextSchemaVersion(2)) {
+        _ = try await store.loadTemplates()
+    }
+
+    try mutatedDocument { $0[0]["name"] = "   " }
+        .write(to: templatesURL, options: .atomic)
+    await #expect(throws: CallContextTemplateStoreError.invalidStoredTemplateName) {
+        _ = try await store.loadTemplates()
+    }
+
+    try mutatedDocument { $0[1]["id"] = $0[0]["id"] }
+        .write(to: templatesURL, options: .atomic)
+    await #expect(throws: CallContextTemplateStoreError.duplicateStoredTemplateID) {
+        _ = try await store.loadTemplates()
+    }
+
+    try mutatedDocument { $0[1]["name"] = "FIRST" }
+        .write(to: templatesURL, options: .atomic)
+    await #expect(throws: CallContextTemplateStoreError.duplicateStoredTemplateName) {
+        _ = try await store.loadTemplates()
+    }
+}
+
 @Test func everyExportFormatOmitsAppliedCallContext() throws {
     let session = TranscriptSession(
         status: .ready,

@@ -262,6 +262,10 @@ final class AppModel: ObservableObject {
     }
 
     private func setSelectedContextTemplate(_ id: UUID?) {
+        if id != nil, !oneSessionCallContext.isEmpty {
+            oneSessionCallContext = CallContext()
+            oneSessionCallContextRevision &+= 1
+        }
         selectedContextTemplateID = id
         if let id {
             UserDefaults.standard.set(id.uuidString, forKey: "EarsSelectedCallContextTemplateID")
@@ -322,6 +326,7 @@ final class AppModel: ObservableObject {
                 statusMessage = contextWarning ?? "Local model installed"
             } else {
                 state = .modelUnavailable("Download and verify the local model to begin.")
+                if let contextWarning { statusMessage = contextWarning }
             }
         } catch {
             state = .failed(error.localizedDescription)

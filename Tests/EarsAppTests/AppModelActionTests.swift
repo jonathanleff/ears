@@ -109,6 +109,31 @@ import Testing
 }
 
 @MainActor
+@Test func selectingAndDeletingATemplateCannotReactivateADormantDraft() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let model = AppModel(
+        contextTemplateStore: CallContextTemplateStore(baseURL: root),
+        automaticallyBootstrap: false
+    )
+    model.applyOneSessionContext(CallContext(participantNames: ["Private Person"]))
+
+    let template = try await model.saveContextTemplate(
+        id: nil,
+        name: "Interview",
+        context: CallContext(vocabulary: ["XCODA"])
+    )
+    #expect(model.oneSessionCallContext.isEmpty)
+    #expect(model.selectedContextTemplateID == template.id)
+    #expect(model.reserveCallContextForStart().appliedContext?.source.kind == .savedTemplate)
+
+    try await model.deleteContextTemplate(id: template.id)
+    #expect(model.selectedContextTemplateID == nil)
+    #expect(model.oneSessionCallContext.isEmpty)
+    #expect(model.reserveCallContextForStart().appliedContext == nil)
+}
+
+@MainActor
 @Test func malformedOptionalTemplatesDoNotEscapeBootstrapLoading() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }

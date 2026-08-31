@@ -207,6 +207,11 @@ public enum CallContextTemplateStoreError: LocalizedError, Equatable {
     case templateLimitReached
     case documentTooLarge
     case unsupportedSchemaVersion(Int)
+    case unsupportedTemplateSchemaVersion(Int)
+    case unsupportedContextSchemaVersion(Int)
+    case invalidStoredTemplateName
+    case duplicateStoredTemplateName
+    case duplicateStoredTemplateID
     case notFound(UUID)
 
     public var errorDescription: String? {
@@ -218,6 +223,13 @@ public enum CallContextTemplateStoreError: LocalizedError, Equatable {
         case .documentTooLarge: "Saved call context templates exceed the 16 MB storage limit."
         case let .unsupportedSchemaVersion(version):
             "Call context template schema version \(version) is not supported."
+        case let .unsupportedTemplateSchemaVersion(version):
+            "Call context template item schema version \(version) is not supported."
+        case let .unsupportedContextSchemaVersion(version):
+            "Call context schema version \(version) is not supported."
+        case .invalidStoredTemplateName: "A stored template has an invalid name."
+        case .duplicateStoredTemplateName: "Stored template names must be unique."
+        case .duplicateStoredTemplateID: "Stored template identifiers must be unique."
         case let .notFound(id): "Template \(id.uuidString) was not found."
         }
     }
@@ -261,11 +273,7 @@ public actor CallContextTemplateStore {
         guard templates.count <= Self.maximumTemplateCount else {
             throw CallContextTemplateStoreError.templateLimitReached
         }
-        guard templates.allSatisfy({
-            $0.name.unicodeScalars.count <= CallContextTemplate.maximumNameUnicodeScalarCount
-        }) else {
-            throw CallContextTemplateStoreError.nameTooLong
-        }
+        try validateStoredTemplates(templates)
         return templates.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
@@ -313,6 +321,35 @@ public actor CallContextTemplateStore {
         )
         try FileManager.default.moveItem(at: templatesURL, to: quarantineURL)
         return quarantineURL
+    }
+
+    private func validateStoredTemplates(_ templates: [CallContextTemplate]) throws {
+        var ids: Set<UUID> = []
+        var names: Set<String> = []
+        for template in templates {
+            guard template.schemaVersion == CallContextTemplate.currentSchemaVersion else {
+                throw CallContextTemplateStoreError.unsupportedTemplateSchemaVersion(
+                    template.schemaVersion
+                )
+            }
+            guard template.context.schemaVersion == CallContext.currentSchemaVersion else {
+                throw CallContextTemplateStoreError.unsupportedContextSchemaVersion(
+                    template.context.schemaVersion
+                )
+            }
+            let cleanedName = template.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanedName.isEmpty,
+                  cleanedName == template.name,
+                  cleanedName.unicodeScalars.count <= CallContextTemplate.maximumNameUnicodeScalarCount else {
+                throw CallContextTemplateStoreError.invalidStoredTemplateName
+            }
+            guard ids.insert(template.id).inserted else {
+                throw CallContextTemplateStoreError.duplicateStoredTemplateID
+            }
+            guard names.insert(cleanedName.lowercased()).inserted else {
+                throw CallContextTemplateStoreError.duplicateStoredTemplateName
+            }
+        }
     }
 
     private func write(_ templates: [CallContextTemplate]) throws {
