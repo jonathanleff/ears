@@ -63,6 +63,8 @@ final class CoreAudioSystemCapture: @unchecked Sendable {
     private var callbackGeneration: UInt64 = 0
     private var acceptingCallbacks = false
     private var failureDelivered = false
+    private var startupInProgress = false
+    private var startupFailure: Error?
 
     init(hal: any CoreAudioHAL = CoreAudioHALAdapter()) {
         self.hal = hal
@@ -104,6 +106,8 @@ final class CoreAudioSystemCapture: @unchecked Sendable {
             }
             callbackGeneration &+= 1
             failureDelivered = false
+            startupInProgress = true
+            startupFailure = nil
             return callbackGeneration
         }
 
@@ -133,6 +137,7 @@ final class CoreAudioSystemCapture: @unchecked Sendable {
             pending.ioInstalled = true
 
             pending.monitoringInstalled = true
+            lock.withLock { acceptingCallbacks = true }
             try hal.installFailureMonitoring(on: aggregateID) { [weak self] error in
                 guard let self else { return }
                 let shouldDeliver = self.lock.withLock { () -> Bool in
@@ -141,12 +146,18 @@ final class CoreAudioSystemCapture: @unchecked Sendable {
                           !self.failureDelivered else { return false }
                     self.failureDelivered = true
                     self.acceptingCallbacks = false
+                    if self.startupInProgress {
+                        self.startupFailure = error
+                        return false
+                    }
                     return true
                 }
                 guard shouldDeliver else { return }
                 failureHandler(error)
             }
-            lock.withLock { acceptingCallbacks = true }
+            if let startupFailure = lock.withLock({ self.startupFailure }) {
+                throw startupFailure
+            }
             do {
                 try hal.startIO(on: aggregateID)
                 pending.ioStarted = true
@@ -155,11 +166,22 @@ final class CoreAudioSystemCapture: @unchecked Sendable {
                 throw error
             }
 
-            lock.withLock { resources = pending }
+            let startupFailure = lock.withLock { () -> Error? in
+                startupInProgress = false
+                if self.startupFailure == nil { resources = pending }
+                return self.startupFailure
+            }
+            if let startupFailure { throw startupFailure }
         } catch {
-            lock.withLock { acceptingCallbacks = false }
+            lock.withLock {
+                acceptingCallbacks = false
+                startupInProgress = false
+            }
             let result = cleanup(pending)
-            lock.withLock { resources = result.remaining }
+            lock.withLock {
+                resources = result.remaining
+                startupFailure = nil
+            }
             throw error
         }
     }

@@ -96,6 +96,62 @@ private func partialSystemCaptureStartupRollsBackCreatedResources(failingAt fail
     #expect(failureCount.value == 1)
 }
 
+@Test func runtimeFailureDuringStartupFailsAndRollsBackWithoutEscaping() {
+    let hal = RecordingCoreAudioHAL(runtimeFailureDuringStart: true)
+    let capture = CoreAudioSystemCapture(hal: hal)
+    let failureCount = LockedCounter()
+    var startFailed = false
+
+    do {
+        try capture.start(handler: { _, _ in }) { _ in failureCount.increment() }
+    } catch {
+        startFailed = true
+    }
+    if !startFailed { try? capture.stop() }
+
+    #expect(startFailed)
+    #expect(failureCount.value == 0)
+    #expect(Array(hal.operations.suffix(5)) == [
+        .stopIO,
+        .removeMonitoring,
+        .removeIO,
+        .destroyAggregate,
+        .destroyTap,
+    ])
+}
+
+@Test func serviceRetriesPreservedSystemCaptureCleanupBeforeStartingAgain() async throws {
+    let retainedHAL = RecordingCoreAudioHAL(failingOnceAt: .removeIO)
+    let retainedCapture = CoreAudioSystemCapture(hal: retainedHAL)
+    try retainedCapture.start { _, _ in }
+
+    let replacementHAL = RecordingCoreAudioHAL(failingAt: .currentProcess)
+    let service = AudioCaptureService(
+        systemCapture: retainedCapture,
+        systemCaptureFactory: { CoreAudioSystemCapture(hal: replacementHAL) }
+    )
+    await #expect(throws: (any Error).self) {
+        try await service.stop()
+    }
+
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ears-capture-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    await #expect(throws: (any Error).self) {
+        try await service.start(
+            microphoneURL: directory.appendingPathComponent("microphone.caf"),
+            systemURL: directory.appendingPathComponent("system.caf"),
+            handler: { _ in },
+            failureHandler: { _ in }
+        )
+    }
+
+    #expect(retainedHAL.operations.filter { $0 == .removeIO }.count == 2)
+    #expect(retainedHAL.operations.suffix(2) == [.destroyAggregate, .destroyTap])
+}
+
 @Test(arguments: [
     TestHALOperation.stopIO,
     TestHALOperation.removeIO,
@@ -202,6 +258,7 @@ private final class RecordingCoreAudioHAL: CoreAudioHAL, @unchecked Sendable {
     private let lock = NSLock()
     private let failingAt: TestHALOperation?
     private let failingOnceAt: TestHALOperation?
+    private let runtimeFailureDuringStart: Bool
     private var didFailOnce = false
     private var callback: CoreAudioBufferHandler?
     private var runtimeFailureHandler: (@Sendable (Error) -> Void)?
@@ -209,10 +266,12 @@ private final class RecordingCoreAudioHAL: CoreAudioHAL, @unchecked Sendable {
 
     init(
         failingAt: TestHALOperation? = nil,
-        failingOnceAt: TestHALOperation? = nil
+        failingOnceAt: TestHALOperation? = nil,
+        runtimeFailureDuringStart: Bool = false
     ) {
         self.failingAt = failingAt
         self.failingOnceAt = failingOnceAt
+        self.runtimeFailureDuringStart = runtimeFailureDuringStart
     }
 
     func currentProcessObjectID() throws -> AudioObjectID? {
@@ -245,6 +304,7 @@ private final class RecordingCoreAudioHAL: CoreAudioHAL, @unchecked Sendable {
 
     func startIO(on deviceID: AudioObjectID) throws {
         try record(.startIO)
+        if runtimeFailureDuringStart { emitRuntimeFailure() }
     }
 
     func stopIO(on deviceID: AudioObjectID) throws {

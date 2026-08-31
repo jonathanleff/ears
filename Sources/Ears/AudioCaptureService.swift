@@ -49,6 +49,7 @@ enum AudioCaptureError: LocalizedError {
 final class AudioCaptureService: @unchecked Sendable {
     typealias ChunkHandler = @Sendable (AudioChunk) -> Void
     typealias CaptureEventHandler = @Sendable (AudioCaptureDiagnosticEvent) -> Void
+    typealias SystemCaptureFactory = @Sendable () -> CoreAudioSystemCapture
 
     private static let maxRestartAttempts: Int = 2
     private static let callbackWatchdogInterval: TimeInterval = 0.5
@@ -63,6 +64,7 @@ final class AudioCaptureService: @unchecked Sendable {
         return queue
     }()
     private let diagnosticsQueue = DispatchQueue(label: "com.ears.capture.diagnostics", qos: .utility)
+    private let systemCaptureFactory: SystemCaptureFactory
     private let lock = NSLock()
     private var systemCapture: CoreAudioSystemCapture?
     private var microphoneEngine: AVAudioEngine?
@@ -90,6 +92,14 @@ final class AudioCaptureService: @unchecked Sendable {
     private var watchdogWarningObserved = false
     private var lastMicrophoneCallbackAt = Date()
 
+    init(
+        systemCapture: CoreAudioSystemCapture? = nil,
+        systemCaptureFactory: @escaping SystemCaptureFactory = { CoreAudioSystemCapture() }
+    ) {
+        self.systemCapture = systemCapture
+        self.systemCaptureFactory = systemCaptureFactory
+    }
+
     func start(
         microphoneURL: URL,
         systemURL: URL,
@@ -97,7 +107,8 @@ final class AudioCaptureService: @unchecked Sendable {
         failureHandler: @escaping @Sendable (String) -> Void,
         eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void = { _ in }
     ) async throws {
-        let systemCapture = CoreAudioSystemCapture()
+        try finishPendingSystemCaptureCleanup()
+        let systemCapture = systemCaptureFactory()
         lock.withLock {
             isStopping = false
             isRestarting = false
@@ -181,6 +192,22 @@ final class AudioCaptureService: @unchecked Sendable {
             }
             clearCaptureState(preservingSystemCapture: systemCleanupFailed)
             throw error
+        }
+    }
+
+    private func finishPendingSystemCaptureCleanup() throws {
+        let pendingCapture = try lock.withLock { () throws -> CoreAudioSystemCapture? in
+            guard !hasStreamStarted else {
+                throw AudioCaptureError.systemAudioCaptureFailed(
+                    "System audio capture is already running."
+                )
+            }
+            return systemCapture
+        }
+        guard let pendingCapture else { return }
+        try pendingCapture.stop()
+        lock.withLock {
+            if systemCapture === pendingCapture { systemCapture = nil }
         }
     }
 
