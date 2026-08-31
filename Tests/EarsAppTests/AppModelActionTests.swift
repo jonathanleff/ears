@@ -1,4 +1,5 @@
 import AppKit
+import EarsCore
 import Testing
 @testable import Ears
 
@@ -12,4 +13,175 @@ import Testing
 
     #expect(model.isTranscriptActionInProgress)
     #expect(!model.canExport)
+}
+
+@Test func nextCallContextSnapshotPolicyCoversEmptyOneSessionAndTemplates() throws {
+    let empty = AppModel.appliedCallContext(
+        oneSessionContext: CallContext(),
+        selectedTemplate: nil
+    )
+    #expect(empty == nil)
+
+    let oneSession = CallContext(participantNames: [" Ada "])
+    let appliedOneSession = try #require(AppModel.appliedCallContext(
+        oneSessionContext: oneSession,
+        selectedTemplate: nil,
+        appliedAt: Date(timeIntervalSince1970: 10)
+    ))
+    #expect(appliedOneSession.context.participantNames == ["Ada"])
+    #expect(appliedOneSession.source.kind == .oneSession)
+    #expect(AppModel.shouldClearOneSessionContextAfterStart(
+        succeeded: true,
+        appliedContext: appliedOneSession,
+        currentRevision: 4,
+        capturedRevision: 4
+    ))
+    #expect(!AppModel.shouldClearOneSessionContextAfterStart(
+        succeeded: false,
+        appliedContext: appliedOneSession,
+        currentRevision: 4,
+        capturedRevision: 4
+    ))
+
+    #expect(!AppModel.shouldClearOneSessionContextAfterStart(
+        succeeded: true,
+        appliedContext: appliedOneSession,
+        currentRevision: 5,
+        capturedRevision: 4
+    ))
+
+    let template = CallContextTemplate(
+        name: "Interview",
+        context: CallContext(vocabulary: ["XCODA"])
+    )
+    let appliedTemplate = try #require(AppModel.appliedCallContext(
+        oneSessionContext: oneSession,
+        selectedTemplate: template
+    ))
+    #expect(appliedTemplate.source.kind == .savedTemplate)
+    #expect(appliedTemplate.source.templateID == template.id)
+    #expect(!AppModel.shouldClearOneSessionContextAfterStart(
+        succeeded: true,
+        appliedContext: appliedTemplate,
+        currentRevision: 4,
+        capturedRevision: 4
+    ))
+}
+
+@Test func contextEditorProtectsDirtyFieldsBeforeReplacingThem() {
+    #expect(CallContextEditorTransitionPolicy.requiresDiscardConfirmation(
+        isDirty: true,
+        selectionChanged: true
+    ))
+    #expect(!CallContextEditorTransitionPolicy.requiresDiscardConfirmation(
+        isDirty: false,
+        selectionChanged: true
+    ))
+    #expect(!CallContextEditorTransitionPolicy.requiresDiscardConfirmation(
+        isDirty: true,
+        selectionChanged: false
+    ))
+}
+
+@MainActor
+@Test func presentingContextEditorBlocksExternalRecordingStarts() {
+    let model = AppModel(automaticallyBootstrap: false)
+    #expect(model.canStart)
+
+    model.setContextEditorPresented(true)
+    #expect(!model.canStart)
+    model.startRecording()
+    #expect(model.state == .idle)
+    #expect(model.statusMessage.contains("Apply or cancel call context edits"))
+
+    model.setContextEditorPresented(false)
+    #expect(model.canStart)
+}
+
+@MainActor
+@Test func appModelRecordingStartContextLifecycleClearsOnlyTheReservedDraft() throws {
+    let model = AppModel(automaticallyBootstrap: false)
+    let draft = CallContext(participantNames: ["Ada"])
+    model.applyOneSessionContext(draft)
+
+    let successful = model.reserveCallContextForStart(
+        appliedAt: Date(timeIntervalSince1970: 10)
+    )
+    #expect(successful.appliedContext?.context == draft.normalized)
+    #expect(successful.appliedContext?.source.kind == .oneSession)
+    model.completeCallContextStart(successful, succeeded: true)
+    #expect(model.oneSessionCallContext.isEmpty)
+
+    model.applyOneSessionContext(draft)
+    let failed = model.reserveCallContextForStart()
+    model.completeCallContextStart(failed, succeeded: false)
+    #expect(model.oneSessionCallContext == draft.normalized)
+
+    let preparing = model.reserveCallContextForStart()
+    model.applyOneSessionContext(draft)
+    model.completeCallContextStart(preparing, succeeded: true)
+    #expect(model.oneSessionCallContext == draft.normalized)
+}
+
+@MainActor
+@Test func selectingAndDeletingATemplateCannotReactivateADormantDraft() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let model = AppModel(
+        contextTemplateStore: CallContextTemplateStore(baseURL: root),
+        automaticallyBootstrap: false
+    )
+    model.applyOneSessionContext(CallContext(participantNames: ["Private Person"]))
+
+    let saveOperation = try model.saveContextTemplate(
+        id: nil,
+        name: "Interview",
+        context: CallContext(vocabulary: ["XCODA"])
+    )
+    #expect(model.isContextMutationInProgress)
+    #expect(!model.canStart)
+    model.startRecording()
+    #expect(model.state == .idle)
+    #expect(model.statusMessage.contains("Finish saving call context"))
+    let template = try await saveOperation.value
+    #expect(!model.isContextMutationInProgress)
+    #expect(model.oneSessionCallContext.isEmpty)
+    #expect(model.selectedContextTemplateID == template.id)
+    #expect(model.reserveCallContextForStart().appliedContext?.source.kind == .savedTemplate)
+
+    let deleteOperation = try model.deleteContextTemplate(id: template.id)
+    #expect(model.isContextMutationInProgress)
+    #expect(!model.canStart)
+    try await deleteOperation.value
+    #expect(!model.isContextMutationInProgress)
+    #expect(model.selectedContextTemplateID == nil)
+    #expect(model.oneSessionCallContext.isEmpty)
+    #expect(model.reserveCallContextForStart().appliedContext == nil)
+}
+
+@MainActor
+@Test func malformedOptionalTemplatesDoNotEscapeBootstrapLoading() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = CallContextTemplateStore(baseURL: root)
+    try FileManager.default.createDirectory(at: await store.directoryURL, withIntermediateDirectories: true)
+    try Data("not valid JSON".utf8).write(to: await store.templatesURL)
+    let model = AppModel(contextTemplateStore: store, automaticallyBootstrap: false)
+
+    let warning = await model.loadContextTemplatesForBootstrap()
+    #expect(model.contextTemplates.isEmpty)
+    #expect(warning?.contains("templates were unreadable and reset") == true)
+    #expect(!FileManager.default.fileExists(atPath: await store.templatesURL.path))
+    let quarantined = try FileManager.default.contentsOfDirectory(
+        at: await store.directoryURL,
+        includingPropertiesForKeys: nil
+    ).filter { $0.lastPathComponent.hasPrefix("templates-unreadable-") }
+    #expect(quarantined.count == 1)
+    #expect(try String(contentsOf: quarantined[0], encoding: .utf8) == "not valid JSON")
+
+    _ = try await store.save(CallContextTemplate(
+        name: "Recovered",
+        context: CallContext(participantNames: ["Ada"])
+    ))
+    #expect(try await store.loadTemplates().map(\.name) == ["Recovered"])
 }
