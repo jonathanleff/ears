@@ -73,6 +73,7 @@ final class AppModel: ObservableObject {
     private var actionFeedbackTask: Task<Void, Never>?
     private var audioURLs: (microphone: URL, system: URL)?
     private var activeRecovery: RecoveryRecord?
+    private var captureDiagnosticEvents: [AudioCaptureDiagnosticEvent] = []
     private var experimentalDiarizationReadyForSession = false
     private let transcriptExporter: any TranscriptExporting = DefaultTranscriptExporter()
     private let sessionSearcher: any SessionSearching = LocalSessionSearcher()
@@ -324,12 +325,15 @@ final class AppModel: ObservableObject {
                     systemAudioPath: urls.system.path,
                     audioActivityState: .empty
                 )
+                captureDiagnosticEvents = []
                 activeRecovery = recovery
                 try await store.writeRecovery(recovery)
                 try await capture.start(microphoneURL: urls.microphone, systemURL: urls.system) { [weak self] chunk in
                     Task { await self?.ingest(chunk) }
                 } failureHandler: { [weak self] message in
                     Task { @MainActor in await self?.handleCaptureFailure(message) }
+                } eventHandler: { [weak self] event in
+                    Task { @MainActor in await self?.handleCaptureEvent(event) }
                 }
                 state = .recording
                 statusMessage = experimentalPreparationWarning
@@ -421,9 +425,14 @@ final class AppModel: ObservableObject {
                     authoritativeLatency,
                     rtf
                 ))
+                let captureDiagnosticsWarning = await persistCaptureDiagnosticsIfEnabled(for: session.id)
+                let microphoneIncompleteWarning = activeRecovery?.isMicrophoneCaptureComplete == false
+                    ? "Microphone capture was interrupted and may be incomplete."
+                    : nil
                 try await store.completeRecovery(
                     for: session.id,
-                    retainingSystemAudio: finalization.warning != nil || diarizationDebugAudioEnabled
+                    retainingSystemAudio: finalization.warning != nil || diarizationDebugAudioEnabled,
+                    preserveMicrophoneAudio: activeRecovery?.isMicrophoneCaptureComplete == false
                 )
                 activeRecovery = nil
                 currentSession = session
@@ -436,6 +445,8 @@ final class AppModel: ObservableObject {
                     finalization.warning,
                     diarization.warning,
                     diagnosticsWarning,
+                    captureDiagnosticsWarning,
+                    microphoneIncompleteWarning,
                     diarizationDiagnosticsWarning,
                     finalizationMetrics
                 ]
@@ -748,6 +759,7 @@ final class AppModel: ObservableObject {
         recoveryOperations = operations
         state = .finalizing
         statusMessage = "Recovering interrupted transcript…"
+        captureDiagnosticEvents = []
         Task {
             defer {
                 var operations = recoveryOperations
@@ -759,7 +771,8 @@ final class AppModel: ObservableObject {
                     try await store.save(existing)
                     try await store.completeRecovery(
                         for: record.session.id,
-                        retainingSystemAudio: diarizationDebugAudioEnabled
+                        retainingSystemAudio: diarizationDebugAudioEnabled,
+                        preserveMicrophoneAudio: !record.isMicrophoneCaptureComplete
                     )
                     try await refreshLibrary()
                     state = .ready
@@ -818,9 +831,14 @@ final class AppModel: ObservableObject {
                     diarization,
                     for: session.id
                 )
+                let captureDiagnosticsWarning = await persistCaptureDiagnosticsIfEnabled(for: session.id)
+                let microphoneIncompleteWarning = !record.isMicrophoneCaptureComplete
+                    ? "Microphone capture was incomplete."
+                    : nil
                 try await store.completeRecovery(
                     for: session.id,
-                    retainingSystemAudio: diarizationDebugAudioEnabled
+                    retainingSystemAudio: diarizationDebugAudioEnabled,
+                    preserveMicrophoneAudio: !record.isMicrophoneCaptureComplete
                 )
                 currentSession = session
                 visibleSegments = segments
@@ -832,6 +850,8 @@ final class AppModel: ObservableObject {
                     experimentalPreparationWarning,
                     diarization.warning,
                     diagnosticsWarning,
+                    captureDiagnosticsWarning,
+                    microphoneIncompleteWarning,
                     diarizationDiagnosticsWarning,
                 ]
                     .compactMap { $0 }
@@ -975,6 +995,17 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func persistCaptureDiagnosticsIfEnabled(for sessionID: UUID) async -> String? {
+        guard diagnosticsEnabled else { return nil }
+        guard !captureDiagnosticEvents.isEmpty else { return nil }
+        do {
+            try await store.saveCaptureDiagnostics(captureDiagnosticEvents, for: sessionID)
+            return nil
+        } catch {
+            return "Transcript saved, but capture diagnostics could not be written: \(error.localizedDescription)"
+        }
+    }
+
     private func persistDiarizationDiagnosticsIfEnabled(
         _ finalization: DiarizationFinalization,
         for sessionID: UUID
@@ -1017,6 +1048,7 @@ final class AppModel: ObservableObject {
     }
 
     private func handleCaptureFailure(_ message: String) async {
+        guard state == .recording else { return }
         state = .failed(message)
         statusMessage = "Capture stopped; recovery audio was retained"
         stopTimer()
@@ -1025,12 +1057,52 @@ final class AppModel: ObservableObject {
         } catch {
             statusMessage = "Capture failed and could not stop cleanly: \(error.localizedDescription)"
         }
+        if let activeRecovery {
+            if let captureDiagnosticsWarning = await persistCaptureDiagnosticsIfEnabled(for: activeRecovery.session.id) {
+                statusMessage = "\(statusMessage) \(captureDiagnosticsWarning)"
+            }
+        }
         await persistRecoveryFailure(message)
+    }
+
+    private func handleCaptureEvent(_ event: AudioCaptureDiagnosticEvent) async {
+        captureDiagnosticEvents.append(event)
+        guard state == .recording else { return }
+        switch event.severity {
+        case .warning:
+            let warning = "Capture warning: \(event.details)"
+            statusMessage = warning
+            switch event.kind {
+            case .engineConfigurationChanged, .microphoneRouteChanged, .callbackStarvation, .timestampDiscontinuity, .restartAttempt:
+                guard var recovery = activeRecovery else { return }
+                recovery.markMicrophoneCaptureIncomplete(nil)
+                activeRecovery = recovery
+                do {
+                    try await store.writeRecovery(recovery)
+                } catch {
+                    statusMessage = "Capture warning was detected, but recovery metadata could not be saved."
+                }
+            case .engineStopped, .identitySnapshot, .restartSucceeded, .restartFailed, .unknown:
+                break
+            }
+        case .error:
+            switch event.kind {
+            case .restartFailed:
+                await handleCaptureFailure(event.details)
+            default:
+                statusMessage = "Capture error: \(event.details)"
+            }
+        case .info:
+            break
+        @unknown default:
+            break
+        }
     }
 
     private func persistRecoveryFailure(_ message: String) async {
         guard var recovery = activeRecovery else { return }
         recovery.updatedAt = Date()
+        recovery.markMicrophoneCaptureIncomplete(message)
         recovery.failureReason = message
         activeRecovery = recovery
         do {

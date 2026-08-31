@@ -96,6 +96,19 @@ public actor SessionStore {
         try atomicWrite(diagnostics, to: diagnosticsURL(for: id))
     }
 
+    public func saveCaptureDiagnostics(_ diagnostics: [AudioCaptureDiagnosticEvent], for id: UUID) throws {
+        try prepareDirectories()
+        try atomicWrite(diagnostics, to: captureDiagnosticsURL(for: id))
+    }
+
+    public func captureDiagnostics(for id: UUID) throws -> [AudioCaptureDiagnosticEvent]? {
+        let url = captureDiagnosticsURL(for: id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return try decoder.decode([AudioCaptureDiagnosticEvent].self, from: Data(contentsOf: url))
+    }
+
     public func diagnostics(for id: UUID) throws -> [SegmentDiagnostics]? {
         let url = diagnosticsURL(for: id)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
@@ -193,6 +206,7 @@ public actor SessionStore {
                 $0.pathExtension == "json"
                     && !$0.lastPathComponent.hasSuffix(".diagnostics.json")
                     && !$0.lastPathComponent.hasSuffix(".diarization.json")
+                    && !$0.lastPathComponent.hasSuffix(".capture-diagnostics.json")
             }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
@@ -224,7 +238,8 @@ public actor SessionStore {
                     try save(completedSession)
                     try completeRecovery(
                         for: record.session.id,
-                        retainingSystemAudio: retainingSystemAudioForCompletedSessions
+                        retainingSystemAudio: retainingSystemAudioForCompletedSessions,
+                        preserveMicrophoneAudio: !record.isMicrophoneCaptureComplete
                     )
                     continue
                 }
@@ -250,27 +265,47 @@ public actor SessionStore {
         }
     }
 
-    public func completeRecovery(for id: UUID, retainingSystemAudio: Bool) throws {
-        guard retainingSystemAudio else {
+    public func completeRecovery(
+        for id: UUID,
+        retainingSystemAudio: Bool,
+        preserveMicrophoneAudio: Bool = false
+    ) throws {
+        guard retainingSystemAudio || preserveMicrophoneAudio else {
             try removeRecovery(for: id)
             return
         }
         try prepareDirectories()
         let directory = recoveryURL.appendingPathComponent(id.uuidString, isDirectory: true)
+        let microphoneAudioURL = directory.appendingPathComponent("microphone.caf")
         let systemAudioURL = directory.appendingPathComponent("system.caf")
+        let retainedMicrophoneURL = retainedMicrophoneAudioURL(for: id)
         let destination = retainedSystemAudioURL(for: id)
         let staleStagingURLs = try diarizationStagingURLs(for: id)
         if FileManager.default.fileExists(atPath: systemAudioURL.path) {
-            try removeIfPresent(destination)
-            try FileManager.default.moveItem(at: systemAudioURL, to: destination)
-        } else if !FileManager.default.fileExists(atPath: destination.path),
+            if retainingSystemAudio {
+                try removeIfPresent(destination)
+                try FileManager.default.moveItem(at: systemAudioURL, to: destination)
+            } else {
+                try removeIfPresent(systemAudioURL)
+            }
+        } else if retainingSystemAudio && !FileManager.default.fileExists(atPath: destination.path),
                   let interruptedTransfer = staleStagingURLs.first {
             try FileManager.default.moveItem(at: interruptedTransfer, to: destination)
+        }
+        if FileManager.default.fileExists(atPath: microphoneAudioURL.path) {
+            if preserveMicrophoneAudio {
+                try removeIfPresent(retainedMicrophoneURL)
+                try FileManager.default.moveItem(at: microphoneAudioURL, to: retainedMicrophoneURL)
+            } else {
+                try removeIfPresent(microphoneAudioURL)
+            }
         }
         for staleURL in staleStagingURLs {
             try removeIfPresent(staleURL)
         }
-        try removeRecovery(for: id)
+        if FileManager.default.fileExists(atPath: directory.path) {
+            try removeIfPresent(directory)
+        }
     }
 
     public func deleteSessions(ids: Set<UUID>) throws {
@@ -280,7 +315,9 @@ public actor SessionStore {
             try removeIfPresent(sessionsURL.appendingPathComponent("\(stem).txt"))
             try removeIfPresent(diagnosticsURL(for: id))
             try removeIfPresent(diarizationDiagnosticsURL(for: id))
+            try removeIfPresent(captureDiagnosticsURL(for: id))
             try removeIfPresent(retainedSystemAudioURL(for: id))
+            try removeIfPresent(retainedMicrophoneAudioURL(for: id))
             for staleURL in try diarizationStagingURLs(for: id) {
                 try removeIfPresent(staleURL)
             }
@@ -290,6 +327,8 @@ public actor SessionStore {
     public func deleteRecoveries(ids: Set<UUID>) throws {
         for id in ids {
             try removeRecovery(for: id)
+            try removeIfPresent(captureDiagnosticsURL(for: id))
+            try removeIfPresent(retainedMicrophoneAudioURL(for: id))
         }
     }
 
@@ -310,13 +349,16 @@ public actor SessionStore {
             options: [.skipsHiddenFiles]
         )
         for directory in directories {
-            if let id = UUID(uuidString: directory.lastPathComponent), excludedIDs.contains(id) { continue }
+            guard let id = UUID(uuidString: directory.lastPathComponent) else { continue }
+            if excludedIDs.contains(id) { continue }
             let manifest = directory.appendingPathComponent("recovery.json")
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .secondsSince1970
             let recordDate = (try? decoder.decode(RecoveryRecord.self, from: Data(contentsOf: manifest)))?.updatedAt
             let values = try directory.resourceValues(forKeys: [.contentModificationDateKey])
             if let modified = recordDate ?? values.contentModificationDate, now.timeIntervalSince(modified) > maxAge {
+                try removeIfPresent(captureDiagnosticsURL(for: id))
+                try removeIfPresent(retainedMicrophoneAudioURL(for: id))
                 try FileManager.default.removeItem(at: directory)
             }
         }
@@ -331,8 +373,16 @@ public actor SessionStore {
         sessionsURL.appendingPathComponent("\(id.uuidString).diagnostics.json")
     }
 
+    private func captureDiagnosticsURL(for id: UUID) -> URL {
+        sessionsURL.appendingPathComponent("\(id.uuidString).capture-diagnostics.json")
+    }
+
     private func diarizationDiagnosticsURL(for id: UUID) -> URL {
         sessionsURL.appendingPathComponent("\(id.uuidString).diarization.json")
+    }
+
+    public func retainedMicrophoneAudioURL(for id: UUID) -> URL {
+        sessionsURL.appendingPathComponent("\(id.uuidString).microphone.caf")
     }
 
     private func diarizationStagingURLs(for id: UUID) throws -> [URL] {
