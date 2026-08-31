@@ -72,10 +72,10 @@ public struct CallContext: Codable, Hashable, Sendable {
     }
 
     public static func entries(from text: String) -> [String] {
-        bounded(text, maximumUnicodeScalarCount: maximumListTextUnicodeScalarCount)
+        let entries = bounded(text, maximumUnicodeScalarCount: maximumListTextUnicodeScalarCount)
             .split(whereSeparator: { $0 == "\n" || $0 == "," })
-            .prefix(maximumEntryCount)
             .map { bounded(String($0), maximumUnicodeScalarCount: maximumEntryUnicodeScalarCount) }
+        return normalizedEntries(entries)
     }
 
     private static func normalizedEntries(_ entries: [String]) -> [String] {

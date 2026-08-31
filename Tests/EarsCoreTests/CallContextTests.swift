@@ -21,8 +21,15 @@ import Testing
 
 @Test func callContextEntryTextParsesEachVisualLineAsASeparateEntry() {
     #expect(CallContext.entries(from: "Jake\nSam\nPriya") == ["Jake", "Sam", "Priya"])
-    #expect(CallContext.entries(from: "Jake, Sam\nPriya") == ["Jake", " Sam", "Priya"])
+    #expect(CallContext.entries(from: "Jake, Sam\nPriya") == ["Jake", "Sam", "Priya"])
     #expect(CallContext.entries(from: "\n\n") == [])
+}
+
+@Test func callContextEntryCapAppliesAfterBlankAndDuplicateRemoval() {
+    let duplicates = Array(repeating: "Ada", count: CallContext.maximumEntryCount)
+    let text = (duplicates + ["", "Grace"]).joined(separator: "\n")
+
+    #expect(CallContext.entries(from: text) == ["Ada", "Grace"])
 }
 
 @Test func callContextBoundsEntryCountsAndLengthsBeforePersistenceOrPrompting() throws {
