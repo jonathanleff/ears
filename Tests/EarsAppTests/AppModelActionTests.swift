@@ -57,3 +57,17 @@ import Testing
         appliedContext: appliedTemplate
     ) == oneSession)
 }
+
+@MainActor
+@Test func malformedOptionalTemplatesDoNotEscapeBootstrapLoading() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = CallContextTemplateStore(baseURL: root)
+    try FileManager.default.createDirectory(at: await store.directoryURL, withIntermediateDirectories: true)
+    try Data("not valid JSON".utf8).write(to: await store.templatesURL)
+    let model = AppModel(contextTemplateStore: store, automaticallyBootstrap: false)
+
+    let warning = await model.loadContextTemplatesForBootstrap()
+    #expect(model.contextTemplates.isEmpty)
+    #expect(warning?.contains("templates could not be loaded") == true)
+}

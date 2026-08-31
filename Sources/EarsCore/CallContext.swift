@@ -2,6 +2,10 @@ import Foundation
 
 public struct CallContext: Codable, Hashable, Sendable {
     public static let currentSchemaVersion = 1
+    public static let maximumEntryCount = 128
+    public static let maximumEntryCharacterCount = 128
+    public static let maximumStructuredTextCharacterCount = 8_000
+    public static let maximumListTextCharacterCount = 65_536
 
     public private(set) var schemaVersion: Int
     public var participantNames: [String]
@@ -29,9 +33,9 @@ public struct CallContext: Codable, Hashable, Sendable {
         CallContext(
             participantNames: Self.normalizedEntries(participantNames),
             vocabulary: Self.normalizedEntries(vocabulary),
-            meetingPurpose: meetingPurpose.trimmingCharacters(in: .whitespacesAndNewlines),
-            desiredOutcomes: desiredOutcomes.trimmingCharacters(in: .whitespacesAndNewlines),
-            instructions: instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            meetingPurpose: Self.normalizedStructuredText(meetingPurpose),
+            desiredOutcomes: Self.normalizedStructuredText(desiredOutcomes),
+            instructions: Self.normalizedStructuredText(instructions)
         )
     }
 
@@ -68,18 +72,32 @@ public struct CallContext: Codable, Hashable, Sendable {
     }
 
     public static func entries(from text: String) -> [String] {
-        text.split(whereSeparator: { $0 == "\n" || $0 == "," }).map(String.init)
+        String(text.prefix(maximumListTextCharacterCount))
+            .split(whereSeparator: { $0 == "\n" || $0 == "," })
+            .prefix(maximumEntryCount)
+            .map { String($0.prefix(maximumEntryCharacterCount)) }
     }
 
     private static func normalizedEntries(_ entries: [String]) -> [String] {
         var seen: Set<String> = []
-        return entries.compactMap { entry in
+        var normalized: [String] = []
+        for entry in entries {
+            guard normalized.count < maximumEntryCount else { break }
             let cleaned = entry.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { return nil }
-            let key = cleaned.lowercased()
-            guard seen.insert(key).inserted else { return nil }
-            return cleaned
+            guard !cleaned.isEmpty else { continue }
+            let bounded = String(cleaned.prefix(maximumEntryCharacterCount))
+            let key = bounded.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            normalized.append(bounded)
         }
+        return normalized
+    }
+
+    private static func normalizedStructuredText(_ text: String) -> String {
+        String(
+            text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(maximumStructuredTextCharacterCount)
+        )
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -93,12 +111,26 @@ public struct CallContext: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
-        participantNames = try container.decodeIfPresent([String].self, forKey: .participantNames) ?? []
-        vocabulary = try container.decodeIfPresent([String].self, forKey: .vocabulary) ?? []
-        meetingPurpose = try container.decodeIfPresent(String.self, forKey: .meetingPurpose) ?? ""
-        desiredOutcomes = try container.decodeIfPresent(String.self, forKey: .desiredOutcomes) ?? ""
-        instructions = try container.decodeIfPresent(String.self, forKey: .instructions) ?? ""
+        let decodedVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self = CallContext(
+            participantNames: try container.decodeIfPresent([String].self, forKey: .participantNames) ?? [],
+            vocabulary: try container.decodeIfPresent([String].self, forKey: .vocabulary) ?? [],
+            meetingPurpose: try container.decodeIfPresent(String.self, forKey: .meetingPurpose) ?? "",
+            desiredOutcomes: try container.decodeIfPresent(String.self, forKey: .desiredOutcomes) ?? "",
+            instructions: try container.decodeIfPresent(String.self, forKey: .instructions) ?? ""
+        ).normalized
+        schemaVersion = decodedVersion
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        let value = normalized
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(value.participantNames, forKey: .participantNames)
+        try container.encode(value.vocabulary, forKey: .vocabulary)
+        try container.encode(value.meetingPurpose, forKey: .meetingPurpose)
+        try container.encode(value.desiredOutcomes, forKey: .desiredOutcomes)
+        try container.encode(value.instructions, forKey: .instructions)
     }
 }
 

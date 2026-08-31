@@ -52,7 +52,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var oneSessionCallContext = CallContext()
 
     let store = SessionStore()
-    let contextTemplateStore = CallContextTemplateStore()
+    private let contextTemplateStore: CallContextTemplateStore
     let tracker = FrontmostApplicationTracker()
     let googleAccount = GoogleAccountService()
     private let capture = AudioCaptureService()
@@ -236,23 +236,40 @@ final class AppModel: ObservableObject {
         }
     }
 
-    init() {
+    init(
+        contextTemplateStore: CallContextTemplateStore = CallContextTemplateStore(),
+        automaticallyBootstrap: Bool = true
+    ) {
+        self.contextTemplateStore = contextTemplateStore
         modelRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Ears/Models", isDirectory: true)
         transcriber = LocalTranscriptionService(modelDirectory: modelRoot)
         selectedContextTemplateID = UserDefaults.standard.string(forKey: "EarsSelectedCallContextTemplateID")
             .flatMap(UUID.init(uuidString:))
         hotkey.register { [weak self] in self?.toggleRecording() }
-        Task { await bootstrap() }
+        if automaticallyBootstrap {
+            Task { await bootstrap() }
+        }
+    }
+
+    func loadContextTemplatesForBootstrap() async -> String? {
+        do {
+            contextTemplates = try await contextTemplateStore.loadTemplates()
+            if selectedContextTemplateID != nil && selectedContextTemplate == nil {
+                setSelectedContextTemplate(nil)
+            }
+            return nil
+        } catch {
+            contextTemplates = []
+            setSelectedContextTemplate(nil)
+            return "Saved call context templates could not be loaded. Recording remains available."
+        }
     }
 
     func bootstrap() async {
         do {
             try await refreshLibrary()
-            contextTemplates = try await contextTemplateStore.loadTemplates()
-            if selectedContextTemplateID != nil && selectedContextTemplate == nil {
-                setSelectedContextTemplate(nil)
-            }
+            let contextWarning = await loadContextTemplatesForBootstrap()
             experimentalSortformerModelInstalled = ExperimentalSortformerDiarizationBackend.hasInstalledModels(
                 in: modelRoot.appendingPathComponent("SortformerAB", isDirectory: true)
             )
@@ -261,7 +278,7 @@ final class AppModel: ObservableObject {
                UserDefaults.standard.bool(forKey: "EarsDiarizationModelInstalled"),
                LocalDiarizationService.modelsAreInstalled(in: modelRoot) {
                 modelFolder = URL(fileURLWithPath: path)
-                statusMessage = "Local model installed"
+                statusMessage = contextWarning ?? "Local model installed"
             } else {
                 state = .modelUnavailable("Download and verify the local model to begin.")
             }

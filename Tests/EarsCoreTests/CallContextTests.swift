@@ -25,6 +25,39 @@ import Testing
     #expect(CallContext.entries(from: "\n\n") == [])
 }
 
+@Test func callContextBoundsEntryCountsAndLengthsBeforePersistenceOrPrompting() throws {
+    let oversizedEntry = String(repeating: "x", count: CallContext.maximumEntryCharacterCount * 2)
+    let entries = Array(
+        repeating: oversizedEntry,
+        count: CallContext.maximumEntryCount + 20
+    )
+    let oversizedText = entries.enumerated().map { "\($0.offset)-\($0.element)" }.joined(separator: "\n")
+    let rawContext = CallContext(
+        participantNames: entries.enumerated().map { "\($0.offset)-\($0.element)" },
+        vocabulary: entries.enumerated().map { "term-\($0.offset)-\($0.element)" },
+        meetingPurpose: String(repeating: "p", count: CallContext.maximumStructuredTextCharacterCount + 500),
+        desiredOutcomes: String(repeating: "o", count: CallContext.maximumStructuredTextCharacterCount + 500),
+        instructions: String(repeating: "i", count: CallContext.maximumStructuredTextCharacterCount + 500)
+    )
+    let context = rawContext.normalized
+    let persistedContext = try JSONDecoder().decode(
+        CallContext.self,
+        from: JSONEncoder().encode(rawContext)
+    )
+
+    let parsedEntries = CallContext.entries(from: oversizedText)
+    #expect(parsedEntries.count == CallContext.maximumEntryCount)
+    #expect(parsedEntries.allSatisfy { $0.count <= CallContext.maximumEntryCharacterCount })
+    #expect(context.participantNames.count == CallContext.maximumEntryCount)
+    #expect(context.vocabulary.count == CallContext.maximumEntryCount)
+    #expect(context.participantNames.allSatisfy { $0.count <= CallContext.maximumEntryCharacterCount })
+    #expect(context.vocabulary.allSatisfy { $0.count <= CallContext.maximumEntryCharacterCount })
+    #expect(context.meetingPurpose.count == CallContext.maximumStructuredTextCharacterCount)
+    #expect(context.desiredOutcomes.count == CallContext.maximumStructuredTextCharacterCount)
+    #expect(context.instructions.count == CallContext.maximumStructuredTextCharacterCount)
+    #expect(persistedContext == context)
+}
+
 @Test func appliedContextRoundTripsAndLegacySessionsDecodeWithoutIt() throws {
     let templateID = UUID()
     let applied = AppliedCallContext(
