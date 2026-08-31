@@ -14,7 +14,7 @@ Ears is a private, local-first macOS call transcription app. It captures system 
 2. Select it: `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`.
 3. From this directory, run `./Scripts/build-app.sh`.
 4. Open `dist/Ears.app`.
-5. In Settings, download the local model and grant Microphone, Screen & System Audio Recording, and Accessibility permissions.
+5. In Settings, download the local model and grant Microphone, System Audio Recording, and Accessibility permissions.
 
 The model download is the only required network-backed operation for recording. Local exports remain offline. Google Docs transmits transcript content only after explicit selection and Google consent.
 

@@ -235,7 +235,7 @@ final class AppModel: ObservableObject {
                 UserDefaults.standard.set(folder.path, forKey: "EarsModelFolder")
                 UserDefaults.standard.set(true, forKey: "EarsDiarizationModelInstalled")
                 modelProgress = nil
-                state = .permissionRequired("Grant Microphone, Screen & System Audio Recording, and Accessibility permissions.")
+                state = .permissionRequired("Grant Microphone, System Audio Recording, and Accessibility permissions.")
                 statusMessage = "Local model verified"
             } catch {
                 modelProgress = nil
@@ -268,7 +268,7 @@ final class AppModel: ObservableObject {
         Task {
             _ = await PermissionManager.requestMicrophonePermission()
             _ = PermissionManager.requestAccessibilityPermission()
-            PermissionManager.openScreenRecordingSettings()
+            PermissionManager.openSystemAudioRecordingSettings()
         }
     }
 
@@ -282,7 +282,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard PermissionManager.hasMicrophonePermission else {
-            state = .permissionRequired("Microphone permission is required. Screen & System Audio Recording permission is also required by macOS.")
+            state = .permissionRequired("Microphone permission is required. System Audio Recording permission is also required by macOS.")
             requestPermissions()
             return
         }
@@ -994,6 +994,10 @@ final class AppModel: ObservableObject {
     }
 
     private func permissionOrFailure(_ error: Error) -> AppSessionState {
+        if let captureError = error as? AudioCaptureError,
+           case .systemAudioPermissionDenied = captureError {
+            return .permissionRequired(captureError.localizedDescription)
+        }
         let message = error.localizedDescription
         if message.localizedCaseInsensitiveContains("permission") || message.localizedCaseInsensitiveContains("declined") {
             return .permissionRequired(message)

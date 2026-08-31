@@ -779,7 +779,7 @@ private struct SettingsView: View {
                 LabeledContent("Microphone", value: PermissionManager.hasMicrophonePermission ? "Granted" : "Required")
                 LabeledContent("Accessibility", value: PermissionManager.hasAccessibilityPermission ? "Granted" : "Required")
                 Button("Request Required Permissions") { model.requestPermissions() }
-                Text("Screen & System Audio Recording permission is checked by macOS when capture starts.")
+                Text("System Audio Recording permission is checked by macOS when capture starts.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Experimental speaker diarization") {
