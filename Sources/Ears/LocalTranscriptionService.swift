@@ -21,6 +21,30 @@ public struct TranscriptionFinalization: Sendable {
     }
 }
 
+struct TranscriptionPromptState {
+    private(set) var tokensBySource: [AudioSource: [Int]] = [:]
+
+    mutating func reset(
+        context: CallContext?,
+        tokenize: (AudioSource, String) -> (tokens: [Int], specialTokenBegin: Int)?
+    ) {
+        tokensBySource.removeAll()
+        guard let prompt = context?.transcriptionPrompt else { return }
+        for source in AudioSource.allCases {
+            guard let encoded = tokenize(source, prompt) else { continue }
+            let filtered = LocalTranscriptionService.filteredPromptTokens(
+                encoded.tokens,
+                specialTokenBegin: encoded.specialTokenBegin
+            )
+            if !filtered.isEmpty { tokensBySource[source] = filtered }
+        }
+    }
+
+    func decodingOptions(for source: AudioSource) -> DecodingOptions {
+        LocalTranscriptionService.decodingOptions(promptTokens: tokensBySource[source])
+    }
+}
+
 actor LocalTranscriptionService {
     static let modelName = "large-v3-v20240930_626MB"
     static let sampleRate = 16_000
@@ -46,7 +70,7 @@ actor LocalTranscriptionService {
     private var diagnosticRecords: [SegmentDiagnostics] = []
     private let modelDirectory: URL
     private var loadedFolder: URL?
-    private var promptTokens: [AudioSource: [Int]] = [:]
+    private var promptState = TranscriptionPromptState()
 
     init(modelDirectory: URL) {
         self.modelDirectory = modelDirectory
@@ -107,17 +131,12 @@ actor LocalTranscriptionService {
         decodeWaiters.removeAll()
         stabilizer = SegmentStabilizer(overlap: 2)
         diagnosticRecords.removeAll()
-        promptTokens.removeAll()
-        if let prompt = context?.transcriptionPrompt {
-            for source in AudioSource.allCases {
-                guard let tokenizer = engines[source]?.tokenizer else { continue }
-                let encoded = tokenizer.encode(text: prompt)
-                let filtered = Self.filteredPromptTokens(
-                    encoded,
-                    specialTokenBegin: tokenizer.specialTokens.specialTokenBegin
-                )
-                if !filtered.isEmpty { promptTokens[source] = filtered }
-            }
+        promptState.reset(context: context) { [engines] source, prompt in
+            guard let tokenizer = engines[source]?.tokenizer else { return nil }
+            return (
+                tokenizer.encode(text: prompt),
+                tokenizer.specialTokens.specialTokenBegin
+            )
         }
         isFinalizing = false
     }
@@ -259,7 +278,7 @@ actor LocalTranscriptionService {
             let startedAt = ProcessInfo.processInfo.systemUptime
             let results = try await engine.transcribe(
                 audioPath: url.path,
-                decodeOptions: Self.decodingOptions(promptTokens: promptTokens[source])
+                decodeOptions: promptState.decodingOptions(for: source)
             )
             let processingLatency = ProcessInfo.processInfo.systemUptime - startedAt
             for segment in results.flatMap(\.segments) {
@@ -326,7 +345,7 @@ actor LocalTranscriptionService {
         let decodedThrough = windowStart + Double(window.count) / Double(Self.sampleRate)
         let latestAudioTime = latestTimes[source] ?? decodedThrough
         let gateAnalysis = latestGateAnalysis[source]
-        let options = Self.decodingOptions(promptTokens: promptTokens[source])
+        let options = promptState.decodingOptions(for: source)
         let startedAt = ProcessInfo.processInfo.systemUptime
         let results: [TranscriptionResult]
         do {

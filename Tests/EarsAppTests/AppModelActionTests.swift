@@ -30,16 +30,25 @@ import Testing
     ))
     #expect(appliedOneSession.context.participantNames == ["Ada"])
     #expect(appliedOneSession.source.kind == .oneSession)
-    #expect(AppModel.oneSessionContextAfterStartAttempt(
-        oneSession,
+    #expect(AppModel.shouldClearOneSessionContextAfterStart(
         succeeded: true,
-        appliedContext: appliedOneSession
-    ).isEmpty)
-    #expect(AppModel.oneSessionContextAfterStartAttempt(
-        oneSession,
+        appliedContext: appliedOneSession,
+        currentRevision: 4,
+        capturedRevision: 4
+    ))
+    #expect(!AppModel.shouldClearOneSessionContextAfterStart(
         succeeded: false,
-        appliedContext: appliedOneSession
-    ) == oneSession)
+        appliedContext: appliedOneSession,
+        currentRevision: 4,
+        capturedRevision: 4
+    ))
+
+    #expect(!AppModel.shouldClearOneSessionContextAfterStart(
+        succeeded: true,
+        appliedContext: appliedOneSession,
+        currentRevision: 5,
+        capturedRevision: 4
+    ))
 
     let template = CallContextTemplate(
         name: "Interview",
@@ -51,11 +60,27 @@ import Testing
     ))
     #expect(appliedTemplate.source.kind == .savedTemplate)
     #expect(appliedTemplate.source.templateID == template.id)
-    #expect(AppModel.oneSessionContextAfterStartAttempt(
-        oneSession,
+    #expect(!AppModel.shouldClearOneSessionContextAfterStart(
         succeeded: true,
-        appliedContext: appliedTemplate
-    ) == oneSession)
+        appliedContext: appliedTemplate,
+        currentRevision: 4,
+        capturedRevision: 4
+    ))
+}
+
+@Test func contextEditorProtectsDirtyFieldsBeforeReplacingThem() {
+    #expect(CallContextEditorTransitionPolicy.requiresDiscardConfirmation(
+        isDirty: true,
+        selectionChanged: true
+    ))
+    #expect(!CallContextEditorTransitionPolicy.requiresDiscardConfirmation(
+        isDirty: false,
+        selectionChanged: true
+    ))
+    #expect(!CallContextEditorTransitionPolicy.requiresDiscardConfirmation(
+        isDirty: true,
+        selectionChanged: false
+    ))
 }
 
 @MainActor
@@ -69,5 +94,12 @@ import Testing
 
     let warning = await model.loadContextTemplatesForBootstrap()
     #expect(model.contextTemplates.isEmpty)
-    #expect(warning?.contains("templates could not be loaded") == true)
+    #expect(warning?.contains("templates were unreadable and have been reset") == true)
+    #expect(!FileManager.default.fileExists(atPath: await store.templatesURL.path))
+
+    _ = try await store.save(CallContextTemplate(
+        name: "Recovered",
+        context: CallContext(participantNames: ["Ada"])
+    ))
+    #expect(try await store.loadTemplates().map(\.name) == ["Recovered"])
 }

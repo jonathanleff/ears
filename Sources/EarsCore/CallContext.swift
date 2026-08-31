@@ -3,9 +3,9 @@ import Foundation
 public struct CallContext: Codable, Hashable, Sendable {
     public static let currentSchemaVersion = 1
     public static let maximumEntryCount = 128
-    public static let maximumEntryCharacterCount = 128
-    public static let maximumStructuredTextCharacterCount = 8_000
-    public static let maximumListTextCharacterCount = 65_536
+    public static let maximumEntryUnicodeScalarCount = 128
+    public static let maximumStructuredTextUnicodeScalarCount = 8_000
+    public static let maximumListTextUnicodeScalarCount = 65_536
 
     public private(set) var schemaVersion: Int
     public var participantNames: [String]
@@ -72,10 +72,10 @@ public struct CallContext: Codable, Hashable, Sendable {
     }
 
     public static func entries(from text: String) -> [String] {
-        String(text.prefix(maximumListTextCharacterCount))
+        bounded(text, maximumUnicodeScalarCount: maximumListTextUnicodeScalarCount)
             .split(whereSeparator: { $0 == "\n" || $0 == "," })
             .prefix(maximumEntryCount)
-            .map { String($0.prefix(maximumEntryCharacterCount)) }
+            .map { bounded(String($0), maximumUnicodeScalarCount: maximumEntryUnicodeScalarCount) }
     }
 
     private static func normalizedEntries(_ entries: [String]) -> [String] {
@@ -83,21 +83,27 @@ public struct CallContext: Codable, Hashable, Sendable {
         var normalized: [String] = []
         for entry in entries {
             guard normalized.count < maximumEntryCount else { break }
-            let cleaned = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = bounded(
+                entry,
+                maximumUnicodeScalarCount: maximumEntryUnicodeScalarCount
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
-            let bounded = String(cleaned.prefix(maximumEntryCharacterCount))
-            let key = bounded.lowercased()
+            let key = cleaned.lowercased()
             guard seen.insert(key).inserted else { continue }
-            normalized.append(bounded)
+            normalized.append(cleaned)
         }
         return normalized
     }
 
     private static func normalizedStructuredText(_ text: String) -> String {
-        String(
-            text.trimmingCharacters(in: .whitespacesAndNewlines)
-                .prefix(maximumStructuredTextCharacterCount)
-        )
+        bounded(
+            text,
+            maximumUnicodeScalarCount: maximumStructuredTextUnicodeScalarCount
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func bounded(_ text: String, maximumUnicodeScalarCount: Int) -> String {
+        String(text.unicodeScalars.prefix(maximumUnicodeScalarCount))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -260,6 +266,11 @@ public actor CallContextTemplateStore {
         }
         templates.remove(at: index)
         try write(templates)
+    }
+
+    public func discardUnreadableDocument() throws {
+        guard FileManager.default.fileExists(atPath: templatesURL.path) else { return }
+        try FileManager.default.removeItem(at: templatesURL)
     }
 
     private func write(_ templates: [CallContextTemplate]) throws {

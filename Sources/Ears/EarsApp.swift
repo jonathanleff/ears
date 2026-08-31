@@ -824,6 +824,12 @@ private struct RenameSpeakerSheet: View {
     }
 }
 
+enum CallContextEditorTransitionPolicy {
+    static func requiresDiscardConfirmation(isDirty: Bool, selectionChanged: Bool) -> Bool {
+        isDirty && selectionChanged
+    }
+}
+
 private struct CallContextEditorSheet: View {
     private enum Mode: String, CaseIterable, Identifiable {
         case oneSession = "This session only"
@@ -845,6 +851,7 @@ private struct CallContextEditorSheet: View {
     @State private var initialState: EditorState
     @State private var isSaving = false
     @State private var showDiscardConfirmation = false
+    @State private var pendingDiscardAction: PendingDiscardAction?
     @State private var showDeleteConfirmation = false
     @State private var errorMessage: String?
 
@@ -886,22 +893,26 @@ private struct CallContextEditorSheet: View {
             Divider()
 
             Form {
-                Picker("Use context for", selection: $mode) {
+                Picker("Use context for", selection: Binding(
+                    get: { mode },
+                    set: { requestModeChange(to: $0) }
+                )) {
                     ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .onChange(of: mode) { _, newMode in switchMode(to: newMode) }
 
                 if mode == .savedTemplate {
                     Section("Template") {
-                        Picker("Saved template", selection: $selectedTemplateID) {
+                        Picker("Saved template", selection: Binding(
+                            get: { selectedTemplateID },
+                            set: { requestTemplateChange(to: $0) }
+                        )) {
                             Text("New template").tag(nil as UUID?)
                             ForEach(model.contextTemplates) { template in
                                 Text(template.name).tag(template.id as UUID?)
                             }
                         }
-                        .onChange(of: selectedTemplateID) { _, id in loadTemplate(id) }
                         TextField("Template name", text: $templateName)
                     }
                 }
@@ -973,10 +984,10 @@ private struct CallContextEditorSheet: View {
         .frame(width: 620, height: 700)
         .interactiveDismissDisabled(isDirty || isSaving)
         .confirmationDialog("Discard unsaved context?", isPresented: $showDiscardConfirmation) {
-            Button("Discard Changes", role: .destructive) { dismiss() }
-            Button("Keep Editing", role: .cancel) {}
+            Button("Discard Changes", role: .destructive) { confirmDiscard() }
+            Button("Keep Editing", role: .cancel) { pendingDiscardAction = nil }
         } message: {
-            Text("Your changes have not been applied to the next call.")
+            Text(discardConfirmationMessage)
         }
         .confirmationDialog("Delete this template?", isPresented: $showDeleteConfirmation) {
             Button("Delete Template", role: .destructive) { deleteTemplate() }
@@ -1019,6 +1030,15 @@ private struct CallContextEditorSheet: View {
 
     private var isDirty: Bool { currentState != initialState }
 
+    private var discardConfirmationMessage: String {
+        switch pendingDiscardAction {
+        case .switchMode, .loadTemplate:
+            "Changing the selection will replace your current unsaved entries."
+        case .dismiss, .none:
+            "Your changes have not been applied to the next call."
+        }
+    }
+
     private func setFields(from context: CallContext) {
         let normalized = context.normalized
         participantNames = normalized.participantNames.joined(separator: "\n")
@@ -1028,7 +1048,38 @@ private struct CallContextEditorSheet: View {
         instructions = normalized.instructions
     }
 
+    private func requestModeChange(to newMode: Mode) {
+        requestDiscardIfNeeded(
+            .switchMode(newMode),
+            selectionChanged: newMode != mode
+        )
+    }
+
+    private func requestTemplateChange(to id: UUID?) {
+        requestDiscardIfNeeded(
+            .loadTemplate(id),
+            selectionChanged: id != selectedTemplateID
+        )
+    }
+
+    private func requestDiscardIfNeeded(
+        _ action: PendingDiscardAction,
+        selectionChanged: Bool
+    ) {
+        guard selectionChanged else { return }
+        if CallContextEditorTransitionPolicy.requiresDiscardConfirmation(
+            isDirty: isDirty,
+            selectionChanged: selectionChanged
+        ) {
+            pendingDiscardAction = action
+            showDiscardConfirmation = true
+        } else {
+            perform(action)
+        }
+    }
+
     private func switchMode(to newMode: Mode) {
+        mode = newMode
         if newMode == .oneSession {
             selectedTemplateID = nil
             templateName = ""
@@ -1046,6 +1097,7 @@ private struct CallContextEditorSheet: View {
 
     private func loadTemplate(_ id: UUID?) {
         guard mode == .savedTemplate else { return }
+        selectedTemplateID = id
         guard let id, let template = model.contextTemplates.first(where: { $0.id == id }) else {
             templateName = ""
             setFields(from: CallContext())
@@ -1096,7 +1148,37 @@ private struct CallContextEditorSheet: View {
     }
 
     private func cancel() {
-        if isDirty { showDiscardConfirmation = true } else { dismiss() }
+        if isDirty {
+            pendingDiscardAction = .dismiss
+            showDiscardConfirmation = true
+        } else {
+            dismiss()
+        }
+    }
+
+    private func confirmDiscard() {
+        guard let action = pendingDiscardAction else { return }
+        pendingDiscardAction = nil
+        perform(action)
+    }
+
+    private func perform(_ action: PendingDiscardAction) {
+        switch action {
+        case .dismiss:
+            dismiss()
+        case let .switchMode(mode):
+            switchMode(to: mode)
+            initialState = currentState
+        case let .loadTemplate(id):
+            loadTemplate(id)
+            initialState = currentState
+        }
+    }
+
+    private enum PendingDiscardAction {
+        case dismiss
+        case switchMode(Mode)
+        case loadTemplate(UUID?)
     }
 
     private struct EditorState: Equatable {

@@ -50,6 +50,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var contextTemplates: [CallContextTemplate] = []
     @Published private(set) var selectedContextTemplateID: UUID?
     @Published private(set) var oneSessionCallContext = CallContext()
+    private var oneSessionCallContextRevision = 0
 
     let store = SessionStore()
     private let contextTemplateStore: CallContextTemplateStore
@@ -219,12 +220,15 @@ final class AppModel: ObservableObject {
         return AppliedCallContext(context: oneSessionContext, appliedAt: appliedAt, source: .oneSession)
     }
 
-    nonisolated static func oneSessionContextAfterStartAttempt(
-        _ context: CallContext,
+    nonisolated static func shouldClearOneSessionContextAfterStart(
         succeeded: Bool,
-        appliedContext: AppliedCallContext?
-    ) -> CallContext {
-        succeeded && appliedContext?.source.kind == .oneSession ? CallContext() : context
+        appliedContext: AppliedCallContext?,
+        currentRevision: Int,
+        capturedRevision: Int
+    ) -> Bool {
+        succeeded
+            && appliedContext?.source.kind == .oneSession
+            && currentRevision == capturedRevision
     }
 
     private func setSelectedContextTemplate(_ id: UUID?) {
@@ -262,7 +266,12 @@ final class AppModel: ObservableObject {
         } catch {
             contextTemplates = []
             setSelectedContextTemplate(nil)
-            return "Saved call context templates could not be loaded. Recording remains available."
+            do {
+                try await contextTemplateStore.discardUnreadableDocument()
+                return "Saved call context templates were unreadable and have been reset. Recording remains available."
+            } catch {
+                return "Saved call context templates could not be loaded or reset. Recording remains available."
+            }
         }
     }
 
@@ -348,6 +357,7 @@ final class AppModel: ObservableObject {
 
     func applyOneSessionContext(_ context: CallContext) {
         oneSessionCallContext = context.normalized
+        oneSessionCallContextRevision &+= 1
         setSelectedContextTemplate(nil)
     }
 
@@ -379,6 +389,7 @@ final class AppModel: ObservableObject {
 
     func clearNextCallContext() {
         oneSessionCallContext = CallContext()
+        oneSessionCallContextRevision &+= 1
         setSelectedContextTemplate(nil)
     }
 
@@ -395,8 +406,10 @@ final class AppModel: ObservableObject {
 
         state = .preparing
         statusMessage = "Loading local model…"
+        let capturedOneSessionContext = oneSessionCallContext
+        let capturedOneSessionContextRevision = oneSessionCallContextRevision
         let appliedContext = Self.appliedCallContext(
-            oneSessionContext: oneSessionCallContext,
+            oneSessionContext: capturedOneSessionContext,
             selectedTemplate: selectedContextTemplate
         )
         let session = TranscriptSession(status: .recording, appliedCallContext: appliedContext)
@@ -445,11 +458,15 @@ final class AppModel: ObservableObject {
                     Task { @MainActor in await self?.handleCaptureEvent(event) }
                 }
                 state = .recording
-                oneSessionCallContext = Self.oneSessionContextAfterStartAttempt(
-                    oneSessionCallContext,
+                if Self.shouldClearOneSessionContextAfterStart(
                     succeeded: true,
-                    appliedContext: appliedContext
-                )
+                    appliedContext: appliedContext,
+                    currentRevision: oneSessionCallContextRevision,
+                    capturedRevision: capturedOneSessionContextRevision
+                ) {
+                    oneSessionCallContext = CallContext()
+                    oneSessionCallContextRevision &+= 1
+                }
                 statusMessage = experimentalPreparationWarning
                     ?? diarizationPreparationWarning
                     ?? "Recording system audio and microphone"
