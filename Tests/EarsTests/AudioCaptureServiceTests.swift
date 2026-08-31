@@ -120,6 +120,25 @@ private func partialSystemCaptureStartupRollsBackCreatedResources(failingAt fail
     ])
 }
 
+@Test func serviceStartupGateLatchesFailuresUntilStartupCompletes() {
+    let gate = CaptureStartupFailureGate()
+    let failure = AudioCaptureError.systemAudioCaptureFailed("Test startup boundary failure")
+
+    #expect(!gate.shouldDeliver(failure))
+    #expect(throws: (any Error).self) {
+        try gate.finishStartup()
+    }
+}
+
+@Test func serviceStartupGateForwardsFailuresAfterStartupCompletes() throws {
+    let gate = CaptureStartupFailureGate()
+    try gate.finishStartup()
+
+    #expect(gate.shouldDeliver(
+        AudioCaptureError.systemAudioCaptureFailed("Test runtime failure")
+    ))
+}
+
 @Test func serviceRetriesPreservedSystemCaptureCleanupBeforeStartingAgain() async throws {
     let retainedHAL = RecordingCoreAudioHAL(failingOnceAt: .removeIO)
     let retainedCapture = CoreAudioSystemCapture(hal: retainedHAL)

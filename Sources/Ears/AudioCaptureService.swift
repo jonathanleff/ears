@@ -46,6 +46,49 @@ enum AudioCaptureError: LocalizedError {
     }
 }
 
+final class CaptureStartupFailureGate: @unchecked Sendable {
+    private enum Phase {
+        case starting
+        case active
+        case cancelled
+    }
+
+    private let lock = NSLock()
+    private var phase: Phase = .starting
+    private var pendingFailure: Error?
+
+    func shouldDeliver(_ error: Error) -> Bool {
+        lock.withLock {
+            switch phase {
+            case .starting:
+                if pendingFailure == nil { pendingFailure = error }
+                return false
+            case .active:
+                return true
+            case .cancelled:
+                return false
+            }
+        }
+    }
+
+    func finishStartup() throws {
+        let failure = lock.withLock { () -> Error? in
+            if let pendingFailure {
+                phase = .cancelled
+                return pendingFailure
+            }
+            guard phase == .starting else { return nil }
+            phase = .active
+            return nil
+        }
+        if let failure { throw failure }
+    }
+
+    func cancel() {
+        lock.withLock { phase = .cancelled }
+    }
+}
+
 final class AudioCaptureService: @unchecked Sendable {
     typealias ChunkHandler = @Sendable (AudioChunk) -> Void
     typealias CaptureEventHandler = @Sendable (AudioCaptureDiagnosticEvent) -> Void
@@ -109,6 +152,7 @@ final class AudioCaptureService: @unchecked Sendable {
     ) async throws {
         try finishPendingSystemCaptureCleanup()
         let systemCapture = systemCaptureFactory()
+        let startupFailureGate = CaptureStartupFailureGate()
         lock.withLock {
             isStopping = false
             isRestarting = false
@@ -163,7 +207,7 @@ final class AudioCaptureService: @unchecked Sendable {
                     }
                 },
                 failureHandler: { [weak self] error in
-                    guard let self else { return }
+                    guard let self, startupFailureGate.shouldDeliver(error) else { return }
                     let failureHandler = self.lock.withLock { self.failureHandler }
                     failureHandler?(error.localizedDescription)
                 }
@@ -172,7 +216,9 @@ final class AudioCaptureService: @unchecked Sendable {
             let engine = try startMicrophoneCapture()
             registerCaptureObservers(for: engine)
             startWatchdog()
+            try startupFailureGate.finishStartup()
         } catch {
+            startupFailureGate.cancel()
             var systemCleanupFailed = false
             do {
                 try systemCapture.stop()

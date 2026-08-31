@@ -74,6 +74,7 @@ final class AppModel: ObservableObject {
     private var audioURLs: (microphone: URL, system: URL)?
     private var activeRecovery: RecoveryRecord?
     private var captureDiagnosticEvents: [AudioCaptureDiagnosticEvent] = []
+    private var pendingCaptureFailure: String?
     private var experimentalDiarizationReadyForSession = false
     private let transcriptExporter: any TranscriptExporting = DefaultTranscriptExporter()
     private let sessionSearcher: any SessionSearching = LocalSessionSearcher()
@@ -289,6 +290,7 @@ final class AppModel: ObservableObject {
         }
 
         state = .preparing
+        pendingCaptureFailure = nil
         statusMessage = "Loading local model…"
         let session = TranscriptSession(status: .recording)
         currentSession = session
@@ -335,6 +337,10 @@ final class AppModel: ObservableObject {
                 } eventHandler: { [weak self] event in
                     Task { @MainActor in await self?.handleCaptureEvent(event) }
                 }
+                if let pendingCaptureFailure {
+                    self.pendingCaptureFailure = nil
+                    throw AudioCaptureError.systemAudioCaptureFailed(pendingCaptureFailure)
+                }
                 state = .recording
                 statusMessage = experimentalPreparationWarning
                     ?? diarizationPreparationWarning
@@ -348,6 +354,7 @@ final class AppModel: ObservableObject {
                 } catch {
                     stopError = error
                 }
+                pendingCaptureFailure = nil
                 state = permissionOrFailure(startError)
                 if let stopError {
                     statusMessage = "\(startError.localizedDescription) Capture cleanup also failed: \(stopError.localizedDescription)"
@@ -1048,6 +1055,10 @@ final class AppModel: ObservableObject {
     }
 
     private func handleCaptureFailure(_ message: String) async {
+        if state == .preparing {
+            if pendingCaptureFailure == nil { pendingCaptureFailure = message }
+            return
+        }
         guard state == .recording else { return }
         state = .failed(message)
         statusMessage = "Capture stopped; recovery audio was retained"
