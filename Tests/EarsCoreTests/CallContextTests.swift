@@ -32,6 +32,17 @@ import Testing
     #expect(CallContext.entries(from: text) == ["Ada", "Grace"])
 }
 
+@Test func callContextTrimsBeforeApplyingFieldLimits() {
+    let leadingWhitespace = String(repeating: " ", count: 256)
+    let context = CallContext(
+        participantNames: [leadingWhitespace + "Ada"],
+        meetingPurpose: leadingWhitespace + "Planning"
+    ).normalized
+
+    #expect(context.participantNames == ["Ada"])
+    #expect(context.meetingPurpose == "Planning")
+}
+
 @Test func callContextBoundsEntryCountsAndLengthsBeforePersistenceOrPrompting() throws {
     let oversizedEntry = String(repeating: "x", count: CallContext.maximumEntryUnicodeScalarCount * 2)
     let entries = Array(
@@ -100,6 +111,25 @@ import Testing
     {"id":"\(UUID().uuidString)","startedAt":0,"status":"ready","segments":[]}
     """
     #expect(try decoder.decode(TranscriptSession.self, from: Data(legacy.utf8)).appliedCallContext == nil)
+
+    let appliedData = try encoder.encode(applied)
+    var appliedObject = try #require(
+        JSONSerialization.jsonObject(with: appliedData) as? [String: Any]
+    )
+    appliedObject["schemaVersion"] = 2
+    let futureAppliedData = try JSONSerialization.data(withJSONObject: appliedObject)
+    #expect(throws: DecodingError.self) {
+        _ = try decoder.decode(AppliedCallContext.self, from: futureAppliedData)
+    }
+
+    appliedObject["schemaVersion"] = AppliedCallContext.currentSchemaVersion
+    var nestedContext = try #require(appliedObject["context"] as? [String: Any])
+    nestedContext["schemaVersion"] = 2
+    appliedObject["context"] = nestedContext
+    let futureNestedData = try JSONSerialization.data(withJSONObject: appliedObject)
+    #expect(throws: DecodingError.self) {
+        _ = try decoder.decode(AppliedCallContext.self, from: futureNestedData)
+    }
 }
 
 @Test func contextSnapshotPersistsWithSessionsAndRecoveries() async throws {

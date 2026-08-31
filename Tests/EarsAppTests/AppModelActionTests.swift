@@ -84,6 +84,21 @@ import Testing
 }
 
 @MainActor
+@Test func presentingContextEditorBlocksExternalRecordingStarts() {
+    let model = AppModel(automaticallyBootstrap: false)
+    #expect(model.canStart)
+
+    model.setContextEditorPresented(true)
+    #expect(!model.canStart)
+    model.startRecording()
+    #expect(model.state == .idle)
+    #expect(model.statusMessage.contains("Apply or cancel call context edits"))
+
+    model.setContextEditorPresented(false)
+    #expect(model.canStart)
+}
+
+@MainActor
 @Test func appModelRecordingStartContextLifecycleClearsOnlyTheReservedDraft() throws {
     let model = AppModel(automaticallyBootstrap: false)
     let draft = CallContext(participantNames: ["Ada"])

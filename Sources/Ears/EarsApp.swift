@@ -221,7 +221,13 @@ private struct MainWindow: View {
                 model.insertTranscript(into: destination)
             }
         }
-        .sheet(isPresented: $isContextEditorPresented) {
+        .sheet(isPresented: Binding(
+            get: { isContextEditorPresented },
+            set: { isPresented in
+                isContextEditorPresented = isPresented
+                model.setContextEditorPresented(isPresented)
+            }
+        )) {
             CallContextEditorSheet(model: model)
         }
         .sheet(item: $viewedCallContext) { request in
@@ -376,7 +382,10 @@ private struct MainWindow: View {
                     .lineLimit(1)
                     .frame(maxWidth: 190, alignment: .trailing)
             }
-            Button("Context…") { isContextEditorPresented = true }
+            Button("Context…") {
+                model.setContextEditorPresented(true)
+                isContextEditorPresented = true
+            }
                 .disabled(!model.canStart)
                 .help("Set names, terminology, and goals for the next call")
             Button(model.isRecording ? "Stop" : "Start") { model.toggleRecording() }
@@ -913,6 +922,9 @@ private struct CallContextEditorSheet: View {
                                 Text(template.name).tag(template.id as UUID?)
                             }
                         }
+                        Text("Choosing a template loads it for editing. Save & Use Template makes it active for the next call.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         TextField("Template name", text: $templateName)
                         Text("Template names are limited to 128 Unicode scalar values.")
                             .font(.caption)
@@ -978,7 +990,7 @@ private struct CallContextEditorSheet: View {
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                 } else {
-                    Button("Save Template") { saveTemplate() }
+                    Button("Save & Use Template") { saveTemplate() }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(cleanedTemplateName.isEmpty || context.isEmpty || isSaving)

@@ -64,6 +64,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var selectedContextTemplateID: UUID?
     @Published private(set) var oneSessionCallContext = CallContext()
     @Published private(set) var isContextMutationInProgress = false
+    @Published private(set) var isContextEditorPresented = false
     private var oneSessionCallContextRevision = 0
 
     let store = SessionStore()
@@ -102,6 +103,7 @@ final class AppModel: ObservableObject {
     var canStart: Bool {
         (state == .idle || state == .ready || isFailureState)
             && !isContextMutationInProgress
+            && !isContextEditorPresented
     }
     var canInsert: Bool {
         Self.allowsTranscriptExport(
@@ -414,6 +416,10 @@ final class AppModel: ObservableObject {
         setSelectedContextTemplate(id)
     }
 
+    func setContextEditorPresented(_ isPresented: Bool) {
+        isContextEditorPresented = isPresented
+    }
+
     func saveContextTemplate(
         id: UUID?,
         name: String,
@@ -458,6 +464,10 @@ final class AppModel: ObservableObject {
     }
 
     func startRecording() {
+        guard !isContextEditorPresented else {
+            statusMessage = "Apply or cancel call context edits before starting a recording."
+            return
+        }
         guard !isContextMutationInProgress else {
             statusMessage = "Finish saving call context before starting a recording."
             return

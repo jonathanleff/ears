@@ -85,21 +85,26 @@ public struct CallContext: Codable, Hashable, Sendable {
             guard normalized.count < maximumEntryCount else { break }
             let cleaned = bounded(
                 entry,
-                maximumUnicodeScalarCount: maximumEntryUnicodeScalarCount
+                maximumUnicodeScalarCount: maximumListTextUnicodeScalarCount
             ).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
-            let key = cleaned.lowercased()
+            let boundedEntry = bounded(
+                cleaned,
+                maximumUnicodeScalarCount: maximumEntryUnicodeScalarCount
+            )
+            let key = boundedEntry.lowercased()
             guard seen.insert(key).inserted else { continue }
-            normalized.append(cleaned)
+            normalized.append(boundedEntry)
         }
         return normalized
     }
 
     private static func normalizedStructuredText(_ text: String) -> String {
-        bounded(
+        let cleaned = bounded(
             text,
-            maximumUnicodeScalarCount: maximumStructuredTextUnicodeScalarCount
+            maximumUnicodeScalarCount: maximumListTextUnicodeScalarCount
         ).trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.unicodeScalars.prefix(maximumStructuredTextUnicodeScalarCount))
     }
 
     private static func bounded(_ text: String, maximumUnicodeScalarCount: Int) -> String {
@@ -222,6 +227,45 @@ public struct AppliedCallContext: Codable, Hashable, Sendable {
         self.context = context.normalized
         self.appliedAt = appliedAt
         self.source = source
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case context
+        case appliedAt
+        case source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        guard decodedVersion == Self.currentSchemaVersion else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .schemaVersion,
+                in: container,
+                debugDescription: "Applied call context schema version \(decodedVersion) is not supported."
+            )
+        }
+        let decodedContext = try container.decode(CallContext.self, forKey: .context)
+        guard decodedContext.schemaVersion == CallContext.currentSchemaVersion else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .context,
+                in: container,
+                debugDescription: "Nested call context schema version \(decodedContext.schemaVersion) is not supported."
+            )
+        }
+        schemaVersion = decodedVersion
+        context = decodedContext
+        appliedAt = try container.decode(Date.self, forKey: .appliedAt)
+        source = try container.decode(Source.self, forKey: .source)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(context, forKey: .context)
+        try container.encode(appliedAt, forKey: .appliedAt)
+        try container.encode(source, forKey: .source)
     }
 }
 
