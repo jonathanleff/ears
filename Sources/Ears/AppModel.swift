@@ -9,6 +9,14 @@ enum TranscriptActionFeedback: Equatable {
     case failure(String)
 }
 
+enum CallContextMutationError: LocalizedError {
+    case inProgress
+
+    var errorDescription: String? {
+        "Another call context change is still in progress."
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     struct CallContextStartReservation {
@@ -55,6 +63,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var contextTemplates: [CallContextTemplate] = []
     @Published private(set) var selectedContextTemplateID: UUID?
     @Published private(set) var oneSessionCallContext = CallContext()
+    @Published private(set) var isContextMutationInProgress = false
     private var oneSessionCallContextRevision = 0
 
     let store = SessionStore()
@@ -90,7 +99,10 @@ final class AppModel: ObservableObject {
     private let googleDocumentExporter: any GoogleDocumentExporting = GoogleDriveDocumentExporter()
 
     var isRecording: Bool { state == .recording }
-    var canStart: Bool { state == .idle || state == .ready || isFailureState }
+    var canStart: Bool {
+        (state == .idle || state == .ready || isFailureState)
+            && !isContextMutationInProgress
+    }
     var canInsert: Bool {
         Self.allowsTranscriptExport(
             isReady: state == .ready,
@@ -402,26 +414,41 @@ final class AppModel: ObservableObject {
         setSelectedContextTemplate(id)
     }
 
-    @discardableResult
-    func saveContextTemplate(id: UUID?, name: String, context: CallContext) async throws -> CallContextTemplate {
-        let existing = id.flatMap { templateID in contextTemplates.first { $0.id == templateID } }
-        let template = CallContextTemplate(
-            id: existing?.id ?? UUID(),
-            name: name,
-            createdAt: existing?.createdAt ?? Date(),
-            updatedAt: Date(),
-            context: context
-        )
-        let saved = try await contextTemplateStore.save(template)
-        contextTemplates = try await contextTemplateStore.loadTemplates()
-        setSelectedContextTemplate(saved.id)
-        return saved
+    func saveContextTemplate(
+        id: UUID?,
+        name: String,
+        context: CallContext
+    ) throws -> Task<CallContextTemplate, Error> {
+        guard !isContextMutationInProgress else { throw CallContextMutationError.inProgress }
+        isContextMutationInProgress = true
+        return Task { @MainActor [self] in
+            defer { isContextMutationInProgress = false }
+            let existing = id.flatMap { templateID in
+                contextTemplates.first { $0.id == templateID }
+            }
+            let template = CallContextTemplate(
+                id: existing?.id ?? UUID(),
+                name: name,
+                createdAt: existing?.createdAt ?? Date(),
+                updatedAt: Date(),
+                context: context
+            )
+            let saved = try await contextTemplateStore.save(template)
+            contextTemplates = try await contextTemplateStore.loadTemplates()
+            setSelectedContextTemplate(saved.id)
+            return saved
+        }
     }
 
-    func deleteContextTemplate(id: UUID) async throws {
-        try await contextTemplateStore.delete(id: id)
-        contextTemplates = try await contextTemplateStore.loadTemplates()
-        if selectedContextTemplateID == id { setSelectedContextTemplate(nil) }
+    func deleteContextTemplate(id: UUID) throws -> Task<Void, Error> {
+        guard !isContextMutationInProgress else { throw CallContextMutationError.inProgress }
+        isContextMutationInProgress = true
+        return Task { @MainActor [self] in
+            defer { isContextMutationInProgress = false }
+            try await contextTemplateStore.delete(id: id)
+            contextTemplates = try await contextTemplateStore.loadTemplates()
+            if selectedContextTemplateID == id { setSelectedContextTemplate(nil) }
+        }
     }
 
     func clearNextCallContext() {
@@ -431,6 +458,10 @@ final class AppModel: ObservableObject {
     }
 
     func startRecording() {
+        guard !isContextMutationInProgress else {
+            statusMessage = "Finish saving call context before starting a recording."
+            return
+        }
         guard let modelFolder else {
             state = .modelUnavailable("Download the local model before recording.")
             return

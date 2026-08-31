@@ -1122,38 +1122,50 @@ private struct CallContextEditorSheet: View {
         let submittedTemplateID = selectedTemplateID
         let submittedName = cleanedTemplateName
         let submittedContext = context
-        isSaving = true
-        Task {
-            do {
-                _ = try await model.saveContextTemplate(
-                    id: submittedTemplateID,
-                    name: submittedName,
-                    context: submittedContext
-                )
-                dismiss()
-            } catch {
-                isSaving = false
-                errorMessage = error.localizedDescription
+        do {
+            let operation = try model.saveContextTemplate(
+                id: submittedTemplateID,
+                name: submittedName,
+                context: submittedContext
+            )
+            isSaving = true
+            Task {
+                do {
+                    _ = try await operation.value
+                    dismiss()
+                } catch {
+                    isSaving = false
+                    errorMessage = error.localizedDescription
+                }
             }
+        } catch {
+            isSaving = false
+            errorMessage = error.localizedDescription
         }
     }
 
     private func deleteTemplate() {
         guard !isSaving else { return }
         guard let selectedTemplateID else { return }
-        isSaving = true
-        Task {
-            do {
-                try await model.deleteContextTemplate(id: selectedTemplateID)
-                isSaving = false
-                self.selectedTemplateID = nil
-                templateName = ""
-                setFields(from: CallContext())
-                initialState = currentState
-            } catch {
-                isSaving = false
-                errorMessage = error.localizedDescription
+        do {
+            let operation = try model.deleteContextTemplate(id: selectedTemplateID)
+            isSaving = true
+            Task {
+                do {
+                    try await operation.value
+                    isSaving = false
+                    self.selectedTemplateID = nil
+                    templateName = ""
+                    setFields(from: CallContext())
+                    initialState = currentState
+                } catch {
+                    isSaving = false
+                    errorMessage = error.localizedDescription
+                }
             }
+        } catch {
+            isSaving = false
+            errorMessage = error.localizedDescription
         }
     }
 

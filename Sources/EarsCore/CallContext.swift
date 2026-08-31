@@ -119,13 +119,38 @@ public struct CallContext: Codable, Hashable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let decodedVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         self = CallContext(
-            participantNames: try container.decodeIfPresent([String].self, forKey: .participantNames) ?? [],
-            vocabulary: try container.decodeIfPresent([String].self, forKey: .vocabulary) ?? [],
+            participantNames: try Self.decodeBoundedEntries(
+                from: container,
+                forKey: .participantNames
+            ),
+            vocabulary: try Self.decodeBoundedEntries(
+                from: container,
+                forKey: .vocabulary
+            ),
             meetingPurpose: try container.decodeIfPresent(String.self, forKey: .meetingPurpose) ?? "",
             desiredOutcomes: try container.decodeIfPresent(String.self, forKey: .desiredOutcomes) ?? "",
             instructions: try container.decodeIfPresent(String.self, forKey: .instructions) ?? ""
         ).normalized
         schemaVersion = decodedVersion
+    }
+
+    private static func decodeBoundedEntries(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys
+    ) throws -> [String] {
+        guard container.contains(key) else { return [] }
+        var values = try container.nestedUnkeyedContainer(forKey: key)
+        var entries: [String] = []
+        while !values.isAtEnd {
+            guard entries.count < maximumEntryCount else {
+                throw DecodingError.dataCorruptedError(
+                    in: values,
+                    debugDescription: "Call context lists cannot exceed \(maximumEntryCount) stored entries."
+                )
+            }
+            entries.append(try values.decode(String.self))
+        }
+        return entries
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -243,6 +268,39 @@ public actor CallContextTemplateStore {
     private struct Document: Codable {
         var schemaVersion: Int
         var templates: [CallContextTemplate]
+
+        private enum CodingKeys: String, CodingKey {
+            case schemaVersion
+            case templates
+        }
+
+        init(schemaVersion: Int, templates: [CallContextTemplate]) {
+            self.schemaVersion = schemaVersion
+            self.templates = templates
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+            var storedTemplates = try container.nestedUnkeyedContainer(forKey: .templates)
+            var decodedTemplates: [CallContextTemplate] = []
+            while !storedTemplates.isAtEnd {
+                guard decodedTemplates.count < CallContextTemplateStore.maximumTemplateCount else {
+                    throw DecodingError.dataCorruptedError(
+                        in: storedTemplates,
+                        debugDescription: "Template documents cannot exceed \(CallContextTemplateStore.maximumTemplateCount) entries."
+                    )
+                }
+                decodedTemplates.append(try storedTemplates.decode(CallContextTemplate.self))
+            }
+            templates = decodedTemplates
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(schemaVersion, forKey: .schemaVersion)
+            try container.encode(templates, forKey: .templates)
+        }
     }
 
     public let directoryURL: URL

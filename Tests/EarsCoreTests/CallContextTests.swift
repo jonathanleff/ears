@@ -259,6 +259,34 @@ import Testing
     await #expect(throws: CallContextTemplateStoreError.duplicateStoredTemplateName) {
         _ = try await store.loadTemplates()
     }
+
+    try mutatedDocument { templates in
+        templates = Array(
+            repeating: templates[0],
+            count: CallContextTemplateStore.maximumTemplateCount + 1
+        )
+    }.write(to: templatesURL, options: .atomic)
+    do {
+        _ = try await store.loadTemplates()
+        Issue.record("Oversized template arrays must fail during bounded decoding")
+    } catch {
+        #expect(error is DecodingError)
+    }
+
+    try mutatedDocument {
+        var context = try #require($0[0]["context"] as? [String: Any])
+        context["participantNames"] = Array(
+            repeating: "",
+            count: CallContext.maximumEntryCount + 1
+        )
+        $0[0]["context"] = context
+    }.write(to: templatesURL, options: .atomic)
+    do {
+        _ = try await store.loadTemplates()
+        Issue.record("Oversized context arrays must fail during bounded decoding")
+    } catch {
+        #expect(error is DecodingError)
+    }
 }
 
 @Test func everyExportFormatOmitsAppliedCallContext() throws {

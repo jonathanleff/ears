@@ -118,16 +118,27 @@ import Testing
     )
     model.applyOneSessionContext(CallContext(participantNames: ["Private Person"]))
 
-    let template = try await model.saveContextTemplate(
+    let saveOperation = try model.saveContextTemplate(
         id: nil,
         name: "Interview",
         context: CallContext(vocabulary: ["XCODA"])
     )
+    #expect(model.isContextMutationInProgress)
+    #expect(!model.canStart)
+    model.startRecording()
+    #expect(model.state == .idle)
+    #expect(model.statusMessage.contains("Finish saving call context"))
+    let template = try await saveOperation.value
+    #expect(!model.isContextMutationInProgress)
     #expect(model.oneSessionCallContext.isEmpty)
     #expect(model.selectedContextTemplateID == template.id)
     #expect(model.reserveCallContextForStart().appliedContext?.source.kind == .savedTemplate)
 
-    try await model.deleteContextTemplate(id: template.id)
+    let deleteOperation = try model.deleteContextTemplate(id: template.id)
+    #expect(model.isContextMutationInProgress)
+    #expect(!model.canStart)
+    try await deleteOperation.value
+    #expect(!model.isContextMutationInProgress)
     #expect(model.selectedContextTemplateID == nil)
     #expect(model.oneSessionCallContext.isEmpty)
     #expect(model.reserveCallContextForStart().appliedContext == nil)
