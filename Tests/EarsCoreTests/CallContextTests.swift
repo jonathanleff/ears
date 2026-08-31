@@ -150,6 +150,42 @@ import Testing
     #expect(try await store.loadTemplates().isEmpty)
 }
 
+@Test func templateStoreBoundsNamesCountsAndDocumentReads() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = CallContextTemplateStore(baseURL: root)
+    let oversizedName = String(
+        repeating: "x",
+        count: CallContextTemplate.maximumNameUnicodeScalarCount + 1
+    )
+
+    await #expect(throws: CallContextTemplateStoreError.nameTooLong) {
+        _ = try await store.save(CallContextTemplate(
+            name: oversizedName,
+            context: CallContext(participantNames: ["Ada"])
+        ))
+    }
+
+    for index in 0..<CallContextTemplateStore.maximumTemplateCount {
+        _ = try await store.save(CallContextTemplate(
+            name: "Template \(index)",
+            context: CallContext(participantNames: ["Person \(index)"])
+        ))
+    }
+    await #expect(throws: CallContextTemplateStoreError.templateLimitReached) {
+        _ = try await store.save(CallContextTemplate(
+            name: "One too many",
+            context: CallContext(participantNames: ["Grace"])
+        ))
+    }
+
+    try Data(repeating: 0x20, count: CallContextTemplateStore.maximumDocumentByteCount + 1)
+        .write(to: await store.templatesURL, options: .atomic)
+    await #expect(throws: CallContextTemplateStoreError.documentTooLarge) {
+        _ = try await store.loadTemplates()
+    }
+}
+
 @Test func structuredExportsOmitAppliedCallContext() throws {
     let session = TranscriptSession(
         status: .ready,

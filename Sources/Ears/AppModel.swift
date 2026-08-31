@@ -11,6 +11,11 @@ enum TranscriptActionFeedback: Equatable {
 
 @MainActor
 final class AppModel: ObservableObject {
+    struct CallContextStartReservation {
+        let appliedContext: AppliedCallContext?
+        fileprivate let oneSessionRevision: Int
+    }
+
     @Published var state: AppSessionState = .idle
     @Published var currentSession: TranscriptSession?
     @Published var visibleSegments: [TranscriptSegment] = []
@@ -231,6 +236,31 @@ final class AppModel: ObservableObject {
             && currentRevision == capturedRevision
     }
 
+    func reserveCallContextForStart(appliedAt: Date = Date()) -> CallContextStartReservation {
+        CallContextStartReservation(
+            appliedContext: Self.appliedCallContext(
+                oneSessionContext: oneSessionCallContext,
+                selectedTemplate: selectedContextTemplate,
+                appliedAt: appliedAt
+            ),
+            oneSessionRevision: oneSessionCallContextRevision
+        )
+    }
+
+    func completeCallContextStart(
+        _ reservation: CallContextStartReservation,
+        succeeded: Bool
+    ) {
+        guard Self.shouldClearOneSessionContextAfterStart(
+            succeeded: succeeded,
+            appliedContext: reservation.appliedContext,
+            currentRevision: oneSessionCallContextRevision,
+            capturedRevision: reservation.oneSessionRevision
+        ) else { return }
+        oneSessionCallContext = CallContext()
+        oneSessionCallContextRevision &+= 1
+    }
+
     private func setSelectedContextTemplate(_ id: UUID?) {
         selectedContextTemplateID = id
         if let id {
@@ -267,8 +297,10 @@ final class AppModel: ObservableObject {
             contextTemplates = []
             setSelectedContextTemplate(nil)
             do {
-                try await contextTemplateStore.discardUnreadableDocument()
-                return "Saved call context templates were unreadable and have been reset. Recording remains available."
+                if let quarantineURL = try await contextTemplateStore.quarantineUnreadableDocument() {
+                    return "Saved call context templates were unreadable and reset. The original was preserved at \(quarantineURL.path). Recording remains available."
+                }
+                return "Saved call context templates were unreadable and reset. Recording remains available."
             } catch {
                 return "Saved call context templates could not be loaded or reset. Recording remains available."
             }
@@ -406,12 +438,8 @@ final class AppModel: ObservableObject {
 
         state = .preparing
         statusMessage = "Loading local model…"
-        let capturedOneSessionContext = oneSessionCallContext
-        let capturedOneSessionContextRevision = oneSessionCallContextRevision
-        let appliedContext = Self.appliedCallContext(
-            oneSessionContext: capturedOneSessionContext,
-            selectedTemplate: selectedContextTemplate
-        )
+        let contextReservation = reserveCallContextForStart()
+        let appliedContext = contextReservation.appliedContext
         let session = TranscriptSession(status: .recording, appliedCallContext: appliedContext)
         currentSession = session
         visibleSegments = []
@@ -458,21 +486,14 @@ final class AppModel: ObservableObject {
                     Task { @MainActor in await self?.handleCaptureEvent(event) }
                 }
                 state = .recording
-                if Self.shouldClearOneSessionContextAfterStart(
-                    succeeded: true,
-                    appliedContext: appliedContext,
-                    currentRevision: oneSessionCallContextRevision,
-                    capturedRevision: capturedOneSessionContextRevision
-                ) {
-                    oneSessionCallContext = CallContext()
-                    oneSessionCallContextRevision &+= 1
-                }
+                completeCallContextStart(contextReservation, succeeded: true)
                 statusMessage = experimentalPreparationWarning
                     ?? diarizationPreparationWarning
                     ?? "Recording system audio and microphone"
                 startTimer()
             } catch {
                 let startError = error
+                completeCallContextStart(contextReservation, succeeded: false)
                 var stopError: Error?
                 do {
                     try await capture.stop()

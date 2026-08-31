@@ -142,6 +142,7 @@ public struct CallContext: Codable, Hashable, Sendable {
 
 public struct CallContextTemplate: Identifiable, Codable, Hashable, Sendable {
     public static let currentSchemaVersion = 1
+    public static let maximumNameUnicodeScalarCount = 128
 
     public private(set) var schemaVersion: Int
     public let id: UUID
@@ -201,19 +202,28 @@ public struct AppliedCallContext: Codable, Hashable, Sendable {
 
 public enum CallContextTemplateStoreError: LocalizedError, Equatable {
     case emptyName
+    case nameTooLong
     case duplicateName
+    case templateLimitReached
+    case documentTooLarge
     case notFound(UUID)
 
     public var errorDescription: String? {
         switch self {
         case .emptyName: "A template name cannot be empty."
+        case .nameTooLong: "A template name cannot exceed 128 Unicode scalar values."
         case .duplicateName: "Template names must be unique."
+        case .templateLimitReached: "You can save up to 100 call context templates."
+        case .documentTooLarge: "Saved call context templates exceed the 16 MB storage limit."
         case let .notFound(id): "Template \(id.uuidString) was not found."
         }
     }
 }
 
 public actor CallContextTemplateStore {
+    public static let maximumTemplateCount = 100
+    public static let maximumDocumentByteCount = 16 * 1_024 * 1_024
+
     private struct Document: Codable {
         var schemaVersion: Int
         var templates: [CallContextTemplate]
@@ -231,10 +241,24 @@ public actor CallContextTemplateStore {
 
     public func loadTemplates() throws -> [CallContextTemplate] {
         guard FileManager.default.fileExists(atPath: templatesURL.path) else { return [] }
+        let file = try FileHandle(forReadingFrom: templatesURL)
+        defer { try? file.close() }
+        let data = try file.read(upToCount: Self.maximumDocumentByteCount + 1) ?? Data()
+        guard data.count <= Self.maximumDocumentByteCount else {
+            throw CallContextTemplateStoreError.documentTooLarge
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        return try decoder.decode(Document.self, from: Data(contentsOf: templatesURL)).templates
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let templates = try decoder.decode(Document.self, from: data).templates
+        guard templates.count <= Self.maximumTemplateCount else {
+            throw CallContextTemplateStoreError.templateLimitReached
+        }
+        guard templates.allSatisfy({
+            $0.name.unicodeScalars.count <= CallContextTemplate.maximumNameUnicodeScalarCount
+        }) else {
+            throw CallContextTemplateStoreError.nameTooLong
+        }
+        return templates.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     @discardableResult
@@ -242,6 +266,9 @@ public actor CallContextTemplateStore {
         var templates = try loadTemplates()
         let cleanedName = template.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedName.isEmpty else { throw CallContextTemplateStoreError.emptyName }
+        guard cleanedName.unicodeScalars.count <= CallContextTemplate.maximumNameUnicodeScalarCount else {
+            throw CallContextTemplateStoreError.nameTooLong
+        }
         guard !templates.contains(where: {
             $0.id != template.id && $0.name.caseInsensitiveCompare(cleanedName) == .orderedSame
         }) else { throw CallContextTemplateStoreError.duplicateName }
@@ -253,6 +280,9 @@ public actor CallContextTemplateStore {
         if let index = templates.firstIndex(where: { $0.id == saved.id }) {
             templates[index] = saved
         } else {
+            guard templates.count < Self.maximumTemplateCount else {
+                throw CallContextTemplateStoreError.templateLimitReached
+            }
             templates.append(saved)
         }
         try write(templates)
@@ -268,9 +298,13 @@ public actor CallContextTemplateStore {
         try write(templates)
     }
 
-    public func discardUnreadableDocument() throws {
-        guard FileManager.default.fileExists(atPath: templatesURL.path) else { return }
-        try FileManager.default.removeItem(at: templatesURL)
+    public func quarantineUnreadableDocument() throws -> URL? {
+        guard FileManager.default.fileExists(atPath: templatesURL.path) else { return nil }
+        let quarantineURL = directoryURL.appendingPathComponent(
+            "templates-unreadable-\(UUID().uuidString).json"
+        )
+        try FileManager.default.moveItem(at: templatesURL, to: quarantineURL)
+        return quarantineURL
     }
 
     private func write(_ templates: [CallContextTemplate]) throws {
@@ -279,6 +313,10 @@ public actor CallContextTemplateStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .secondsSince1970
         let document = Document(schemaVersion: 1, templates: templates)
-        try encoder.encode(document).write(to: templatesURL, options: .atomic)
+        let data = try encoder.encode(document)
+        guard data.count <= Self.maximumDocumentByteCount else {
+            throw CallContextTemplateStoreError.documentTooLarge
+        }
+        try data.write(to: templatesURL, options: .atomic)
     }
 }

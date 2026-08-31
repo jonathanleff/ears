@@ -84,6 +84,31 @@ import Testing
 }
 
 @MainActor
+@Test func appModelRecordingStartContextLifecycleClearsOnlyTheReservedDraft() throws {
+    let model = AppModel(automaticallyBootstrap: false)
+    let draft = CallContext(participantNames: ["Ada"])
+    model.applyOneSessionContext(draft)
+
+    let successful = model.reserveCallContextForStart(
+        appliedAt: Date(timeIntervalSince1970: 10)
+    )
+    #expect(successful.appliedContext?.context == draft.normalized)
+    #expect(successful.appliedContext?.source.kind == .oneSession)
+    model.completeCallContextStart(successful, succeeded: true)
+    #expect(model.oneSessionCallContext.isEmpty)
+
+    model.applyOneSessionContext(draft)
+    let failed = model.reserveCallContextForStart()
+    model.completeCallContextStart(failed, succeeded: false)
+    #expect(model.oneSessionCallContext == draft.normalized)
+
+    let preparing = model.reserveCallContextForStart()
+    model.applyOneSessionContext(draft)
+    model.completeCallContextStart(preparing, succeeded: true)
+    #expect(model.oneSessionCallContext == draft.normalized)
+}
+
+@MainActor
 @Test func malformedOptionalTemplatesDoNotEscapeBootstrapLoading() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -94,8 +119,14 @@ import Testing
 
     let warning = await model.loadContextTemplatesForBootstrap()
     #expect(model.contextTemplates.isEmpty)
-    #expect(warning?.contains("templates were unreadable and have been reset") == true)
+    #expect(warning?.contains("templates were unreadable and reset") == true)
     #expect(!FileManager.default.fileExists(atPath: await store.templatesURL.path))
+    let quarantined = try FileManager.default.contentsOfDirectory(
+        at: await store.directoryURL,
+        includingPropertiesForKeys: nil
+    ).filter { $0.lastPathComponent.hasPrefix("templates-unreadable-") }
+    #expect(quarantined.count == 1)
+    #expect(try String(contentsOf: quarantined[0], encoding: .utf8) == "not valid JSON")
 
     _ = try await store.save(CallContextTemplate(
         name: "Recovered",

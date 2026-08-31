@@ -914,6 +914,9 @@ private struct CallContextEditorSheet: View {
                             }
                         }
                         TextField("Template name", text: $templateName)
+                        Text("Template names are limited to 128 Unicode scalar values.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -930,7 +933,7 @@ private struct CallContextEditorSheet: View {
                         placeholder: "XCODA\nWhisperKit\nProject Atlas",
                         text: $vocabulary
                     )
-                    Text("Only normalized participant names and vocabulary guide local transcription. Duplicate entries are removed.")
+                    Text("Only participant names and vocabulary guide local transcription. Each list keeps up to 128 entries and 128 Unicode scalar values per entry; duplicate entries are removed and longer input is truncated.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -949,7 +952,7 @@ private struct CallContextEditorSheet: View {
                                     .stroke(.quaternary)
                             }
                     }
-                    Text("Purpose, outcomes, and instructions stay structured and local. They are not sent to Whisper or included in transcript exports.")
+                    Text("Purpose, outcomes, and instructions stay structured and local. They are limited to 8,000 Unicode scalar values per field, with longer input truncated. They are not sent to Whisper or included in transcript exports.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
