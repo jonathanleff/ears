@@ -631,6 +631,8 @@ private struct CoachingInspector: View {
     @ObservedObject var model: AppModel
     @State private var isConsentPresented = false
     @State private var isClearConfirmationPresented = false
+    @State private var consentSessionID: UUID?
+    @State private var consentModel = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -660,7 +662,12 @@ private struct CoachingInspector: View {
             }
         }
         .sheet(isPresented: $isConsentPresented) {
-            CoachingConsentSheet(model: model, isPresented: $isConsentPresented)
+            CoachingConsentSheet(
+                model: model,
+                expectedSessionID: consentSessionID,
+                configuredModel: consentModel,
+                isPresented: $isConsentPresented
+            )
         }
         .confirmationDialog(
             "Clear coaching context and results?",
@@ -718,7 +725,7 @@ private struct CoachingInspector: View {
             switch model.coachingMode {
             case .disabled:
                 Button(model.coachingRecord == nil ? "Enable…" : "Enable Again…") {
-                    isConsentPresented = true
+                    presentConsent()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.canEnableCoaching || !model.claudeExecutableAvailable)
@@ -749,11 +756,17 @@ private struct CoachingInspector: View {
                 if model.coachingMode == .active {
                     model.regenerateCoaching()
                 } else {
-                    isConsentPresented = true
+                    presentConsent()
                 }
             }
             .disabled(model.coachingIsWorking || !model.claudeExecutableAvailable)
         }
+    }
+
+    private func presentConsent() {
+        consentSessionID = model.currentSession?.id
+        consentModel = model.claudeModel
+        isConsentPresented = consentSessionID != nil
     }
 
     @ViewBuilder
@@ -857,6 +870,8 @@ private struct CoachingInspector: View {
 
 private struct CoachingConsentSheet: View {
     @ObservedObject var model: AppModel
+    let expectedSessionID: UUID?
+    let configuredModel: String
     @Binding var isPresented: Bool
 
     var body: some View {
@@ -872,7 +887,7 @@ private struct CoachingConsentSheet: View {
                 Label("Remote retention follows your Claude Code backend and provider settings.", systemImage: "person.crop.circle.badge.checkmark")
             }
             .font(.callout)
-            Text("Model: \(model.claudeModel.isEmpty ? "CLI default" : model.claudeModel)")
+            Text("Model: \(configuredModel.isEmpty ? "CLI default" : configuredModel)")
                 .font(.callout.monospaced())
                 .foregroundStyle(.secondary)
             Spacer()
@@ -881,11 +896,21 @@ private struct CoachingConsentSheet: View {
                 Button("Cancel", role: .cancel) { isPresented = false }
                     .keyboardShortcut(.cancelAction)
                 Button("Enable & Send") {
-                    model.enableCoaching()
+                    if let expectedSessionID {
+                        model.enableCoaching(
+                            for: expectedSessionID,
+                            configuredModel: configuredModel
+                        )
+                    }
                     isPresented = false
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
+                .disabled(
+                    model.currentSession?.id != expectedSessionID
+                        || model.claudeModel != configuredModel
+                        || !model.canEnableCoaching
+                )
             }
         }
         .padding(24)

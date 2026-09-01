@@ -57,7 +57,7 @@ Pre-call context is optional and local to this Mac. Templates are stored atomica
 
 Only normalized participant names and vocabulary influence local Whisper decoding. Ears keeps up to 128 entries per list and 128 Unicode scalar values per entry, trims empty entries, removes duplicates, filters special/control tokens, and caps the prompt to Whisper's supported token budget separately for each audio channel. Meeting purpose, desired outcomes, and instructions are limited to 8,000 Unicode scalar values per field; they remain structured context for future local coaching and never enter Whisper. Prompt state is cleared between calls.
 
-Plain text, Markdown, structured JSON, insertion, clipboard, and Google Docs exports omit call context. Ears does not transmit templates or snapshots. A one-session draft clears only after capture starts successfully; a failed start preserves it. Saved-template selection persists until changed or the template is deleted.
+Plain text, Markdown, structured JSON, insertion, clipboard, and Google Docs exports omit call context. Ears does not transmit templates; an applied snapshot is transmitted only when the user explicitly enables optional coaching as described below. A one-session draft clears only after capture starts successfully; a failed start preserves it. Saved-template selection persists until changed or the template is deleted.
 
 ### Optional Claude coaching
 

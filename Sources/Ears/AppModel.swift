@@ -539,8 +539,20 @@ final class AppModel: ObservableObject {
     }
 
     func enableCoaching() {
+        guard let session = currentSession else {
+            statusMessage = "Start or select a session before enabling coaching."
+            return
+        }
+        enableCoaching(for: session.id, configuredModel: claudeModel)
+    }
+
+    func enableCoaching(for expectedSessionID: UUID, configuredModel expectedModel: String) {
         guard canEnableCoaching, let session = currentSession else {
             statusMessage = "Wait until the session is ready before enabling coaching."
+            return
+        }
+        guard session.id == expectedSessionID, claudeModel == expectedModel else {
+            statusMessage = "The session or Claude model changed. Review consent again before enabling coaching."
             return
         }
         let executableURL = URL(
@@ -556,7 +568,7 @@ final class AppModel: ObservableObject {
         }
         coachingCoordinator?.disable()
         coachingCoordinator = coordinator
-        let model = claudeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = expectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
         coordinator.enable(session: session, configuredModel: model.isEmpty ? nil : model)
         coordinator.ingest(visibleSegments, speakerNames: session.speakerNames)
         if session.status == .ready {

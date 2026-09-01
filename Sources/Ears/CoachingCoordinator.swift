@@ -184,6 +184,13 @@ final class CoachingCoordinator: ObservableObject {
         }
         while generation == liveGeneration, mode == .active, !pending.isEmpty, !Task.isCancelled {
             let moments = nextChunk()
+            let requestMoments = moments.enumerated().map { index, moment in
+                CoachingTranscriptMoment(
+                    token: String(format: "T%04d", index + 1),
+                    evidence: moment.evidence,
+                    splitPart: moment.splitPart
+                )
+            }
             isWorking = true
             statusMessage = pending.isEmpty ? "Generating live coaching…" : "Coaching catching up"
             do {
@@ -192,7 +199,7 @@ final class CoachingCoordinator: ObservableObject {
                 guard generation == liveGeneration, mode == .active else { return }
                 let response = try await provider.live(LiveCoachingRequest(
                     context: context,
-                    moments: moments,
+                    moments: requestMoments,
                     stateSummary: rollingState,
                     configuredModel: configuredModel
                 ))

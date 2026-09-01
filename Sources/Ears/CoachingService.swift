@@ -3,6 +3,8 @@ import Darwin
 import Foundation
 
 struct CoachingTranscriptMoment: Codable, Hashable, Sendable {
+    static let maximumSpeakerNameUnicodeScalars = 128
+
     let token: String
     let evidence: CoachingEvidence
     let splitPart: Int?
@@ -40,11 +42,16 @@ struct CoachingTranscriptMoment: Codable, Hashable, Sendable {
                         startOffset: segment.startOffset,
                         endOffset: segment.endOffset,
                         source: segment.source,
-                        speakerName: speakerName,
+                        speakerName: boundedSpeakerName(speakerName),
                         quote: segment.text
                     )
                 )
             }
+    }
+
+    private static func boundedSpeakerName(_ value: String) -> String {
+        guard value.unicodeScalars.count > maximumSpeakerNameUnicodeScalars else { return value }
+        return String(String.UnicodeScalarView(value.unicodeScalars.prefix(maximumSpeakerNameUnicodeScalars)))
     }
 
     var fingerprint: String {
@@ -179,8 +186,10 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
             let handles = parentHandles
             lock.unlock()
             guard groupID > 0 else { return }
-            Darwin.kill(-groupID, SIGTERM)
+            let terminationResult = Darwin.kill(-groupID, SIGTERM)
+            let terminationError = errno
             for handle in handles { try? handle.close() }
+            guard terminationResult == 0 || terminationError != ESRCH else { return }
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
                 Darwin.kill(-groupID, SIGKILL)
                 for handle in handles { try? handle.close() }

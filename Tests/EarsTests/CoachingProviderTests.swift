@@ -35,6 +35,24 @@ import Testing
     #expect(moments[0].evidence.quote == "Final")
 }
 
+@Test func coachingMomentsBoundOutboundSpeakerNames() {
+    let speakerID = "remote-1"
+    let segment = TranscriptSegment(
+        source: .others,
+        startOffset: 0,
+        endOffset: 1,
+        text: "Final",
+        isFinal: true,
+        speakerAssignment: SpeakerAssignment(speakerID: speakerID, confidence: .high)
+    )
+    let moments = CoachingTranscriptMoment.make(
+        from: [segment],
+        speakerNames: [speakerID: String(repeating: "a", count: 1_000)]
+    )
+
+    #expect(moments[0].evidence.speakerName.unicodeScalars.count == 128)
+}
+
 // TS-6: Structured output may cite only transcript tokens present in the request.
 @Test func liveResponseParserDropsUnknownEvidenceAndReportsActualModel() throws {
     let moment = CoachingTranscriptMoment(
@@ -395,6 +413,33 @@ import Testing
 
     let transmitted = await provider.liveRequests.flatMap(\.moments).map(\.text)
     #expect(transmitted == ["Later", "Earlier"])
+}
+
+@MainActor
+@Test func pausedOutOfOrderMomentsReceiveUniqueRequestTokens() async throws {
+    let provider = RecordingCoachingProvider()
+    let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
+    coordinator.enable(session: TranscriptSession(status: .recording), configuredModel: nil)
+    coordinator.pause()
+    let later = TranscriptSegment(
+        source: .others,
+        startOffset: 2,
+        endOffset: 3,
+        text: "Later",
+        isFinal: true
+    )
+    coordinator.ingest([later], speakerNames: [:])
+    coordinator.ingest([
+        TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: "Earlier", isFinal: true),
+        later,
+    ], speakerNames: [:])
+
+    coordinator.resume()
+    try await waitUntil { await provider.liveRequestCount == 1 }
+
+    let request = try #require(await provider.liveRequests.first)
+    #expect(request.moments.map(\.text) == ["Later", "Earlier"])
+    #expect(request.moments.map(\.token) == ["T0001", "T0002"])
 }
 
 @MainActor

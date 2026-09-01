@@ -41,6 +41,27 @@ import Testing
 }
 
 @MainActor
+@Test func consentCannotEnableCoachingForAReplacementSession() {
+    let model = AppModel(
+        automaticallyBootstrap: false,
+        coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
+    )
+    let consentedSession = TranscriptSession(status: .ready)
+    model.currentSession = consentedSession
+    model.state = .ready
+    let consentedModel = model.claudeModel
+    let replacement = TranscriptSession(status: .ready)
+    model.currentSession = replacement
+
+    model.enableCoaching(for: consentedSession.id, configuredModel: consentedModel)
+
+    #expect(model.currentSession?.id == replacement.id)
+    #expect(model.currentSession?.coaching == nil)
+    #expect(model.coachingMode == .disabled)
+    #expect(model.statusMessage.contains("Review consent again"))
+}
+
+@MainActor
 @Test func clearCoachingPersistsForAFailedRecordingRecovery() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
