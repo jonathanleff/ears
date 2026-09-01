@@ -516,11 +516,12 @@ final class AppModel: ObservableObject {
             fileURLWithPath: NSString(string: claudeExecutablePath).expandingTildeInPath
         )
         let coordinator = CoachingCoordinator(provider: coachingProviderFactory(executableURL))
+        let coachingSessionID = session.id
         coachingObservation = coordinator.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
         coordinator.onRecordChange = { [weak self] record in
-            self?.applyCoachingRecord(record)
+            self?.applyCoachingRecord(record, for: coachingSessionID)
         }
         coachingCoordinator?.disable()
         coachingCoordinator = coordinator
@@ -1089,6 +1090,9 @@ final class AppModel: ObservableObject {
             state = .modelUnavailable("Download the local model before recovering this session.")
             return
         }
+        coachingCoordinator?.disable()
+        coachingCoordinator = nil
+        coachingObservation = nil
         recoveryOperations = operations
         state = .finalizing
         statusMessage = "Recovering interrupted transcript…"
@@ -1239,8 +1243,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func applyCoachingRecord(_ record: CoachingRecord?) {
+    private func applyCoachingRecord(_ record: CoachingRecord?, for expectedSessionID: UUID? = nil) {
         guard var session = currentSession else { return }
+        guard expectedSessionID == nil || expectedSessionID == session.id else { return }
         coachingMutationRevision &+= 1
         session.coaching = record
         currentSession = session

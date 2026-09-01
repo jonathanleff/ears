@@ -70,6 +70,38 @@ import Testing
     #expect(persisted?.failureReason == "Capture failed")
 }
 
+@MainActor
+@Test func staleCoachingCallbackCannotMutateAnotherSession() async throws {
+    let provider = AppModelSuspendedCoachingProvider()
+    let model = AppModel(
+        automaticallyBootstrap: false,
+        coachingProviderFactory: { _ in provider }
+    )
+    let first = TranscriptSession(
+        status: .recording,
+        segments: [
+            TranscriptSegment(source: .others, startOffset: 0, endOffset: 1, text: "Private A", isFinal: true),
+        ]
+    )
+    model.currentSession = first
+    model.visibleSegments = first.segments
+    model.enableCoaching()
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(1))
+    while await provider.requestCount == 0, clock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await provider.requestCount == 1)
+
+    let second = TranscriptSession(status: .ready)
+    model.currentSession = second
+    await provider.completeNext()
+    try await Task.sleep(for: .milliseconds(30))
+
+    #expect(model.currentSession?.id == second.id)
+    #expect(model.currentSession?.coaching == nil)
+}
+
 private struct AppModelNoOpCoachingProvider: CoachingProviding {
     func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse {
         LiveCoachingResponse(suggestions: [], stateSummary: "", actualModel: "test")
@@ -77,6 +109,41 @@ private struct AppModelNoOpCoachingProvider: CoachingProviding {
 
     func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse {
         PostCallCoachingResponse(analysis: PostCallAnalysis(), actualModel: "test")
+    }
+}
+
+private actor AppModelSuspendedCoachingProvider: CoachingProviding {
+    private(set) var requestCount = 0
+    private var pending: [(
+        request: LiveCoachingRequest,
+        continuation: CheckedContinuation<LiveCoachingResponse, Never>
+    )] = []
+
+    func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse {
+        requestCount += 1
+        return await withCheckedContinuation { continuation in
+            pending.append((request, continuation))
+        }
+    }
+
+    func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse {
+        PostCallCoachingResponse(analysis: PostCallAnalysis(), actualModel: "test")
+    }
+
+    func completeNext() {
+        guard !pending.isEmpty else { return }
+        let item = pending.removeFirst()
+        item.continuation.resume(returning: LiveCoachingResponse(
+            suggestions: [
+                LiveCoachingSuggestion(
+                    category: .followUp,
+                    message: "Private coaching for A",
+                    evidence: [item.request.moments[0].evidence]
+                ),
+            ],
+            stateSummary: "",
+            actualModel: "test"
+        ))
     }
 }
 
