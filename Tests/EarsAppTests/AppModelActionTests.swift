@@ -3,6 +3,36 @@ import EarsCore
 import Testing
 @testable import Ears
 
+// TS-10: Coaching requires an explicit per-session enable and Clear revokes that consent.
+@MainActor
+@Test func appModelCoachingIsOffPerSessionAndClearRevokesConsent() {
+    let model = AppModel(
+        automaticallyBootstrap: false,
+        coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
+    )
+    model.currentSession = TranscriptSession(status: .recording)
+
+    #expect(model.coachingMode == .disabled)
+    #expect(model.currentSession?.coaching == nil)
+    model.enableCoaching()
+    #expect(model.coachingMode == .active)
+    #expect(model.currentSession?.coaching?.provider.name == "Claude Code")
+
+    model.clearCoaching()
+    #expect(model.coachingMode == .disabled)
+    #expect(model.currentSession?.coaching == nil)
+}
+
+private struct AppModelNoOpCoachingProvider: CoachingProviding {
+    func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse {
+        LiveCoachingResponse(suggestions: [], stateSummary: "", actualModel: "test")
+    }
+
+    func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse {
+        PostCallCoachingResponse(analysis: PostCallAnalysis(), actualModel: "test")
+    }
+}
+
 @MainActor
 @Test func connectingGoogleAccountAcquiresActionLockSynchronously() {
     // PR #2 regression: interactive sign-in and Google export must not overlap.

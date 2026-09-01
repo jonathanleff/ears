@@ -1,0 +1,624 @@
+import EarsCore
+import Darwin
+import Foundation
+
+struct CoachingTranscriptMoment: Codable, Hashable, Sendable {
+    let token: String
+    let evidence: CoachingEvidence
+
+    var text: String { evidence.quote }
+
+    static func make(
+        from segments: [TranscriptSegment],
+        speakerNames: [String: String]
+    ) -> [CoachingTranscriptMoment] {
+        segments
+            .filter(\.isFinal)
+            .sorted { lhs, rhs in
+                lhs.startOffset == rhs.startOffset ? lhs.source.rawValue < rhs.source.rawValue : lhs.startOffset < rhs.startOffset
+            }
+            .enumerated()
+            .map { index, segment in
+                let speakerName: String
+                if segment.source == .me {
+                    speakerName = "Me"
+                } else if let speakerID = segment.speakerAssignment?.speakerID {
+                    speakerName = speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
+                } else {
+                    speakerName = "Others"
+                }
+                return CoachingTranscriptMoment(
+                    token: String(format: "T%04d", index + 1),
+                    evidence: CoachingEvidence(
+                        startOffset: segment.startOffset,
+                        endOffset: segment.endOffset,
+                        source: segment.source,
+                        speakerName: speakerName,
+                        quote: segment.text
+                    )
+                )
+            }
+    }
+
+    var fingerprint: String {
+        "\(evidence.source.rawValue)|\(evidence.startOffset)|\(evidence.endOffset)|\(evidence.quote)"
+    }
+}
+
+struct LiveCoachingRequest: Sendable {
+    let context: CallContext?
+    let moments: [CoachingTranscriptMoment]
+    let stateSummary: String
+    let configuredModel: String?
+}
+
+struct LiveCoachingResponse: Sendable {
+    let suggestions: [LiveCoachingSuggestion]
+    let stateSummary: String
+    let actualModel: String?
+}
+
+struct PostCallCoachingRequest: Sendable {
+    let context: CallContext?
+    let moments: [CoachingTranscriptMoment]
+    let configuredModel: String?
+}
+
+struct PostCallCoachingResponse: Sendable {
+    let analysis: PostCallAnalysis
+    let actualModel: String?
+}
+
+struct PostCallSynthesisRequest: Sendable {
+    let context: CallContext?
+    let draftAnalysis: PostCallAnalysis
+    let evidenceMoments: [CoachingTranscriptMoment]
+    let configuredModel: String?
+}
+
+protocol CoachingProviding: Sendable {
+    func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse
+    func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse
+    func synthesizePostCall(_ request: PostCallSynthesisRequest) async throws -> PostCallCoachingResponse
+}
+
+extension CoachingProviding {
+    func synthesizePostCall(_ request: PostCallSynthesisRequest) async throws -> PostCallCoachingResponse {
+        try await postCall(PostCallCoachingRequest(
+            context: request.context,
+            moments: request.evidenceMoments,
+            configuredModel: request.configuredModel
+        ))
+    }
+}
+
+struct CoachingProcessInvocation: Sendable {
+    let executableURL: URL
+    let arguments: [String]
+    let standardInput: Data
+    let timeout: Duration
+    let maximumOutputBytes: Int
+}
+
+struct CoachingProcessResult: Sendable {
+    let standardOutput: Data
+    let standardError: Data
+    let exitCode: Int32
+}
+
+protocol CoachingProcessRunning: Sendable {
+    func run(_ invocation: CoachingProcessInvocation) async throws -> CoachingProcessResult
+}
+
+enum CoachingProcessError: LocalizedError, Equatable {
+    case executableUnavailable(String)
+    case timedOut
+    case outputTooLarge
+    case failed(exitCode: Int32, message: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .executableUnavailable(path):
+            "Claude Code was not found at \(path). Choose its executable in Settings."
+        case .timedOut:
+            "Claude Code took too long to respond. Try again or choose a faster model."
+        case .outputTooLarge:
+            "Claude Code returned more data than Ears can safely process."
+        case let .failed(_, message):
+            message.isEmpty ? "Claude Code exited without producing coaching output." : "Claude Code failed: \(message)"
+        }
+    }
+}
+
+actor FoundationCoachingProcessRunner: CoachingProcessRunning {
+    private enum ProcessEvent: Sendable {
+        case exited(Int32)
+        case standardOutput(Data)
+        case standardError(Data)
+    }
+
+    private final class ProcessBox: @unchecked Sendable {
+        let process = Process()
+        private let lock = NSLock()
+
+        func stop() {
+            lock.lock()
+            let shouldStop = process.isRunning
+            if shouldStop { process.terminate() }
+            lock.unlock()
+            guard shouldStop else { return }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.forceKillIfNeeded()
+            }
+        }
+
+        private func forceKillIfNeeded() {
+            lock.lock()
+            defer { lock.unlock() }
+            guard process.isRunning else { return }
+            Darwin.kill(process.processIdentifier, SIGKILL)
+        }
+    }
+
+    func run(_ invocation: CoachingProcessInvocation) async throws -> CoachingProcessResult {
+        guard FileManager.default.isExecutableFile(atPath: invocation.executableURL.path) else {
+            throw CoachingProcessError.executableUnavailable(invocation.executableURL.path)
+        }
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Ears-Coaching-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let box = ProcessBox()
+        let inputURL = directory.appendingPathComponent("stdin.json")
+        try invocation.standardInput.write(to: inputURL, options: .atomic)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: inputURL.path
+        )
+        let inputHandle = try FileHandle(forReadingFrom: inputURL)
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        defer {
+            try? inputHandle.close()
+            try? outputPipe.fileHandleForReading.close()
+            try? errorPipe.fileHandleForReading.close()
+        }
+        box.process.executableURL = invocation.executableURL
+        box.process.arguments = invocation.arguments
+        box.process.currentDirectoryURL = directory
+        box.process.standardInput = inputHandle
+        box.process.standardOutput = outputPipe
+        box.process.standardError = errorPipe
+
+        do {
+            try box.process.run()
+        } catch {
+            throw CoachingProcessError.executableUnavailable(invocation.executableURL.path)
+        }
+        try? outputPipe.fileHandleForWriting.close()
+        try? errorPipe.fileHandleForWriting.close()
+
+        let result: CoachingProcessResult = try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: ProcessEvent.self) { group in
+                group.addTask {
+                    box.process.waitUntilExit()
+                    return .exited(box.process.terminationStatus)
+                }
+                group.addTask {
+                    try await Task.sleep(for: invocation.timeout)
+                    throw CoachingProcessError.timedOut
+                }
+                group.addTask {
+                    .standardOutput(try Self.readBounded(
+                        outputPipe.fileHandleForReading,
+                        maximumBytes: invocation.maximumOutputBytes
+                    ))
+                }
+                group.addTask {
+                    .standardError(try Self.readBounded(
+                        errorPipe.fileHandleForReading,
+                        maximumBytes: invocation.maximumOutputBytes
+                    ))
+                }
+                defer {
+                    group.cancelAll()
+                    box.stop()
+                }
+                var exitCode: Int32?
+                var standardOutput: Data?
+                var standardError: Data?
+                while let event = try await group.next() {
+                    switch event {
+                    case let .exited(code): exitCode = code
+                    case let .standardOutput(data): standardOutput = data
+                    case let .standardError(data): standardError = data
+                    }
+                    if let exitCode, let standardOutput, let standardError {
+                        return CoachingProcessResult(
+                            standardOutput: standardOutput,
+                            standardError: standardError,
+                            exitCode: exitCode
+                        )
+                    }
+                }
+                throw CoachingProcessError.timedOut
+            }
+        } onCancel: {
+            box.stop()
+        }
+        return result
+    }
+
+    private nonisolated static func readBounded(
+        _ handle: FileHandle,
+        maximumBytes: Int
+    ) throws -> Data {
+        var result = Data()
+        while true {
+            let remaining = maximumBytes - result.count
+            let data = handle.readData(ofLength: min(8_192, max(1, remaining + 1)))
+            guard !data.isEmpty else { return result }
+            result.append(data)
+            guard result.count <= maximumBytes else { throw CoachingProcessError.outputTooLarge }
+        }
+    }
+}
+
+struct ClaudeCodeCoachingProvider: CoachingProviding {
+    private struct PromptMoment: Encodable {
+        let token: String
+        let startSeconds: TimeInterval
+        let endSeconds: TimeInterval
+        let speaker: String
+        let source: String
+        let text: String
+    }
+
+    private struct LivePrompt: Encodable {
+        let task: String
+        let rules: [String]
+        let context: CallContext?
+        let stateSummary: String
+        let transcript: [PromptMoment]
+    }
+
+    private struct PostPrompt: Encodable {
+        let task: String
+        let rules: [String]
+        let context: CallContext?
+        let transcript: [PromptMoment]
+    }
+
+    private struct SynthesisPrompt: Encodable {
+        let task: String
+        let rules: [String]
+        let context: CallContext?
+        let draftAnalysis: PromptAnalysis
+        let citedTranscriptMoments: [PromptMoment]
+    }
+
+    private struct PromptFinding: Encodable {
+        let kind: CoachingFindingKind
+        let text: String
+        let evidenceTokens: [String]
+    }
+
+    private struct PromptAnalysis: Encodable {
+        let summary: [PromptFinding]
+        let decisions: [PromptFinding]
+        let actionItems: [PromptFinding]
+        let unresolvedQuestions: [PromptFinding]
+        let risks: [PromptFinding]
+        let feedback: [PromptFinding]
+    }
+
+    let executableURL: URL
+    let processRunner: any CoachingProcessRunning
+
+    init(
+        executableURL: URL,
+        processRunner: any CoachingProcessRunning = FoundationCoachingProcessRunner()
+    ) {
+        self.executableURL = executableURL
+        self.processRunner = processRunner
+    }
+
+    func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse {
+        let prompt = LivePrompt(
+            task: "Provide concise, non-disruptive live call coaching.",
+            rules: [
+                "Use only the supplied context and finalized transcript moments.",
+                "Every suggestion must cite one or more supplied transcript tokens.",
+                "Do not rewrite or modify the transcript.",
+                "Return only useful, timely suggestions and an updated bounded state summary.",
+            ],
+            context: request.context,
+            stateSummary: request.stateSummary,
+            transcript: promptMoments(request.moments)
+        )
+        let result = try await execute(
+            prompt: prompt,
+            model: request.configuredModel,
+            schema: Self.liveSchema,
+            timeout: .seconds(45)
+        )
+        return try ClaudeCodeResponseParser.live(data: result, moments: request.moments)
+    }
+
+    func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse {
+        let prompt = PostPrompt(
+            task: "Analyze this completed call for the participant who used Ears.",
+            rules: [
+                "Use only the supplied context and finalized transcript moments.",
+                "Classify each statement as fact, inference, or recommendation.",
+                "Cite supplied transcript tokens for transcript-grounded statements.",
+                "Separate summary, decisions, action items, unresolved questions, risks, and coaching feedback.",
+            ],
+            context: request.context,
+            transcript: promptMoments(request.moments)
+        )
+        let result = try await execute(
+            prompt: prompt,
+            model: request.configuredModel,
+            schema: Self.postSchema,
+            timeout: .seconds(180)
+        )
+        return try ClaudeCodeResponseParser.postCall(data: result, moments: request.moments)
+    }
+
+    func synthesizePostCall(_ request: PostCallSynthesisRequest) async throws -> PostCallCoachingResponse {
+        let prompt = SynthesisPrompt(
+            task: "Synthesize the chunk-level call analyses into one concise, non-duplicative analysis.",
+            rules: [
+                "Use only the supplied draft analysis, context, and cited transcript moments.",
+                "Preserve cross-chunk decisions, action items, unresolved questions, risks, and coaching themes.",
+                "Classify each statement as fact, inference, or recommendation.",
+                "Every statement must cite one or more supplied transcript tokens.",
+            ],
+            context: request.context,
+            draftAnalysis: promptAnalysis(
+                request.draftAnalysis,
+                evidenceMoments: request.evidenceMoments
+            ),
+            citedTranscriptMoments: promptMoments(request.evidenceMoments)
+        )
+        let result = try await execute(
+            prompt: prompt,
+            model: request.configuredModel,
+            schema: Self.synthesisSchema,
+            timeout: .seconds(180)
+        )
+        return try ClaudeCodeResponseParser.postCall(data: result, moments: request.evidenceMoments)
+    }
+
+    private func execute<Prompt: Encodable>(
+        prompt: Prompt,
+        model: String?,
+        schema: String,
+        timeout: Duration
+    ) async throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let input = try encoder.encode(prompt)
+        let command = ClaudeCodeCommand(model: model, jsonSchema: schema)
+        let result = try await processRunner.run(CoachingProcessInvocation(
+            executableURL: executableURL,
+            arguments: command.arguments,
+            standardInput: input,
+            timeout: timeout,
+            maximumOutputBytes: 2_000_000
+        ))
+        guard result.exitCode == 0 else {
+            let message = String(decoding: result.standardError.prefix(2_000), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw CoachingProcessError.failed(exitCode: result.exitCode, message: message)
+        }
+        return result.standardOutput
+    }
+
+    private func promptMoments(_ moments: [CoachingTranscriptMoment]) -> [PromptMoment] {
+        moments.map {
+            PromptMoment(
+                token: $0.token,
+                startSeconds: $0.evidence.startOffset,
+                endSeconds: $0.evidence.endOffset,
+                speaker: $0.evidence.speakerName,
+                source: $0.evidence.source.rawValue,
+                text: $0.evidence.quote
+            )
+        }
+    }
+
+    private func promptAnalysis(
+        _ analysis: PostCallAnalysis,
+        evidenceMoments: [CoachingTranscriptMoment]
+    ) -> PromptAnalysis {
+        let tokenByEvidence = Dictionary(
+            uniqueKeysWithValues: evidenceMoments.map { (evidenceKey($0.evidence), $0.token) }
+        )
+        func findings(_ values: [CoachingFinding]) -> [PromptFinding] {
+            values.compactMap { finding in
+                let tokens = finding.evidence.compactMap { tokenByEvidence[evidenceKey($0)] }
+                guard !tokens.isEmpty else { return nil }
+                return PromptFinding(kind: finding.kind, text: finding.text, evidenceTokens: tokens)
+            }
+        }
+        return PromptAnalysis(
+            summary: findings(analysis.summary),
+            decisions: findings(analysis.decisions),
+            actionItems: findings(analysis.actionItems),
+            unresolvedQuestions: findings(analysis.unresolvedQuestions),
+            risks: findings(analysis.risks),
+            feedback: findings(analysis.feedback)
+        )
+    }
+
+    private func evidenceKey(_ evidence: CoachingEvidence) -> String {
+        "\(evidence.source.rawValue)|\(evidence.startOffset)|\(evidence.endOffset)|\(evidence.quote)"
+    }
+
+    private static let liveSchema = """
+    {"type":"object","additionalProperties":false,"properties":{"stateSummary":{"type":"string","maxLength":8000},"suggestions":{"type":"array","maxItems":5,"items":{"type":"object","additionalProperties":false,"properties":{"category":{"type":"string","enum":["missedQuestion","unclearCommitment","followUp","pacing","goalAlignment"]},"message":{"type":"string","maxLength":500},"evidenceTokens":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string"}}},"required":["category","message","evidenceTokens"]}}},"required":["stateSummary","suggestions"]}
+    """
+
+    private static let postSchema = """
+    {"type":"object","additionalProperties":false,"properties":{"summary":{"$ref":"#/$defs/findings"},"decisions":{"$ref":"#/$defs/findings"},"actionItems":{"$ref":"#/$defs/findings"},"unresolvedQuestions":{"$ref":"#/$defs/findings"},"risks":{"$ref":"#/$defs/findings"},"feedback":{"$ref":"#/$defs/findings"}},"required":["summary","decisions","actionItems","unresolvedQuestions","risks","feedback"],"$defs":{"findings":{"type":"array","maxItems":3,"items":{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["fact","inference","recommendation"]},"text":{"type":"string","maxLength":300},"evidenceTokens":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"string"}}},"required":["kind","text","evidenceTokens"]}}}}
+    """
+
+    private static let synthesisSchema = """
+    {"type":"object","additionalProperties":false,"properties":{"summary":{"$ref":"#/$defs/findings"},"decisions":{"$ref":"#/$defs/findings"},"actionItems":{"$ref":"#/$defs/findings"},"unresolvedQuestions":{"$ref":"#/$defs/findings"},"risks":{"$ref":"#/$defs/findings"},"feedback":{"$ref":"#/$defs/findings"}},"required":["summary","decisions","actionItems","unresolvedQuestions","risks","feedback"],"$defs":{"findings":{"type":"array","maxItems":1,"items":{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["fact","inference","recommendation"]},"text":{"type":"string","maxLength":250},"evidenceTokens":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"string"}}},"required":["kind","text","evidenceTokens"]}}}}
+    """
+}
+
+struct ClaudeCodeCommand: Sendable {
+    let model: String?
+    let jsonSchema: String
+
+    var arguments: [String] {
+        var result = [
+            "--print",
+            "--safe-mode",
+            "--restricted",
+            "--tools", "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            "--input-format", "text",
+            "--output-format", "json",
+            "--json-schema", jsonSchema,
+        ]
+        if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            result += ["--model", model]
+        }
+        return result
+    }
+}
+
+enum ClaudeCodeResponseError: LocalizedError, Equatable {
+    case malformedOutput
+    case missingStructuredOutput
+
+    var errorDescription: String? {
+        switch self {
+        case .malformedOutput: "Claude Code returned malformed JSON. Try again or verify the CLI installation."
+        case .missingStructuredOutput: "Claude Code did not return the requested structured coaching output."
+        }
+    }
+}
+
+enum ClaudeCodeResponseParser {
+    private struct Envelope<Output: Decodable>: Decodable {
+        let structuredOutput: Output?
+        let modelUsage: [String: ModelUsage]?
+
+        enum CodingKeys: String, CodingKey {
+            case structuredOutput = "structured_output"
+            case modelUsage
+        }
+    }
+
+    private struct ModelUsage: Decodable {}
+
+    private struct LiveOutput: Decodable {
+        struct Suggestion: Decodable {
+            let category: LiveCoachingCategory
+            let message: String
+            let evidenceTokens: [String]
+        }
+
+        let stateSummary: String
+        let suggestions: [Suggestion]
+    }
+
+    private struct PostOutput: Decodable {
+        struct Finding: Decodable {
+            let kind: CoachingFindingKind
+            let text: String
+            let evidenceTokens: [String]
+        }
+
+        let summary: [Finding]
+        let decisions: [Finding]
+        let actionItems: [Finding]
+        let unresolvedQuestions: [Finding]
+        let risks: [Finding]
+        let feedback: [Finding]
+    }
+
+    static func live(data: Data, moments: [CoachingTranscriptMoment]) throws -> LiveCoachingResponse {
+        let envelope: Envelope<LiveOutput>
+        do {
+            envelope = try JSONDecoder().decode(Envelope<LiveOutput>.self, from: data)
+        } catch {
+            throw ClaudeCodeResponseError.malformedOutput
+        }
+        guard let output = envelope.structuredOutput else { throw ClaudeCodeResponseError.missingStructuredOutput }
+        let evidenceByToken = Dictionary(uniqueKeysWithValues: moments.map { ($0.token, $0.evidence) })
+        let suggestions = output.suggestions.compactMap { item -> LiveCoachingSuggestion? in
+            let evidence = item.evidenceTokens.compactMap { evidenceByToken[$0] }.map(boundedEvidence)
+            guard !evidence.isEmpty, evidence.count == item.evidenceTokens.count else { return nil }
+            return LiveCoachingSuggestion(
+                category: item.category,
+                message: bounded(item.message, maximumUnicodeScalars: 500),
+                evidence: evidence
+            )
+        }
+        return LiveCoachingResponse(
+            suggestions: suggestions,
+            stateSummary: bounded(output.stateSummary, maximumUnicodeScalars: 8_000),
+            actualModel: reportedModels(envelope.modelUsage)
+        )
+    }
+
+    static func postCall(data: Data, moments: [CoachingTranscriptMoment]) throws -> PostCallCoachingResponse {
+        let envelope: Envelope<PostOutput>
+        do {
+            envelope = try JSONDecoder().decode(Envelope<PostOutput>.self, from: data)
+        } catch {
+            throw ClaudeCodeResponseError.malformedOutput
+        }
+        guard let output = envelope.structuredOutput else { throw ClaudeCodeResponseError.missingStructuredOutput }
+        let evidenceByToken = Dictionary(uniqueKeysWithValues: moments.map { ($0.token, $0.evidence) })
+        func findings(_ items: [PostOutput.Finding]) -> [CoachingFinding] {
+            items.compactMap { item in
+                let evidence = item.evidenceTokens.compactMap { evidenceByToken[$0] }.map(boundedEvidence)
+                guard !evidence.isEmpty, evidence.count == item.evidenceTokens.count else { return nil }
+                return CoachingFinding(
+                    kind: item.kind,
+                    text: bounded(item.text, maximumUnicodeScalars: 300),
+                    evidence: evidence
+                )
+            }
+        }
+        return PostCallCoachingResponse(
+            analysis: PostCallAnalysis(
+                summary: findings(output.summary),
+                decisions: findings(output.decisions),
+                actionItems: findings(output.actionItems),
+                unresolvedQuestions: findings(output.unresolvedQuestions),
+                risks: findings(output.risks),
+                feedback: findings(output.feedback)
+            ),
+            actualModel: reportedModels(envelope.modelUsage)
+        )
+    }
+
+    private static func reportedModels(_ usage: [String: ModelUsage]?) -> String? {
+        guard let models = usage?.keys.sorted(), !models.isEmpty else { return nil }
+        return models.joined(separator: ", ")
+    }
+
+    private static func bounded(_ value: String, maximumUnicodeScalars: Int) -> String {
+        guard value.unicodeScalars.count > maximumUnicodeScalars else { return value }
+        return String(String.UnicodeScalarView(value.unicodeScalars.prefix(maximumUnicodeScalars)))
+    }
+
+    private static func boundedEvidence(_ evidence: CoachingEvidence) -> CoachingEvidence {
+        var result = evidence
+        result.quote = bounded(evidence.quote, maximumUnicodeScalars: 250)
+        return result
+    }
+}

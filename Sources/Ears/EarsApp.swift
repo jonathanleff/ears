@@ -62,6 +62,7 @@ private struct MainWindow: View {
     @State private var insertionRequest: InsertionRequest?
     @State private var isContextEditorPresented = false
     @State private var viewedCallContext: ViewedCallContextRequest?
+    @State private var isCoachingInspectorPresented = false
 
     var body: some View {
         NavigationSplitView {
@@ -233,6 +234,10 @@ private struct MainWindow: View {
         .sheet(item: $viewedCallContext) { request in
             AppliedCallContextSheet(appliedContext: request.appliedContext)
         }
+        .inspector(isPresented: $isCoachingInspectorPresented) {
+            CoachingInspector(model: model)
+                .inspectorColumnWidth(min: 300, ideal: 360, max: 440)
+        }
     }
 
     @ViewBuilder
@@ -388,6 +393,13 @@ private struct MainWindow: View {
             }
                 .disabled(!model.canStart)
                 .help("Set names, terminology, and goals for the next call")
+            Button {
+                isCoachingInspectorPresented.toggle()
+            } label: {
+                Label("Coaching", systemImage: "sparkles")
+            }
+            .disabled(model.currentSession == nil)
+            .help("Show live suggestions and post-call analysis")
             Button(model.isRecording ? "Stop" : "Start") { model.toggleRecording() }
                 .buttonStyle(.borderedProminent)
                 .tint(model.isRecording ? .red : .accentColor)
@@ -612,6 +624,267 @@ private struct MainWindow: View {
         case .failed, .permissionRequired, .modelUnavailable: .red
         default: .secondary
         }
+    }
+}
+
+private struct CoachingInspector: View {
+    @ObservedObject var model: AppModel
+    @State private var isConsentPresented = false
+    @State private var isClearConfirmationPresented = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    disclosure
+                    controls
+                    if let error = model.coachingErrorMessage {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .font(.callout)
+                            .accessibilityLabel("Coaching error: \(error)")
+                    }
+                    if model.coachingIsWorking {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(model.coachingStatusMessage)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    coachingContent
+                }
+                .padding(16)
+            }
+        }
+        .sheet(isPresented: $isConsentPresented) {
+            CoachingConsentSheet(model: model, isPresented: $isConsentPresented)
+        }
+        .confirmationDialog(
+            "Clear coaching context and results?",
+            isPresented: $isClearConfirmationPresented,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Coaching Data", role: .destructive) { model.clearCoaching() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes saved suggestions, analysis, provider state, and consent. The transcript and call context remain local.")
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Coaching", systemImage: "sparkles")
+                    .font(.headline)
+                Spacer()
+                Text(modeLabel)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(modeColor.opacity(0.15), in: Capsule())
+                    .foregroundStyle(modeColor)
+            }
+            Text(model.coachingStatusMessage)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+    }
+
+    private var disclosure: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent("Provider", value: "Claude Code")
+            LabeledContent("Model", value: model.coachingRecord?.provider.displayModel
+                ?? (model.claudeModel.isEmpty ? "CLI default" : model.claudeModel))
+            LabeledContent("Transmission", value: "Anthropic")
+            LabeledContent("Retention", value: "Saved with this session")
+            Text("Only applied context and finalized transcript text, timestamps, and speaker labels are sent. Audio and interim text stay on this Mac.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var controls: some View {
+        HStack(spacing: 8) {
+            switch model.coachingMode {
+            case .disabled:
+                Button(model.coachingRecord == nil ? "Enable…" : "Enable Again…") {
+                    isConsentPresented = true
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.currentSession == nil || !model.claudeExecutableAvailable)
+            case .active:
+                Button("Pause") { model.pauseCoaching() }
+                Button("Disable") { model.disableCoaching() }
+            case .paused:
+                Button(model.currentSession?.status == .ready ? "Resume & Analyze" : "Resume") {
+                    model.resumeCoaching()
+                }
+                    .buttonStyle(.borderedProminent)
+                Button("Disable") { model.disableCoaching() }
+            }
+            Spacer()
+            if model.coachingRecord != nil {
+                Button("Clear…", role: .destructive) { isClearConfirmationPresented = true }
+            }
+        }
+        if !model.claudeExecutableAvailable {
+            Label("Choose a valid Claude Code executable in Settings.", systemImage: "terminal")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+        if model.currentSession?.status == .ready, model.coachingRecord != nil {
+            Button("Regenerate Post-Call Analysis…") {
+                if model.coachingMode == .active {
+                    model.regenerateCoaching()
+                } else {
+                    isConsentPresented = true
+                }
+            }
+            .disabled(model.coachingIsWorking || !model.claudeExecutableAvailable)
+        }
+    }
+
+    @ViewBuilder
+    private var coachingContent: some View {
+        if let analysis = model.coachingRecord?.postCallAnalysis, !analysis.isEmpty {
+            analysisSection("Summary", findings: analysis.summary)
+            analysisSection("Decisions", findings: analysis.decisions)
+            analysisSection("Action Items", findings: analysis.actionItems)
+            analysisSection("Unresolved Questions", findings: analysis.unresolvedQuestions)
+            analysisSection("Risks", findings: analysis.risks)
+            analysisSection("Coaching Feedback", findings: analysis.feedback)
+        }
+        if let suggestions = model.coachingRecord?.liveSuggestions, !suggestions.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Live Suggestions").font(.headline)
+                ForEach(suggestions.reversed()) { suggestion in
+                    suggestionCard(suggestion)
+                }
+            }
+        } else if model.coachingRecord?.postCallAnalysis == nil, !model.coachingIsWorking {
+            ContentUnavailableView(
+                model.coachingMode == .disabled ? "Coaching Is Off" : "Waiting for Finalized Speech",
+                systemImage: "sparkles",
+                description: Text(model.coachingMode == .disabled
+                    ? "Enable coaching for this session when you are ready to send finalized transcript text."
+                    : "Suggestions will appear here without changing the transcript.")
+            )
+        }
+    }
+
+    private func suggestionCard(_ suggestion: LiveCoachingSuggestion) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(suggestion.category.displayName, systemImage: suggestion.category.systemImage)
+                .font(.caption.weight(.semibold))
+            Text(suggestion.message)
+                .fixedSize(horizontal: false, vertical: true)
+            evidenceList(suggestion.evidence)
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func analysisSection(_ title: String, findings: [CoachingFinding]) -> some View {
+        Group {
+            if !findings.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(title).font(.headline)
+                    ForEach(findings) { finding in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(finding.kind.displayName.uppercased())
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(findingColor(finding.kind))
+                            Text(finding.text).fixedSize(horizontal: false, vertical: true)
+                            evidenceList(finding.evidence)
+                        }
+                        .padding(12)
+                        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+        }
+    }
+
+    private func evidenceList(_ evidence: [CoachingEvidence]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(evidence) { item in
+                Text("\(TranscriptFormatter.timestamp(item.startOffset)) · \(item.speakerName): “\(item.quote)”")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var modeLabel: String {
+        switch model.coachingMode {
+        case .disabled: "Off"
+        case .active: "Active"
+        case .paused: "Paused"
+        }
+    }
+
+    private var modeColor: Color {
+        switch model.coachingMode {
+        case .disabled: .secondary
+        case .active: .green
+        case .paused: .orange
+        }
+    }
+
+    private func findingColor(_ kind: CoachingFindingKind) -> Color {
+        switch kind {
+        case .fact: .blue
+        case .inference: .orange
+        case .recommendation: .green
+        }
+    }
+}
+
+private struct CoachingConsentSheet: View {
+    @ObservedObject var model: AppModel
+    @Binding var isPresented: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Label("Enable Claude Coaching", systemImage: "network")
+                .font(.title2.weight(.semibold))
+            Text("Ears will send the applied call context and finalized transcript text—with timestamps and speaker labels—to Anthropic through your installed Claude Code CLI.")
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Audio and interim transcript text are never sent.", systemImage: "waveform.slash")
+                Label("Claude Code runs without tools, project files, plugins, hooks, or saved sessions.", systemImage: "lock.shield")
+                Label("Suggestions and analysis are saved locally with this session until you clear or delete it.", systemImage: "internaldrive")
+                Label("Anthropic-side retention follows your Claude account.", systemImage: "person.crop.circle.badge.checkmark")
+            }
+            .font(.callout)
+            Text("Model: \(model.claudeModel.isEmpty ? "CLI default" : model.claudeModel)")
+                .font(.callout.monospaced())
+                .foregroundStyle(.secondary)
+            Spacer()
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Enable & Send") {
+                    model.enableCoaching()
+                    isPresented = false
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 520, height: 360)
     }
 }
 
@@ -1343,6 +1616,29 @@ private struct SettingsView: View {
                     Button("Download and Verify Model") { model.downloadModel() }
                 }
                 Text("Once installed, transcription and speaker analysis run offline. Audio is never uploaded.")
+                    .foregroundStyle(.secondary)
+            }
+            Section("Claude coaching") {
+                TextField("Claude executable", text: $model.claudeExecutablePath)
+                    .font(.body.monospaced())
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityHint("Enter the full path to the installed Claude Code executable")
+                HStack {
+                    Label(
+                        model.claudeExecutableAvailable ? "Executable found" : "Executable not found",
+                        systemImage: model.claudeExecutableAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .foregroundStyle(model.claudeExecutableAvailable ? .green : .orange)
+                    Spacer()
+                    Button("Use Detected Path") {
+                        model.claudeExecutablePath = AppModel.defaultClaudeExecutablePath()
+                    }
+                }
+                TextField("Model alias or full ID (optional)", text: $model.claudeModel)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityHint("Leave empty to use the Claude Code CLI default model")
+                Text("Coaching is always off for a new call. Enabling it shows a consent sheet before finalized transcript text or call context is sent to Anthropic. Ears uses the CLI's existing authentication and stores no Anthropic credentials.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Section("Permissions") {

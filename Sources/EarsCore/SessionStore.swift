@@ -58,6 +58,22 @@ public actor SessionStore {
         try atomicWrite(record, to: url)
     }
 
+    @discardableResult
+    public func updateRecoveryCoaching(
+        id: UUID,
+        coaching: CoachingRecord?
+    ) throws -> RecoveryRecord? {
+        let url = recoveryManifestURL(for: id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        var record = try decoder.decode(RecoveryRecord.self, from: Data(contentsOf: url))
+        record.session.coaching = coaching
+        record.updatedAt = Date()
+        try atomicWrite(record, to: url)
+        return record
+    }
+
     public func save(_ session: TranscriptSession) throws {
         try prepareDirectories()
         var savedSession = session
@@ -146,6 +162,22 @@ public actor SessionStore {
     public func updateTranscript(id: UUID, userEdits: String) throws -> TranscriptSession {
         guard var existing = try session(id: id) else { throw SessionStoreError.sessionNotFound(id) }
         existing.userEdits = userEdits
+        try save(existing)
+        return existing
+    }
+
+    @discardableResult
+    public func updateCoaching(id: UUID, coaching: CoachingRecord) throws -> TranscriptSession {
+        guard var existing = try session(id: id) else { throw SessionStoreError.sessionNotFound(id) }
+        existing.coaching = coaching
+        try save(existing)
+        return existing
+    }
+
+    @discardableResult
+    public func clearCoaching(id: UUID) throws -> TranscriptSession {
+        guard var existing = try session(id: id) else { throw SessionStoreError.sessionNotFound(id) }
+        existing.coaching = nil
         try save(existing)
         return existing
     }

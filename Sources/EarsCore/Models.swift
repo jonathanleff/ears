@@ -158,6 +158,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
     public var diarizationEnabled: Bool
     public var diarizationEngine: DiarizationEngine?
     public let appliedCallContext: AppliedCallContext?
+    public var coaching: CoachingRecord?
 
     public init(
         id: UUID = UUID(),
@@ -170,7 +171,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         speakerNames: [String: String] = [:],
         diarizationEnabled: Bool = true,
         diarizationEngine: DiarizationEngine? = nil,
-        appliedCallContext: AppliedCallContext? = nil
+        appliedCallContext: AppliedCallContext? = nil,
+        coaching: CoachingRecord? = nil
     ) {
         self.id = id
         self.title = title
@@ -183,6 +185,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         self.diarizationEnabled = diarizationEnabled
         self.diarizationEngine = diarizationEngine
         self.appliedCallContext = appliedCallContext
+        self.coaching = coaching
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -197,6 +200,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         case diarizationEnabled
         case diarizationEngine
         case appliedCallContext
+        case coaching
     }
 
     public init(from decoder: Decoder) throws {
@@ -213,6 +217,7 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
             ?? segments.contains { $0.source == .others && $0.speakerAssignment?.speakerID != nil }
         diarizationEngine = try container.decodeIfPresent(DiarizationEngine.self, forKey: .diarizationEngine)
         appliedCallContext = try container.decodeIfPresent(AppliedCallContext.self, forKey: .appliedCallContext)
+        coaching = try container.decodeIfPresent(CoachingRecord.self, forKey: .coaching)
     }
 }
 

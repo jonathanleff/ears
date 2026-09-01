@@ -41,6 +41,7 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 - Press `⌥⌘R` or choose **Start Recording** from the menu bar.
 - Optionally choose **Context…** before starting. **This session only** applies a one-call draft; **Saved template** stores reusable context locally and remains selected for future calls. Starting never requires context.
 - Keep the transcript window open to see live, timestamped hypotheses. Remote speech stays labeled `Others` while recording; dim text is still unstable.
+- Open **Coaching** to optionally enable Claude Code for the current call. Ears shows a consent sheet before sending applied context or finalized transcript text to Anthropic; coaching is off again for every new call.
 - Watch the independent **Me** and **Others** meters to confirm that both inputs are arriving. Amber text with a warning icon is low confidence and must be corroborated before Ears keeps it.
 - Press `⌥⌘R` or **Stop** to finalize.
 - Rename detected speakers from the ready-state speaker list. Renames update label prefixes atomically without rerunning inference or replacing body edits.
@@ -57,6 +58,14 @@ Pre-call context is optional and local to this Mac. Templates are stored atomica
 Only normalized participant names and vocabulary influence local Whisper decoding. Ears keeps up to 128 entries per list and 128 Unicode scalar values per entry, trims empty entries, removes duplicates, filters special/control tokens, and caps the prompt to Whisper's supported token budget separately for each audio channel. Meeting purpose, desired outcomes, and instructions are limited to 8,000 Unicode scalar values per field; they remain structured context for future local coaching and never enter Whisper. Prompt state is cleared between calls.
 
 Plain text, Markdown, structured JSON, insertion, clipboard, and Google Docs exports omit call context. Ears does not transmit templates or snapshots. A one-session draft clears only after capture starts successfully; a failed start preserves it. Saved-template selection persists until changed or the template is deleted.
+
+### Optional Claude coaching
+
+Live and post-call coaching requires a separately installed and authenticated Claude Code CLI. In Settings, choose its executable path and optionally enter a model alias or full model ID. Leaving the model empty uses the CLI default. Ears stores no Anthropic credentials.
+
+Coaching is off by default for each session. Enabling it explicitly sends only the applied call context and finalized transcript text, timestamps, source channel, and speaker labels to Anthropic. Audio, interim transcript hypotheses, diagnostics, repository files, and unrelated local files are not sent. The CLI runs in non-interactive safe/restricted mode with tools, plugins, hooks, MCP servers, project instructions, and session persistence disabled; prompt content is delivered through standard input rather than command arguments.
+
+**Pause** queues finalized transcript moments and catches up after resume. **Disable** stops requests and suppresses automatic post-call analysis while retaining results already saved with the session. **Clear Coaching Data** cancels work and removes consent, suggestions, analysis, and provider state without deleting the transcript or applied context. Re-enabling or regenerating after Clear requires consent again. Deleting a session deletes its coaching record, while every transcript export continues to omit coaching data. Anthropic-side retention follows the user's Claude account.
 
 ### Local transcription diagnostics
 
