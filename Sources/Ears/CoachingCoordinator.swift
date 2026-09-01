@@ -190,13 +190,13 @@ final class CoachingCoordinator: ObservableObject {
                 try await enforceLiveInterval()
                 try Task.checkCancellation()
                 guard generation == liveGeneration, mode == .active else { return }
-                lastLiveRequestAt = ContinuousClock().now
                 let response = try await provider.live(LiveCoachingRequest(
                     context: context,
                     moments: moments,
                     stateSummary: rollingState,
                     configuredModel: configuredModel
                 ))
+                lastLiveRequestAt = ContinuousClock().now
                 guard !Task.isCancelled, generation == liveGeneration, mode == .active else {
                     requeueIfRequested(moments, generation: generation)
                     return
@@ -359,7 +359,8 @@ final class CoachingCoordinator: ObservableObject {
                 evidence.quote = String(String.UnicodeScalarView(scalars[start..<end]))
                 result.append(CoachingTranscriptMoment(
                     token: "\(moment.token).\(part)",
-                    evidence: evidence
+                    evidence: evidence,
+                    splitPart: part
                 ))
                 start = end
                 part += 1

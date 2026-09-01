@@ -5,6 +5,13 @@ import Foundation
 struct CoachingTranscriptMoment: Codable, Hashable, Sendable {
     let token: String
     let evidence: CoachingEvidence
+    let splitPart: Int?
+
+    init(token: String, evidence: CoachingEvidence, splitPart: Int? = nil) {
+        self.token = token
+        self.evidence = evidence
+        self.splitPart = splitPart
+    }
 
     var text: String { evidence.quote }
 
@@ -41,7 +48,7 @@ struct CoachingTranscriptMoment: Codable, Hashable, Sendable {
     }
 
     var fingerprint: String {
-        "\(token)|\(evidence.source.rawValue)|\(evidence.startOffset)|\(evidence.endOffset)|\(evidence.quote)"
+        "\(evidence.source.rawValue)|\(evidence.startOffset)|\(evidence.endOffset)|\(splitPart ?? 0)|\(evidence.quote)"
     }
 }
 
@@ -174,19 +181,10 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
             guard groupID > 0 else { return }
             Darwin.kill(-groupID, SIGTERM)
             for handle in handles { try? handle.close() }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.forceKillIfNeeded()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
+                Darwin.kill(-groupID, SIGKILL)
+                for handle in handles { try? handle.close() }
             }
-        }
-
-        private func forceKillIfNeeded() {
-            lock.lock()
-            let groupID = processGroupID
-            let handles = parentHandles
-            lock.unlock()
-            guard groupID > 0 else { return }
-            Darwin.kill(-groupID, SIGKILL)
-            for handle in handles { try? handle.close() }
         }
     }
 

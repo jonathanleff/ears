@@ -169,13 +169,13 @@ import Testing
     await #expect(throws: CoachingProcessError.timedOut) {
         try await runner.run(CoachingProcessInvocation(
             executableURL: URL(fileURLWithPath: "/bin/sh"),
-            arguments: ["-c", "(sleep 0.4; touch \"$1\") & wait", "sh", marker.path],
+            arguments: ["-c", "(trap \"\" TERM; sleep 0.6; touch \"$1\") & wait", "sh", marker.path],
             standardInput: Data(),
             timeout: .milliseconds(20),
             maximumOutputBytes: 1_000
         ))
     }
-    try await Task.sleep(for: .milliseconds(600))
+    try await Task.sleep(for: .milliseconds(800))
     #expect(!FileManager.default.fileExists(atPath: marker.path))
 }
 
@@ -371,6 +371,30 @@ import Testing
     try await waitUntil { await provider.requestCount == 2 }
     let requestTimes = await provider.requestTimes
     #expect(requestTimes[0].duration(to: requestTimes[1]) >= .milliseconds(80))
+}
+
+@MainActor
+@Test func outOfOrderFinalizationDoesNotRetransmitAcknowledgedMoments() async throws {
+    let provider = RecordingCoachingProvider()
+    let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
+    coordinator.enable(session: TranscriptSession(status: .recording), configuredModel: nil)
+    let later = TranscriptSegment(
+        source: .others,
+        startOffset: 2,
+        endOffset: 3,
+        text: "Later",
+        isFinal: true
+    )
+    coordinator.ingest([later], speakerNames: [:])
+    try await waitUntil { await provider.liveRequestCount == 1 }
+    coordinator.ingest([
+        TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: "Earlier", isFinal: true),
+        later,
+    ], speakerNames: [:])
+    try await waitUntil { await provider.liveRequestCount == 2 }
+
+    let transmitted = await provider.liveRequests.flatMap(\.moments).map(\.text)
+    #expect(transmitted == ["Later", "Earlier"])
 }
 
 @MainActor
