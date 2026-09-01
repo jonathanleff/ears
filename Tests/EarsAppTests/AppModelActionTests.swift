@@ -87,6 +87,15 @@ import Testing
     #expect(model.coachingPersistenceError != nil)
     #expect(model.canClearCoaching)
 
+    let otherSession = TranscriptSession(status: .ready)
+    model.currentSession = otherSession
+    #expect(model.coachingPersistenceError == nil)
+    #expect(!model.canClearCoaching)
+
+    model.currentSession = session
+    #expect(model.coachingPersistenceError != nil)
+    #expect(model.canClearCoaching)
+
     try await store.save(session)
     await model.clearCoaching()
 

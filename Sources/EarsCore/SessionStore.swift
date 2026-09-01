@@ -69,7 +69,6 @@ public actor SessionStore {
         decoder.dateDecodingStrategy = .secondsSince1970
         var record = try decoder.decode(RecoveryRecord.self, from: Data(contentsOf: url))
         record.session.coaching = coaching
-        record.updatedAt = Date()
         try atomicWrite(record, to: url)
         return record
     }

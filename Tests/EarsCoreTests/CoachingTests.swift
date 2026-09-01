@@ -68,10 +68,12 @@ import Testing
     defer { try? FileManager.default.removeItem(at: root) }
     let store = SessionStore(baseURL: root)
     let session = TranscriptSession(status: .recording, userEdits: "Keep me")
+    let recoveryTimestamp = Date(timeIntervalSince1970: 123_456)
     let recovery = RecoveryRecord(
         session: session,
         microphoneAudioPath: "microphone.caf",
         systemAudioPath: "system.caf",
+        updatedAt: recoveryTimestamp,
         audioActivityState: .meaningful,
         failureReason: "Keep this diagnostic",
         microphoneCaptureState: .incomplete
@@ -88,10 +90,12 @@ import Testing
     #expect(updated.failureReason == "Keep this diagnostic")
     #expect(updated.microphoneCaptureState == .incomplete)
     #expect(updated.session.coaching == coaching)
+    #expect(updated.updatedAt == recoveryTimestamp)
 
     let cleared = try #require(try await store.updateRecoveryCoaching(id: session.id, coaching: nil))
     #expect(cleared.session.coaching == nil)
     #expect(cleared.failureReason == "Keep this diagnostic")
+    #expect(cleared.updatedAt == recoveryTimestamp)
 }
 
 // TS-3: Transcript exports never include retained coaching content.
