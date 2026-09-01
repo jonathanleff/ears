@@ -74,7 +74,7 @@ final class AppModel: ObservableObject {
     }
     private var oneSessionCallContextRevision = 0
 
-    let store = SessionStore()
+    let store: SessionStore
     private let contextTemplateStore: CallContextTemplateStore
     let tracker = FrontmostApplicationTracker()
     let googleAccount = GoogleAccountService()
@@ -313,10 +313,12 @@ final class AppModel: ObservableObject {
     }
 
     init(
+        sessionStore: SessionStore = SessionStore(),
         contextTemplateStore: CallContextTemplateStore = CallContextTemplateStore(),
         automaticallyBootstrap: Bool = true,
         coachingProviderFactory: ((URL) -> any CoachingProviding)? = nil
     ) {
+        store = sessionStore
         self.contextTemplateStore = contextTemplateStore
         let savedExecutable = UserDefaults.standard.string(forKey: "EarsClaudeExecutablePath")
         claudeExecutablePath = savedExecutable ?? Self.defaultClaudeExecutablePath()
@@ -747,7 +749,15 @@ final class AppModel: ObservableObject {
                     preserveMicrophoneAudio: activeRecovery?.isMicrophoneCaptureComplete == false
                 )
                 activeRecovery = nil
-                try await reconcileFinalizedCoaching(in: &session)
+                var coachingPersistenceWarning: String?
+                do {
+                    try await reconcileFinalizedCoaching(in: &session)
+                } catch {
+                    session.coaching = currentSession?.id == session.id
+                        ? currentSession?.coaching
+                        : session.coaching
+                    coachingPersistenceWarning = "Transcript finalized, but coaching data could not be reconciled: \(error.localizedDescription)"
+                }
                 currentSession = session
                 visibleSegments = segments
                 editedTranscript = processed
@@ -761,6 +771,7 @@ final class AppModel: ObservableObject {
                     captureDiagnosticsWarning,
                     microphoneIncompleteWarning,
                     diarizationDiagnosticsWarning,
+                    coachingPersistenceWarning,
                     finalizationMetrics
                 ]
                     .compactMap { $0 }
@@ -1234,10 +1245,15 @@ final class AppModel: ObservableObject {
         session.coaching = record
         currentSession = session
         let shouldUpdateRecovery = activeRecovery?.session.id == session.id
+            || recoveries.contains { $0.session.id == session.id }
         if var recovery = activeRecovery, shouldUpdateRecovery {
             recovery.session.coaching = record
             recovery.updatedAt = Date()
             activeRecovery = recovery
+        }
+        if let index = recoveries.firstIndex(where: { $0.session.id == session.id }) {
+            recoveries[index].session.coaching = record
+            recoveries[index].updatedAt = Date()
         }
         guard shouldUpdateRecovery || session.status == .ready else { return }
         let previousPersistence = coachingPersistenceTask
@@ -1270,6 +1286,7 @@ final class AppModel: ObservableObject {
             let latestRecord = currentSession?.id == session.id
                 ? currentSession?.coaching
                 : session.coaching
+            if session.coaching == latestRecord, revision == coachingMutationRevision { return }
             session.coaching = latestRecord
             if let latestRecord {
                 _ = try await store.updateCoaching(id: session.id, coaching: latestRecord)

@@ -23,6 +23,53 @@ import Testing
     #expect(model.currentSession?.coaching == nil)
 }
 
+@MainActor
+@Test func clearCoachingPersistsForAFailedRecordingRecovery() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let coaching = CoachingRecord(
+        consentedAt: Date(),
+        provider: CoachingProviderIdentity(name: "Claude Code", configuredModel: nil, actualModel: nil)
+    )
+    let session = TranscriptSession(status: .recording, coaching: coaching)
+    let recovery = RecoveryRecord(
+        session: session,
+        microphoneAudioPath: "microphone.caf",
+        systemAudioPath: "system.caf",
+        failureReason: "Capture failed"
+    )
+    _ = try await store.audioURLs(for: session.id)
+    try await store.writeRecovery(recovery)
+    let model = AppModel(
+        sessionStore: store,
+        automaticallyBootstrap: false,
+        coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
+    )
+    model.currentSession = session
+    model.recoveries = [recovery]
+    model.state = .failed("Capture failed")
+
+    model.clearCoaching()
+
+    let manifestURL = root
+        .appendingPathComponent("Recovery", isDirectory: true)
+        .appendingPathComponent(session.id.uuidString, isDirectory: true)
+        .appendingPathComponent("recovery.json")
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(1))
+    var persisted: RecoveryRecord?
+    while clock.now < deadline {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        persisted = try? decoder.decode(RecoveryRecord.self, from: Data(contentsOf: manifestURL))
+        if persisted?.session.coaching == nil { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(persisted?.session.coaching == nil)
+    #expect(persisted?.failureReason == "Capture failed")
+}
+
 private struct AppModelNoOpCoachingProvider: CoachingProviding {
     func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse {
         LiveCoachingResponse(suggestions: [], stateSummary: "", actualModel: "test")

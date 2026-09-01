@@ -461,15 +461,15 @@ struct ClaudeCodeCoachingProvider: CoachingProviding {
     }
 
     private static let liveSchema = """
-    {"type":"object","additionalProperties":false,"properties":{"stateSummary":{"type":"string","maxLength":8000},"suggestions":{"type":"array","maxItems":5,"items":{"type":"object","additionalProperties":false,"properties":{"category":{"type":"string","enum":["missedQuestion","unclearCommitment","followUp","pacing","goalAlignment"]},"message":{"type":"string","maxLength":500},"evidenceTokens":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string"}}},"required":["category","message","evidenceTokens"]}}},"required":["stateSummary","suggestions"]}
+    {"type":"object","additionalProperties":false,"properties":{"stateSummary":{"type":"string","maxLength":8000},"suggestions":{"type":"array","maxItems":5,"items":{"type":"object","additionalProperties":false,"properties":{"category":{"type":"string","enum":["missedQuestion","unclearCommitment","followUp","pacing","goalAlignment"]},"message":{"type":"string","maxLength":500},"evidenceTokens":{"type":"array","minItems":1,"maxItems":3,"uniqueItems":true,"items":{"type":"string"}}},"required":["category","message","evidenceTokens"]}}},"required":["stateSummary","suggestions"]}
     """
 
     private static let postSchema = """
-    {"type":"object","additionalProperties":false,"properties":{"summary":{"$ref":"#/$defs/findings"},"decisions":{"$ref":"#/$defs/findings"},"actionItems":{"$ref":"#/$defs/findings"},"unresolvedQuestions":{"$ref":"#/$defs/findings"},"risks":{"$ref":"#/$defs/findings"},"feedback":{"$ref":"#/$defs/findings"}},"required":["summary","decisions","actionItems","unresolvedQuestions","risks","feedback"],"$defs":{"findings":{"type":"array","maxItems":3,"items":{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["fact","inference","recommendation"]},"text":{"type":"string","maxLength":300},"evidenceTokens":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"string"}}},"required":["kind","text","evidenceTokens"]}}}}
+    {"type":"object","additionalProperties":false,"properties":{"summary":{"$ref":"#/$defs/findings"},"decisions":{"$ref":"#/$defs/findings"},"actionItems":{"$ref":"#/$defs/findings"},"unresolvedQuestions":{"$ref":"#/$defs/findings"},"risks":{"$ref":"#/$defs/findings"},"feedback":{"$ref":"#/$defs/findings"}},"required":["summary","decisions","actionItems","unresolvedQuestions","risks","feedback"],"$defs":{"findings":{"type":"array","maxItems":3,"items":{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["fact","inference","recommendation"]},"text":{"type":"string","maxLength":300},"evidenceTokens":{"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":{"type":"string"}}},"required":["kind","text","evidenceTokens"]}}}}
     """
 
     private static let synthesisSchema = """
-    {"type":"object","additionalProperties":false,"properties":{"summary":{"$ref":"#/$defs/findings"},"decisions":{"$ref":"#/$defs/findings"},"actionItems":{"$ref":"#/$defs/findings"},"unresolvedQuestions":{"$ref":"#/$defs/findings"},"risks":{"$ref":"#/$defs/findings"},"feedback":{"$ref":"#/$defs/findings"}},"required":["summary","decisions","actionItems","unresolvedQuestions","risks","feedback"],"$defs":{"findings":{"type":"array","maxItems":1,"items":{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["fact","inference","recommendation"]},"text":{"type":"string","maxLength":250},"evidenceTokens":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"string"}}},"required":["kind","text","evidenceTokens"]}}}}
+    {"type":"object","additionalProperties":false,"properties":{"summary":{"$ref":"#/$defs/findings"},"decisions":{"$ref":"#/$defs/findings"},"actionItems":{"$ref":"#/$defs/findings"},"unresolvedQuestions":{"$ref":"#/$defs/findings"},"risks":{"$ref":"#/$defs/findings"},"feedback":{"$ref":"#/$defs/findings"}},"required":["summary","decisions","actionItems","unresolvedQuestions","risks","feedback"],"$defs":{"findings":{"type":"array","maxItems":1,"items":{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["fact","inference","recommendation"]},"text":{"type":"string","maxLength":250},"evidenceTokens":{"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":{"type":"string"}}},"required":["kind","text","evidenceTokens"]}}}}
     """
 }
 
@@ -558,8 +558,9 @@ enum ClaudeCodeResponseParser {
         guard let output = envelope.structuredOutput else { throw ClaudeCodeResponseError.missingStructuredOutput }
         let evidenceByToken = Dictionary(uniqueKeysWithValues: moments.map { ($0.token, $0.evidence) })
         let suggestions = output.suggestions.compactMap { item -> LiveCoachingSuggestion? in
-            let evidence = item.evidenceTokens.compactMap { evidenceByToken[$0] }.map(boundedEvidence)
-            guard !evidence.isEmpty, evidence.count == item.evidenceTokens.count else { return nil }
+            let tokens = uniqueTokens(item.evidenceTokens)
+            let evidence = tokens.compactMap { evidenceByToken[$0] }.map(boundedEvidence)
+            guard !evidence.isEmpty, evidence.count == tokens.count else { return nil }
             return LiveCoachingSuggestion(
                 category: item.category,
                 message: bounded(item.message, maximumUnicodeScalars: 500),
@@ -584,8 +585,9 @@ enum ClaudeCodeResponseParser {
         let evidenceByToken = Dictionary(uniqueKeysWithValues: moments.map { ($0.token, $0.evidence) })
         func findings(_ items: [PostOutput.Finding]) -> [CoachingFinding] {
             items.compactMap { item in
-                let evidence = item.evidenceTokens.compactMap { evidenceByToken[$0] }.map(boundedEvidence)
-                guard !evidence.isEmpty, evidence.count == item.evidenceTokens.count else { return nil }
+                let tokens = uniqueTokens(item.evidenceTokens)
+                let evidence = tokens.compactMap { evidenceByToken[$0] }.map(boundedEvidence)
+                guard !evidence.isEmpty, evidence.count == tokens.count else { return nil }
                 return CoachingFinding(
                     kind: item.kind,
                     text: bounded(item.text, maximumUnicodeScalars: 300),
@@ -609,6 +611,11 @@ enum ClaudeCodeResponseParser {
     private static func reportedModels(_ usage: [String: ModelUsage]?) -> String? {
         guard let models = usage?.keys.sorted(), !models.isEmpty else { return nil }
         return models.joined(separator: ", ")
+    }
+
+    private static func uniqueTokens(_ tokens: [String]) -> [String] {
+        var seen: Set<String> = []
+        return tokens.filter { seen.insert($0).inserted }
     }
 
     private static func bounded(_ value: String, maximumUnicodeScalars: Int) -> String {

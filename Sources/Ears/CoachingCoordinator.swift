@@ -71,6 +71,8 @@ final class CoachingCoordinator: ObservableObject {
         mode = .paused
         if liveTask != nil { liveGenerationsToRequeue.insert(liveGeneration) }
         liveTask?.cancel()
+        postGeneration &+= 1
+        postTask?.cancel()
         isWorking = false
         statusMessage = pending.isEmpty ? "Coaching paused" : "Coaching paused; transcript is queued"
     }
@@ -134,6 +136,7 @@ final class CoachingCoordinator: ObservableObject {
     func generatePostCall(for session: TranscriptSession) {
         guard mode == .active else { return }
         let priorLiveTask = liveTask
+        let priorPostTask = postTask
         liveGeneration &+= 1
         liveGenerationsToRequeue.removeAll()
         liveTask?.cancel()
@@ -156,6 +159,7 @@ final class CoachingCoordinator: ObservableObject {
         let generation = postGeneration
         postTask = Task { [weak self] in
             await priorLiveTask?.value
+            await priorPostTask?.value
             guard !Task.isCancelled else { return }
             await self?.runPostCall(
                 moments: moments,

@@ -56,7 +56,7 @@ import Testing
       "structured_output": {
         "stateSummary": "A decision is pending.",
         "suggestions": [
-          {"category":"followUp","message":"Ask for the decision.","evidenceTokens":["T0001"]},
+          {"category":"followUp","message":"Ask for the decision.","evidenceTokens":["T0001","T0001"]},
           {"category":"pacing","message":"Slow down.","evidenceTokens":["MISSING"]}
         ]
       }
@@ -376,6 +376,33 @@ import Testing
     #expect(await provider.postRequestCount == 2)
 }
 
+@MainActor
+@Test func pausingPostCallAnalysisStopsAdditionalTranscriptRequests() async throws {
+    let provider = SuspendedPostCoachingProvider()
+    let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
+    let longText = String(
+        repeating: "a",
+        count: CoachingCoordinator.maximumTranscriptChunkUnicodeScalars + 1
+    )
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(source: .others, startOffset: 0, endOffset: 2, text: longText, isFinal: true),
+        ]
+    )
+    coordinator.enable(session: session, configuredModel: nil)
+    coordinator.generatePostCall(for: session)
+    try await waitUntil { await provider.postRequestCount == 1 }
+
+    coordinator.pause()
+    await provider.completeNext()
+    try await Task.sleep(for: .milliseconds(40))
+
+    #expect(coordinator.mode == .paused)
+    #expect(await provider.postRequestCount == 1)
+    #expect(coordinator.record?.postCallAnalysis == nil)
+}
+
 private actor RecordingCoachingProvider: CoachingProviding {
     private(set) var liveRequests: [LiveCoachingRequest] = []
     private(set) var postRequests: [PostCallCoachingRequest] = []
@@ -533,6 +560,30 @@ private actor SynthesizingCoachingProvider: CoachingProviding {
             ]),
             actualModel: "synthesis-model"
         )
+    }
+}
+
+private actor SuspendedPostCoachingProvider: CoachingProviding {
+    private(set) var postRequestCount = 0
+    private var continuations: [CheckedContinuation<PostCallCoachingResponse, Never>] = []
+
+    func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse {
+        LiveCoachingResponse(suggestions: [], stateSummary: "", actualModel: "test")
+    }
+
+    func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse {
+        postRequestCount += 1
+        return await withCheckedContinuation { continuation in
+            continuations.append(continuation)
+        }
+    }
+
+    func completeNext() {
+        guard !continuations.isEmpty else { return }
+        continuations.removeFirst().resume(returning: PostCallCoachingResponse(
+            analysis: PostCallAnalysis(),
+            actualModel: "test"
+        ))
     }
 }
 
