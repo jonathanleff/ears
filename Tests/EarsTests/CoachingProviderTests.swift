@@ -347,6 +347,28 @@ import Testing
 }
 
 @MainActor
+@Test func finalizationIgnoresNonCancellationErrorFromCancelledLiveRequest() async throws {
+    let provider = CancellationTranslatingCoachingProvider()
+    let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
+    coordinator.enable(session: TranscriptSession(status: .recording), configuredModel: nil)
+    coordinator.ingest([
+        TranscriptSegment(source: .others, startOffset: 1, endOffset: 2, text: "Finalize me", isFinal: true),
+    ], speakerNames: [:])
+    try await waitUntil { await provider.liveRequestCount == 1 }
+
+    coordinator.prepareForFinalization()
+    try await waitUntil { await provider.cancelledLiveRequestCount == 1 }
+
+    #expect(coordinator.mode == .active)
+    var session = TranscriptSession(status: .ready)
+    session.segments = [
+        TranscriptSegment(source: .others, startOffset: 1, endOffset: 2, text: "Finalize me", isFinal: true),
+    ]
+    coordinator.generatePostCall(for: session)
+    try await waitUntil { await provider.postRequestCount == 1 }
+}
+
+@MainActor
 @Test func staleLiveTasksCannotPublishAfterClear() async throws {
     let provider = SuspendedCoachingProvider()
     let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
@@ -645,6 +667,28 @@ private actor FailingCoachingProvider: CoachingProviding {
 
     func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse {
         throw CoachingProcessError.failed(exitCode: 1, message: "Sign in required")
+    }
+}
+
+private actor CancellationTranslatingCoachingProvider: CoachingProviding {
+    private(set) var liveRequestCount = 0
+    private(set) var cancelledLiveRequestCount = 0
+    private(set) var postRequestCount = 0
+
+    func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse {
+        liveRequestCount += 1
+        do {
+            try await Task.sleep(for: .seconds(10))
+        } catch {
+            cancelledLiveRequestCount += 1
+            throw CoachingProcessError.failed(exitCode: 143, message: "Terminated")
+        }
+        return LiveCoachingResponse(suggestions: [], stateSummary: "", actualModel: "test")
+    }
+
+    func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse {
+        postRequestCount += 1
+        return PostCallCoachingResponse(analysis: PostCallAnalysis(), actualModel: "test")
     }
 }
 

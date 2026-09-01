@@ -229,6 +229,10 @@ final class CoachingCoordinator: ObservableObject {
                 requeueIfRequested(moments, generation: generation)
                 return
             } catch {
+                guard !Task.isCancelled, generation == liveGeneration, mode == .active else {
+                    requeueIfRequested(moments, generation: generation)
+                    return
+                }
                 pending.insert(contentsOf: moments, at: 0)
                 mode = .paused
                 errorMessage = error.localizedDescription
