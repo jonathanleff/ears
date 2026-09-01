@@ -74,6 +74,20 @@ public actor SessionStore {
         return record
     }
 
+    @discardableResult
+    public func updateCoachingEverywhere(id: UUID, coaching: CoachingRecord?) throws -> Bool {
+        var updated = false
+        if try updateRecoveryCoaching(id: id, coaching: coaching) != nil {
+            updated = true
+        }
+        if var existing = try session(id: id) {
+            existing.coaching = coaching
+            try save(existing)
+            updated = true
+        }
+        return updated
+    }
+
     public func save(_ session: TranscriptSession) throws {
         try prepareDirectories()
         var savedSession = session

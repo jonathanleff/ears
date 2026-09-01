@@ -133,6 +133,7 @@ enum CoachingProcessError: LocalizedError, Equatable {
 actor FoundationCoachingProcessRunner: CoachingProcessRunning {
     private enum ProcessEvent: Sendable {
         case exited(Int32)
+        case standardInputWritten
         case standardOutput(Data)
         case standardError(Data)
     }
@@ -172,24 +173,19 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         let box = ProcessBox()
-        let inputURL = directory.appendingPathComponent("stdin.json")
-        try invocation.standardInput.write(to: inputURL, options: .atomic)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
-            ofItemAtPath: inputURL.path
-        )
-        let inputHandle = try FileHandle(forReadingFrom: inputURL)
+        let inputPipe = Pipe()
         let outputPipe = Pipe()
         let errorPipe = Pipe()
         defer {
-            try? inputHandle.close()
+            try? inputPipe.fileHandleForReading.close()
+            try? inputPipe.fileHandleForWriting.close()
             try? outputPipe.fileHandleForReading.close()
             try? errorPipe.fileHandleForReading.close()
         }
         box.process.executableURL = invocation.executableURL
         box.process.arguments = invocation.arguments
         box.process.currentDirectoryURL = directory
-        box.process.standardInput = inputHandle
+        box.process.standardInput = inputPipe
         box.process.standardOutput = outputPipe
         box.process.standardError = errorPipe
 
@@ -198,6 +194,7 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
         } catch {
             throw CoachingProcessError.executableUnavailable(invocation.executableURL.path)
         }
+        try? inputPipe.fileHandleForReading.close()
         try? outputPipe.fileHandleForWriting.close()
         try? errorPipe.fileHandleForWriting.close()
 
@@ -210,6 +207,11 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
                 group.addTask {
                     try await Task.sleep(for: invocation.timeout)
                     throw CoachingProcessError.timedOut
+                }
+                group.addTask {
+                    try inputPipe.fileHandleForWriting.write(contentsOf: invocation.standardInput)
+                    try inputPipe.fileHandleForWriting.close()
+                    return .standardInputWritten
                 }
                 group.addTask {
                     .standardOutput(try Self.readBounded(
@@ -228,15 +230,17 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
                     box.stop()
                 }
                 var exitCode: Int32?
+                var standardInputWritten = false
                 var standardOutput: Data?
                 var standardError: Data?
                 while let event = try await group.next() {
                     switch event {
                     case let .exited(code): exitCode = code
+                    case .standardInputWritten: standardInputWritten = true
                     case let .standardOutput(data): standardOutput = data
                     case let .standardError(data): standardError = data
                     }
-                    if let exitCode, let standardOutput, let standardError {
+                    if standardInputWritten, let exitCode, let standardOutput, let standardError {
                         return CoachingProcessResult(
                             standardOutput: standardOutput,
                             standardError: standardError,

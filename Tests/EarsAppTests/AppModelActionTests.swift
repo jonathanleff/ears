@@ -5,7 +5,7 @@ import Testing
 
 // TS-10: Coaching requires an explicit per-session enable and Clear revokes that consent.
 @MainActor
-@Test func appModelCoachingIsOffPerSessionAndClearRevokesConsent() {
+@Test func appModelCoachingIsOffPerSessionAndClearRevokesConsent() async {
     let model = AppModel(
         automaticallyBootstrap: false,
         coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
@@ -18,7 +18,7 @@ import Testing
     #expect(model.coachingMode == .active)
     #expect(model.currentSession?.coaching?.provider.name == "Claude Code")
 
-    model.clearCoaching()
+    await model.clearCoaching()
     #expect(model.coachingMode == .disabled)
     #expect(model.currentSession?.coaching == nil)
 }
@@ -47,27 +47,19 @@ import Testing
         coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
     )
     model.currentSession = session
-    model.recoveries = [recovery]
     model.state = .failed("Capture failed")
 
-    model.clearCoaching()
+    await model.clearCoaching()
 
     let manifestURL = root
         .appendingPathComponent("Recovery", isDirectory: true)
         .appendingPathComponent(session.id.uuidString, isDirectory: true)
         .appendingPathComponent("recovery.json")
-    let clock = ContinuousClock()
-    let deadline = clock.now.advanced(by: .seconds(1))
-    var persisted: RecoveryRecord?
-    while clock.now < deadline {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        persisted = try? decoder.decode(RecoveryRecord.self, from: Data(contentsOf: manifestURL))
-        if persisted?.session.coaching == nil { break }
-        try await Task.sleep(for: .milliseconds(10))
-    }
-    #expect(persisted?.session.coaching == nil)
-    #expect(persisted?.failureReason == "Capture failed")
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+    let persisted = try decoder.decode(RecoveryRecord.self, from: Data(contentsOf: manifestURL))
+    #expect(persisted.session.coaching == nil)
+    #expect(persisted.failureReason == "Capture failed")
 }
 
 @MainActor

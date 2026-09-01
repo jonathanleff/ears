@@ -238,6 +238,43 @@ import Testing
     #expect(requests[0].moments.map(\.text) == ["Final"])
 }
 
+@MainActor
+@Test func changingConfiguredModelStartsAFreshCoachingRecord() {
+    let provider = RecordingCoachingProvider()
+    let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
+    let evidence = CoachingEvidence(
+        startOffset: 0,
+        endOffset: 1,
+        source: .others,
+        speakerName: "Them",
+        quote: "Old result"
+    )
+    let saved = CoachingRecord(
+        consentedAt: Date(timeIntervalSince1970: 1),
+        provider: CoachingProviderIdentity(
+            name: "Claude Code",
+            configuredModel: "old-model",
+            actualModel: "old-actual-model"
+        ),
+        liveSuggestions: [
+            LiveCoachingSuggestion(category: .followUp, message: "Old suggestion", evidence: [evidence]),
+        ],
+        postCallAnalysis: PostCallAnalysis(
+            summary: [CoachingFinding(kind: .fact, text: "Old analysis", evidence: [evidence])]
+        )
+    )
+
+    coordinator.enable(
+        session: TranscriptSession(status: .recording, coaching: saved),
+        configuredModel: "new-model"
+    )
+
+    #expect(coordinator.record?.provider.configuredModel == "new-model")
+    #expect(coordinator.record?.provider.actualModel == nil)
+    #expect(coordinator.record?.liveSuggestions.isEmpty == true)
+    #expect(coordinator.record?.postCallAnalysis == nil)
+}
+
 // TS-7b: Pausing an in-flight request does not lose the transcript chunk.
 @MainActor
 @Test func coordinatorRetriesAnInFlightChunkAfterPauseAndResume() async throws {

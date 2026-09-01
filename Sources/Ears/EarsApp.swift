@@ -667,7 +667,10 @@ private struct CoachingInspector: View {
             isPresented: $isClearConfirmationPresented,
             titleVisibility: .visible
         ) {
-            Button("Clear Coaching Data", role: .destructive) { model.clearCoaching() }
+            Button("Clear Coaching Data", role: .destructive) {
+                Task { await model.clearCoaching() }
+            }
+            .disabled(model.isClearingCoaching)
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This removes saved suggestions, analysis, provider state, and consent. The transcript and call context remain local.")

@@ -66,6 +66,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var oneSessionCallContext = CallContext()
     @Published private(set) var isContextMutationInProgress = false
     @Published private(set) var isContextEditorPresented = false
+    @Published private(set) var isClearingCoaching = false
+    @Published private(set) var coachingPersistenceError: String?
     @Published var claudeExecutablePath: String {
         didSet { UserDefaults.standard.set(claudeExecutablePath, forKey: "EarsClaudeExecutablePath") }
     }
@@ -180,10 +182,12 @@ final class AppModel: ObservableObject {
     var coachingMode: CoachingMode { coachingCoordinator?.mode ?? .disabled }
     var coachingIsWorking: Bool { coachingCoordinator?.isWorking ?? false }
     var coachingStatusMessage: String {
-        coachingCoordinator?.statusMessage
+        if isClearingCoaching { return "Clearing coaching data…" }
+        if coachingPersistenceError != nil { return "Coaching data could not be saved" }
+        return coachingCoordinator?.statusMessage
             ?? (currentSession?.coaching == nil ? "Coaching is off" : "Saved coaching")
     }
-    var coachingErrorMessage: String? { coachingCoordinator?.errorMessage }
+    var coachingErrorMessage: String? { coachingCoordinator?.errorMessage ?? coachingPersistenceError }
     var coachingRecord: CoachingRecord? { currentSession?.coaching }
     var claudeExecutableAvailable: Bool {
         FileManager.default.isExecutableFile(atPath: NSString(string: claudeExecutablePath).expandingTildeInPath)
@@ -558,7 +562,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func clearCoaching() {
+    func clearCoaching() async {
+        guard !isClearingCoaching else { return }
+        isClearingCoaching = true
         if let coordinator = coachingCoordinator {
             coordinator.clear()
         } else {
@@ -566,6 +572,8 @@ final class AppModel: ObservableObject {
         }
         coachingObservation = nil
         coachingCoordinator = nil
+        await coachingPersistenceTask?.value
+        isClearingCoaching = false
         objectWillChange.send()
     }
 
@@ -1249,9 +1257,7 @@ final class AppModel: ObservableObject {
         coachingMutationRevision &+= 1
         session.coaching = record
         currentSession = session
-        let shouldUpdateRecovery = activeRecovery?.session.id == session.id
-            || recoveries.contains { $0.session.id == session.id }
-        if var recovery = activeRecovery, shouldUpdateRecovery {
+        if var recovery = activeRecovery, recovery.session.id == session.id {
             recovery.session.coaching = record
             recovery.updatedAt = Date()
             activeRecovery = recovery
@@ -1260,26 +1266,20 @@ final class AppModel: ObservableObject {
             recoveries[index].session.coaching = record
             recoveries[index].updatedAt = Date()
         }
-        guard shouldUpdateRecovery || session.status == .ready else { return }
+        coachingPersistenceError = nil
         let previousPersistence = coachingPersistenceTask
         let sessionID = session.id
+        let shouldRefreshLibrary = session.status == .ready
         coachingPersistenceTask = Task { [weak self] in
             await previousPersistence?.value
             guard let self else { return }
             do {
-                if shouldUpdateRecovery {
-                    _ = try await store.updateRecoveryCoaching(id: sessionID, coaching: record)
-                } else if let record {
-                    _ = try await store.updateCoaching(id: sessionID, coaching: record)
-                } else {
-                    _ = try await store.clearCoaching(id: sessionID)
-                }
-                if !shouldUpdateRecovery { try await refreshLibrary() }
-            } catch let error as SessionStoreError {
-                if case .sessionNotFound = error { return }
-                statusMessage = "Coaching was generated but could not be saved: \(error.localizedDescription)"
+                _ = try await store.updateCoachingEverywhere(id: sessionID, coaching: record)
+                if shouldRefreshLibrary { try await refreshLibrary() }
             } catch {
-                statusMessage = "Coaching was generated but could not be saved: \(error.localizedDescription)"
+                let message = "Coaching data could not be saved: \(error.localizedDescription)"
+                coachingPersistenceError = message
+                statusMessage = message
             }
         }
     }

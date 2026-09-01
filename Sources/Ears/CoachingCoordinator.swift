@@ -43,20 +43,20 @@ final class CoachingCoordinator: ObservableObject {
     func enable(session: TranscriptSession, configuredModel: String?) {
         context = session.appliedCallContext?.context
         self.configuredModel = configuredModel
-        var enabledRecord = session.coaching ?? CoachingRecord(
-            consentedAt: Date(),
-            provider: CoachingProviderIdentity(
-                name: "Claude Code",
-                configuredModel: configuredModel,
-                actualModel: nil
-            )
-        )
-        enabledRecord.consentedAt = Date()
-        enabledRecord.provider = CoachingProviderIdentity(
+        let provider = CoachingProviderIdentity(
             name: "Claude Code",
             configuredModel: configuredModel,
             actualModel: nil
         )
+        var enabledRecord = if let saved = session.coaching,
+            saved.provider.name == provider.name,
+            saved.provider.configuredModel == provider.configuredModel
+        {
+            saved
+        } else {
+            CoachingRecord(consentedAt: Date(), provider: provider)
+        }
+        enabledRecord.consentedAt = Date()
         record = enabledRecord
         lastLiveRequestAt = nil
         mode = .active
