@@ -42,6 +42,36 @@ import Testing
     #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
 }
 
+@Test func coachingMutationUpdatesSavedSessionAndRecoveryManifest() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let coaching = CoachingRecord(
+        consentedAt: Date(),
+        provider: CoachingProviderIdentity(name: "Claude Code", configuredModel: nil, actualModel: nil)
+    )
+    let session = TranscriptSession(status: .recording, coaching: coaching)
+    try await store.save(session)
+    _ = try await store.audioURLs(for: session.id)
+    try await store.writeRecovery(RecoveryRecord(
+        session: session,
+        microphoneAudioPath: "microphone.caf",
+        systemAudioPath: "system.caf"
+    ))
+
+    #expect(try await store.updateCoachingEverywhere(id: session.id, coaching: nil))
+
+    #expect(try await store.session(id: session.id)?.coaching == nil)
+    let manifestURL = root
+        .appendingPathComponent("Recovery", isDirectory: true)
+        .appendingPathComponent(session.id.uuidString, isDirectory: true)
+        .appendingPathComponent("recovery.json")
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+    let recovery = try decoder.decode(RecoveryRecord.self, from: Data(contentsOf: manifestURL))
+    #expect(recovery.session.coaching == nil)
+}
+
 // TS-D1: Successful finalization keeps deleting both recovery channels when debug retention is disabled.
 @Test func successfulRecoveryDeletesAllAudioWhenDiarizationDebugRetentionIsDisabled() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
