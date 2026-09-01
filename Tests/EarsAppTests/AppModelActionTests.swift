@@ -63,6 +63,39 @@ import Testing
 }
 
 @MainActor
+@Test func failedCoachingClearRemainsRetryable() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let coaching = CoachingRecord(
+        consentedAt: Date(),
+        provider: CoachingProviderIdentity(name: "Claude Code", configuredModel: nil, actualModel: nil)
+    )
+    let session = TranscriptSession(status: .ready, coaching: coaching)
+    try await store.save(session)
+    let sessionURL = root.appendingPathComponent("Sessions/\(session.id.uuidString).json")
+    try Data("{".utf8).write(to: sessionURL)
+    let model = AppModel(
+        sessionStore: store,
+        automaticallyBootstrap: false,
+        coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
+    )
+    model.currentSession = session
+
+    await model.clearCoaching()
+
+    #expect(model.coachingPersistenceError != nil)
+    #expect(model.canClearCoaching)
+
+    try await store.save(session)
+    await model.clearCoaching()
+
+    #expect(model.coachingPersistenceError == nil)
+    #expect(!model.canClearCoaching)
+    #expect(try await store.session(id: session.id)?.coaching == nil)
+}
+
+@MainActor
 @Test func staleCoachingCallbackCannotMutateAnotherSession() async throws {
     let provider = AppModelSuspendedCoachingProvider()
     let model = AppModel(
@@ -92,6 +125,30 @@ import Testing
 
     #expect(model.currentSession?.id == second.id)
     #expect(model.currentSession?.coaching == nil)
+}
+
+@Test func asyncSessionUpdatesPreserveLatestCoachingState() {
+    let oldCoaching = CoachingRecord(
+        consentedAt: Date(timeIntervalSince1970: 1),
+        provider: CoachingProviderIdentity(name: "Claude Code", configuredModel: nil, actualModel: "old")
+    )
+    let latestCoaching = CoachingRecord(
+        consentedAt: Date(timeIntervalSince1970: 2),
+        provider: CoachingProviderIdentity(name: "Claude Code", configuredModel: nil, actualModel: "new")
+    )
+    var storeResult = TranscriptSession(status: .ready, coaching: oldCoaching)
+    storeResult.title = "Renamed"
+    var latest = storeResult
+    latest.coaching = latestCoaching
+
+    let withNewResult = AppModel.preservingLatestCoaching(in: storeResult, latest: latest)
+    #expect(withNewResult.title == "Renamed")
+    #expect(withNewResult.coaching == latestCoaching)
+
+    latest.coaching = nil
+    let afterClear = AppModel.preservingLatestCoaching(in: storeResult, latest: latest)
+    #expect(afterClear.title == "Renamed")
+    #expect(afterClear.coaching == nil)
 }
 
 private struct AppModelNoOpCoachingProvider: CoachingProviding {

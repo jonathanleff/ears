@@ -355,6 +355,26 @@ import Testing
 }
 
 @MainActor
+@Test func liveCoachingAggregatesActualModelProvenance() async throws {
+    let provider = AlternatingModelCoachingProvider()
+    let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
+    coordinator.enable(session: TranscriptSession(status: .recording), configuredModel: "alias")
+    coordinator.ingest([
+        TranscriptSegment(source: .others, startOffset: 0, endOffset: 1, text: "First", isFinal: true),
+    ], speakerNames: [:])
+    try await waitUntil { await provider.liveRequestCount == 1 }
+    coordinator.ingest([
+        TranscriptSegment(source: .others, startOffset: 1, endOffset: 2, text: "Second", isFinal: true),
+    ], speakerNames: [:])
+    try await waitUntil { await provider.liveRequestCount == 2 }
+    try await waitUntil {
+        await MainActor.run { coordinator.record?.provider.actualModel == "model-a, model-b" }
+    }
+
+    #expect(coordinator.record?.provider.actualModel == "model-a, model-b")
+}
+
+@MainActor
 @Test func oversizedTranscriptMomentsAreSplitBeforeTransmission() async throws {
     let provider = RecordingCoachingProvider()
     let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
@@ -376,7 +396,15 @@ import Testing
 @Test func coordinatorGeneratesPostCallAnalysisWithoutBlockingTranscriptState() async throws {
     let provider = RecordingCoachingProvider()
     let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
-    var session = TranscriptSession(status: .recording)
+    let savedCoaching = CoachingRecord(
+        consentedAt: Date(),
+        provider: CoachingProviderIdentity(
+            name: "Claude Code",
+            configuredModel: "sonnet",
+            actualModel: "prior-model"
+        )
+    )
+    var session = TranscriptSession(status: .recording, coaching: savedCoaching)
     coordinator.enable(session: session, configuredModel: "sonnet")
     session.status = .ready
     session.segments = [
@@ -386,7 +414,7 @@ import Testing
     coordinator.generatePostCall(for: session)
     try await waitUntil { await provider.postRequestCount == 1 }
     try await waitUntil { await MainActor.run { coordinator.record?.postCallAnalysis != nil } }
-    #expect(coordinator.record?.provider.actualModel == "test-model")
+    #expect(coordinator.record?.provider.actualModel == "prior-model, test-model")
 }
 
 @MainActor
@@ -459,6 +487,23 @@ private actor RecordingCoachingProvider: CoachingProviding {
             ]),
             actualModel: "test-model"
         )
+    }
+}
+
+private actor AlternatingModelCoachingProvider: CoachingProviding {
+    private(set) var liveRequestCount = 0
+
+    func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse {
+        liveRequestCount += 1
+        return LiveCoachingResponse(
+            suggestions: [],
+            stateSummary: "",
+            actualModel: liveRequestCount == 1 ? "model-b" : "model-a"
+        )
+    }
+
+    func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse {
+        PostCallCoachingResponse(analysis: PostCallAnalysis(), actualModel: "model-a")
     }
 }
 

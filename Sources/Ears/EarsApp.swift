@@ -703,7 +703,7 @@ private struct CoachingInspector: View {
             LabeledContent("Provider", value: "Claude Code")
             LabeledContent("Model", value: model.coachingRecord?.provider.displayModel
                 ?? (model.claudeModel.isEmpty ? "CLI default" : model.claudeModel))
-            LabeledContent("Transmission", value: "Anthropic")
+            LabeledContent("Transmission", value: "Claude CLI provider")
             LabeledContent("Retention", value: "Saved with this session")
             Text("Only applied context and finalized transcript text, timestamps, and speaker labels are sent. Audio and interim text stay on this Mac.")
                 .font(.caption)
@@ -733,8 +733,10 @@ private struct CoachingInspector: View {
                 Button("Disable") { model.disableCoaching() }
             }
             Spacer()
-            if model.coachingRecord != nil {
-                Button("Clear…", role: .destructive) { isClearConfirmationPresented = true }
+            if model.canClearCoaching {
+                Button(model.coachingPersistenceError == nil ? "Clear…" : "Retry Clear…", role: .destructive) {
+                    isClearConfirmationPresented = true
+                }
             }
         }
         if !model.claudeExecutableAvailable {
@@ -861,13 +863,13 @@ private struct CoachingConsentSheet: View {
         VStack(alignment: .leading, spacing: 20) {
             Label("Enable Claude Coaching", systemImage: "network")
                 .font(.title2.weight(.semibold))
-            Text("Ears will send the applied call context and finalized transcript text—with timestamps and speaker labels—to Anthropic through your installed Claude Code CLI.")
+            Text("Ears will send the applied call context and finalized transcript text—with timestamps and speaker labels—through your installed Claude Code CLI to the model provider configured for that CLI.")
                 .fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 8) {
                 Label("Audio and interim transcript text are never sent.", systemImage: "waveform.slash")
                 Label("Claude Code runs without tools, project files, plugins, hooks, or saved sessions.", systemImage: "lock.shield")
                 Label("Suggestions and analysis are saved locally with this session until you clear or delete it.", systemImage: "internaldrive")
-                Label("Anthropic-side retention follows your Claude account.", systemImage: "person.crop.circle.badge.checkmark")
+                Label("Remote retention follows your Claude Code backend and provider settings.", systemImage: "person.crop.circle.badge.checkmark")
             }
             .font(.callout)
             Text("Model: \(model.claudeModel.isEmpty ? "CLI default" : model.claudeModel)")
@@ -1640,7 +1642,7 @@ private struct SettingsView: View {
                 TextField("Model alias or full ID (optional)", text: $model.claudeModel)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityHint("Leave empty to use the Claude Code CLI default model")
-                Text("Coaching is always off for a new call. Enabling it shows a consent sheet before finalized transcript text or call context is sent to Anthropic. Ears uses the CLI's existing authentication and stores no Anthropic credentials.")
+                Text("Coaching is always off for a new call. Enabling it shows a consent sheet before finalized transcript text or call context is sent through Claude Code to its configured model provider. Ears uses the CLI's existing authentication and stores no provider credentials.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

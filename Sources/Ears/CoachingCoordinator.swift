@@ -61,7 +61,7 @@ final class CoachingCoordinator: ObservableObject {
         lastLiveRequestAt = nil
         mode = .active
         errorMessage = nil
-        statusMessage = "Sending finalized transcript text to Anthropic"
+        statusMessage = "Sending finalized transcript text through Claude Code"
         publishRecord()
         scheduleDrain()
     }
@@ -208,7 +208,10 @@ final class CoachingCoordinator: ObservableObject {
                 }
                 if var current = record {
                     current.append(response.suggestions)
-                    current.provider.actualModel = response.actualModel ?? current.provider.actualModel
+                    current.provider.actualModel = mergingReportedModels(
+                        current.provider.actualModel,
+                        response.actualModel
+                    )
                     current.lastTransmissionAt = Date()
                     record = current
                     publishRecord()
@@ -302,7 +305,10 @@ final class CoachingCoordinator: ObservableObject {
             guard !Task.isCancelled, generation == postGeneration, mode == .active else { return }
             if var current = record {
                 current.postCallAnalysis = combined
-                current.provider.actualModel = actualModel ?? current.provider.actualModel
+                current.provider.actualModel = mergingReportedModels(
+                    current.provider.actualModel,
+                    actualModel
+                )
                 current.lastTransmissionAt = Date()
                 record = current
                 publishRecord()

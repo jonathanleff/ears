@@ -189,6 +189,7 @@ final class AppModel: ObservableObject {
     }
     var coachingErrorMessage: String? { coachingCoordinator?.errorMessage ?? coachingPersistenceError }
     var coachingRecord: CoachingRecord? { currentSession?.coaching }
+    var canClearCoaching: Bool { coachingRecord != nil || coachingPersistenceError != nil }
     var claudeExecutableAvailable: Bool {
         FileManager.default.isExecutableFile(atPath: NSString(string: claudeExecutablePath).expandingTildeInPath)
     }
@@ -204,6 +205,16 @@ final class AppModel: ObservableObject {
         currentSessionID: UUID?
     ) -> Bool {
         renamedSessionID == currentSessionID
+    }
+
+    nonisolated static func preservingLatestCoaching(
+        in updated: TranscriptSession,
+        latest: TranscriptSession?
+    ) -> TranscriptSession {
+        guard let latest, latest.id == updated.id else { return updated }
+        var merged = updated
+        merged.coaching = latest.coaching
+        return merged
     }
 
     nonisolated static func mergingSpeakerRename(
@@ -956,8 +967,11 @@ final class AppModel: ObservableObject {
     func renameSession(_ session: TranscriptSession, to title: String) {
         Task {
             do {
-                let renamed = try await store.renameSession(id: session.id, title: title)
-                if currentSession?.id == session.id { currentSession = renamed }
+                var renamed = try await store.renameSession(id: session.id, title: title)
+                if currentSession?.id == session.id {
+                    renamed = Self.preservingLatestCoaching(in: renamed, latest: currentSession)
+                    currentSession = renamed
+                }
                 try await refreshLibrary()
                 statusMessage = "Session renamed"
             } catch {
@@ -998,6 +1012,7 @@ final class AppModel: ObservableObject {
                             userEdits: mergedEdits
                         )
                     }
+                    renamed = Self.preservingLatestCoaching(in: renamed, latest: currentSession)
                     currentSession = renamed
                     visibleSegments = renamed.segments
                     editedTranscript = renamed.userEdits ?? TranscriptFormatter.format(renamed)
@@ -1021,12 +1036,13 @@ final class AppModel: ObservableObject {
         Task {
             defer { isUpdatingDiarization = false }
             do {
-                let updated = try await store.setDiarizationEnabled(
+                var updated = try await store.setDiarizationEnabled(
                     enabled,
                     for: sessionID,
                     currentUserEdits: currentEdits
                 )
                 if currentSession?.id == sessionID {
+                    updated = Self.preservingLatestCoaching(in: updated, latest: currentSession)
                     currentSession = updated
                     visibleSegments = updated.segments
                     editedTranscript = updated.userEdits ?? TranscriptFormatter.format(updated)
@@ -1269,6 +1285,7 @@ final class AppModel: ObservableObject {
         coachingPersistenceError = nil
         let previousPersistence = coachingPersistenceTask
         let sessionID = session.id
+        let persistenceRevision = coachingMutationRevision
         let shouldRefreshLibrary = session.status == .ready
         coachingPersistenceTask = Task { [weak self] in
             await previousPersistence?.value
@@ -1276,7 +1293,11 @@ final class AppModel: ObservableObject {
             do {
                 _ = try await store.updateCoachingEverywhere(id: sessionID, coaching: record)
                 if shouldRefreshLibrary { try await refreshLibrary() }
+                if coachingMutationRevision == persistenceRevision {
+                    coachingPersistenceError = nil
+                }
             } catch {
+                guard coachingMutationRevision == persistenceRevision else { return }
                 let message = "Coaching data could not be saved: \(error.localizedDescription)"
                 coachingPersistenceError = message
                 statusMessage = message
