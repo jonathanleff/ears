@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import EarsCore
 import Foundation
 import UniformTypeIdentifiers
@@ -65,9 +66,17 @@ final class AppModel: ObservableObject {
     @Published private(set) var oneSessionCallContext = CallContext()
     @Published private(set) var isContextMutationInProgress = false
     @Published private(set) var isContextEditorPresented = false
+    @Published private(set) var isClearingCoaching = false
+    @Published private var coachingPersistenceErrors: [UUID: String] = [:]
+    @Published var claudeExecutablePath: String {
+        didSet { UserDefaults.standard.set(claudeExecutablePath, forKey: "EarsClaudeExecutablePath") }
+    }
+    @Published var claudeModel: String {
+        didSet { UserDefaults.standard.set(claudeModel, forKey: "EarsClaudeModel") }
+    }
     private var oneSessionCallContextRevision = 0
 
-    let store = SessionStore()
+    let store: SessionStore
     private let contextTemplateStore: CallContextTemplateStore
     let tracker = FrontmostApplicationTracker()
     let googleAccount = GoogleAccountService()
@@ -99,12 +108,19 @@ final class AppModel: ObservableObject {
     private let transcriptExporter: any TranscriptExporting = DefaultTranscriptExporter()
     private let sessionSearcher: any SessionSearching = LocalSessionSearcher()
     private let googleDocumentExporter: any GoogleDocumentExporting = GoogleDriveDocumentExporter()
+    private let coachingProviderFactory: (URL) -> any CoachingProviding
+    private var coachingCoordinator: CoachingCoordinator?
+    private var coachingObservation: AnyCancellable?
+    private var coachingPersistenceTask: Task<Void, Never>?
+    private var coachingMutationRevision: UInt64 = 0
+    private var coachingPersistenceRevisions: [UUID: UInt64] = [:]
 
     var isRecording: Bool { state == .recording }
     var canStart: Bool {
         (state == .idle || state == .ready || isFailureState)
             && !isContextMutationInProgress
             && !isContextEditorPresented
+            && !isClearingCoaching
     }
     var canInsert: Bool {
         Self.allowsTranscriptExport(
@@ -124,6 +140,7 @@ final class AppModel: ObservableObject {
     }
     var canSelectHistory: Bool {
         state.allowsHistorySelection
+            && !isClearingCoaching
             && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker || isUpdatingDiarization)
     }
     var canEditTranscript: Bool {
@@ -165,6 +182,33 @@ final class AppModel: ObservableObject {
     }
     var insertionDestinations: [InsertionDestination] { tracker.availableDestinations }
     var suggestedInsertionDestination: InsertionDestination? { tracker.suggestedDestination }
+    var coachingMode: CoachingMode { coachingCoordinator?.mode ?? .disabled }
+    var coachingIsWorking: Bool { coachingCoordinator?.isWorking ?? false }
+    var coachingPersistenceError: String? {
+        guard let sessionID = currentSession?.id else { return nil }
+        return coachingPersistenceErrors[sessionID]
+    }
+    var coachingStatusMessage: String {
+        if isClearingCoaching { return "Clearing coaching data…" }
+        if coachingPersistenceError != nil { return "Coaching data could not be saved" }
+        return coachingCoordinator?.statusMessage
+            ?? (currentSession?.coaching == nil ? "Coaching is off" : "Saved coaching")
+    }
+    var coachingErrorMessage: String? { coachingCoordinator?.errorMessage ?? coachingPersistenceError }
+    var coachingRecord: CoachingRecord? { currentSession?.coaching }
+    var canEnableCoaching: Bool {
+        currentSession != nil
+            && (state == .recording || state == .ready)
+            && !isClearingCoaching
+            && recoveringSessionID == nil
+    }
+    var canClearCoaching: Bool {
+        (coachingRecord != nil || coachingPersistenceError != nil)
+            && recoveringSessionID == nil
+    }
+    var claudeExecutableAvailable: Bool {
+        FileManager.default.isExecutableFile(atPath: NSString(string: claudeExecutablePath).expandingTildeInPath)
+    }
 
     nonisolated static func presentingLiveTranscript(
         _ segments: [TranscriptSegment]
@@ -177,6 +221,16 @@ final class AppModel: ObservableObject {
         currentSessionID: UUID?
     ) -> Bool {
         renamedSessionID == currentSessionID
+    }
+
+    nonisolated static func preservingLatestCoaching(
+        in updated: TranscriptSession,
+        latest: TranscriptSession?
+    ) -> TranscriptSession {
+        guard let latest, latest.id == updated.id else { return updated }
+        var merged = updated
+        merged.coaching = latest.coaching
+        return merged
     }
 
     nonisolated static func mergingSpeakerRename(
@@ -290,10 +344,19 @@ final class AppModel: ObservableObject {
     }
 
     init(
+        sessionStore: SessionStore = SessionStore(),
         contextTemplateStore: CallContextTemplateStore = CallContextTemplateStore(),
-        automaticallyBootstrap: Bool = true
+        automaticallyBootstrap: Bool = true,
+        coachingProviderFactory: ((URL) -> any CoachingProviding)? = nil
     ) {
+        store = sessionStore
         self.contextTemplateStore = contextTemplateStore
+        let savedExecutable = UserDefaults.standard.string(forKey: "EarsClaudeExecutablePath")
+        claudeExecutablePath = savedExecutable ?? Self.defaultClaudeExecutablePath()
+        claudeModel = UserDefaults.standard.string(forKey: "EarsClaudeModel") ?? ""
+        self.coachingProviderFactory = coachingProviderFactory ?? { url in
+            ClaudeCodeCoachingProvider(executableURL: url)
+        }
         modelRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Ears/Models", isDirectory: true)
         transcriber = LocalTranscriptionService(modelDirectory: modelRoot)
@@ -303,6 +366,17 @@ final class AppModel: ObservableObject {
         if automaticallyBootstrap {
             Task { await bootstrap() }
         }
+    }
+
+    nonisolated static func defaultClaudeExecutablePath() -> String {
+        let candidates = [
+            "~/.local/bin/claude",
+            "/opt/homebrew/bin/claude",
+            "/usr/local/bin/claude",
+        ]
+        return candidates.first {
+            FileManager.default.isExecutableFile(atPath: NSString(string: $0).expandingTildeInPath)
+        } ?? candidates[0]
     }
 
     func loadContextTemplatesForBootstrap() async -> String? {
@@ -464,6 +538,88 @@ final class AppModel: ObservableObject {
         setSelectedContextTemplate(nil)
     }
 
+    func enableCoaching() {
+        guard let session = currentSession else {
+            statusMessage = "Start or select a session before enabling coaching."
+            return
+        }
+        enableCoaching(for: session.id, configuredModel: claudeModel)
+    }
+
+    func enableCoaching(for expectedSessionID: UUID, configuredModel expectedModel: String) {
+        guard canEnableCoaching, let session = currentSession else {
+            statusMessage = "Wait until the session is ready before enabling coaching."
+            return
+        }
+        guard session.id == expectedSessionID, claudeModel == expectedModel else {
+            statusMessage = "The session or Claude model changed. Review consent again before enabling coaching."
+            return
+        }
+        let executableURL = URL(
+            fileURLWithPath: NSString(string: claudeExecutablePath).expandingTildeInPath
+        )
+        let coordinator = CoachingCoordinator(provider: coachingProviderFactory(executableURL))
+        let coachingSessionID = session.id
+        coachingObservation = coordinator.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }
+        coordinator.onRecordChange = { [weak self] record in
+            self?.applyCoachingRecord(record, for: coachingSessionID)
+        }
+        coachingCoordinator?.disable()
+        coachingCoordinator = coordinator
+        let model = expectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        coordinator.enable(session: session, configuredModel: model.isEmpty ? nil : model)
+        coordinator.ingest(visibleSegments, speakerNames: session.speakerNames)
+        if session.status == .ready {
+            coordinator.generatePostCall(for: session)
+        }
+    }
+
+    func pauseCoaching() {
+        coachingCoordinator?.pause()
+    }
+
+    func resumeCoaching() {
+        coachingCoordinator?.resume()
+        if let session = currentSession, session.status == .ready {
+            coachingCoordinator?.generatePostCall(for: session)
+        }
+    }
+
+    func disableCoaching() {
+        coachingCoordinator?.disable()
+        objectWillChange.send()
+    }
+
+    func regenerateCoaching() {
+        guard let session = currentSession, session.status == .ready else { return }
+        if coachingCoordinator == nil || coachingMode == .disabled {
+            enableCoaching()
+        } else {
+            coachingCoordinator?.generatePostCall(for: session)
+        }
+    }
+
+    func clearCoaching() async {
+        guard !isClearingCoaching else { return }
+        guard recoveringSessionID == nil else {
+            statusMessage = "Wait for recovery to finish before clearing coaching data."
+            return
+        }
+        isClearingCoaching = true
+        if let coordinator = coachingCoordinator {
+            coordinator.clear()
+        } else {
+            applyCoachingRecord(nil)
+        }
+        coachingObservation = nil
+        coachingCoordinator = nil
+        await coachingPersistenceTask?.value
+        isClearingCoaching = false
+        objectWillChange.send()
+    }
+
     func startRecording() {
         guard !isContextEditorPresented else {
             statusMessage = "Apply or cancel call context edits before starting a recording."
@@ -483,6 +639,9 @@ final class AppModel: ObservableObject {
             return
         }
 
+        coachingCoordinator?.disable()
+        coachingCoordinator = nil
+        coachingObservation = nil
         state = .preparing
         pendingCaptureFailure = nil
         statusMessage = "Loading local model…"
@@ -566,6 +725,7 @@ final class AppModel: ObservableObject {
 
     func stopRecording() {
         guard isRecording else { return }
+        coachingCoordinator?.prepareForFinalization()
         state = .finalizing
         statusMessage = "Finalizing transcript…"
         stopTimer()
@@ -608,6 +768,7 @@ final class AppModel: ObservableObject {
                 let processed = try await postProcessor.process(formatted)
                 session.userEdits = processed
                 session.title = generatedTitle(for: session)
+                session.coaching = coachingCoordinator?.record ?? session.coaching
                 try await store.save(session)
                 let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
                 let diarizationDiagnosticsWarning = await persistDiarizationDiagnosticsIfEnabled(
@@ -640,6 +801,15 @@ final class AppModel: ObservableObject {
                     preserveMicrophoneAudio: activeRecovery?.isMicrophoneCaptureComplete == false
                 )
                 activeRecovery = nil
+                var coachingPersistenceWarning: String?
+                do {
+                    try await reconcileFinalizedCoaching(in: &session)
+                } catch {
+                    session.coaching = currentSession?.id == session.id
+                        ? currentSession?.coaching
+                        : session.coaching
+                    coachingPersistenceWarning = "Transcript finalized, but coaching data could not be reconciled: \(error.localizedDescription)"
+                }
                 currentSession = session
                 visibleSegments = segments
                 editedTranscript = processed
@@ -653,11 +823,15 @@ final class AppModel: ObservableObject {
                     captureDiagnosticsWarning,
                     microphoneIncompleteWarning,
                     diarizationDiagnosticsWarning,
+                    coachingPersistenceWarning,
                     finalizationMetrics
                 ]
                     .compactMap { $0 }
                     .joined(separator: " ")
                 if statusMessage.isEmpty { statusMessage = "Review, edit, then insert" }
+                if coachingCoordinator?.mode == .active {
+                    coachingCoordinator?.generatePostCall(for: session)
+                }
             } catch {
                 state = .failed(error.localizedDescription)
                 statusMessage = "Finalization failed; recovery audio was retained"
@@ -800,6 +974,9 @@ final class AppModel: ObservableObject {
 
     func selectHistory(_ session: TranscriptSession) {
         guard canSelectHistory else { return }
+        coachingCoordinator?.disable()
+        coachingCoordinator = nil
+        coachingObservation = nil
         var cleanedSession = session
         let original = session.userEdits ?? TranscriptFormatter.format(session)
         let cleaned = TranscriptSanitizer.clean(original)
@@ -822,8 +999,11 @@ final class AppModel: ObservableObject {
     func renameSession(_ session: TranscriptSession, to title: String) {
         Task {
             do {
-                let renamed = try await store.renameSession(id: session.id, title: title)
-                if currentSession?.id == session.id { currentSession = renamed }
+                var renamed = try await store.renameSession(id: session.id, title: title)
+                if currentSession?.id == session.id {
+                    renamed = Self.preservingLatestCoaching(in: renamed, latest: currentSession)
+                    currentSession = renamed
+                }
                 try await refreshLibrary()
                 statusMessage = "Session renamed"
             } catch {
@@ -864,6 +1044,7 @@ final class AppModel: ObservableObject {
                             userEdits: mergedEdits
                         )
                     }
+                    renamed = Self.preservingLatestCoaching(in: renamed, latest: currentSession)
                     currentSession = renamed
                     visibleSegments = renamed.segments
                     editedTranscript = renamed.userEdits ?? TranscriptFormatter.format(renamed)
@@ -887,12 +1068,13 @@ final class AppModel: ObservableObject {
         Task {
             defer { isUpdatingDiarization = false }
             do {
-                let updated = try await store.setDiarizationEnabled(
+                var updated = try await store.setDiarizationEnabled(
                     enabled,
                     for: sessionID,
                     currentUserEdits: currentEdits
                 )
                 if currentSession?.id == sessionID {
+                    updated = Self.preservingLatestCoaching(in: updated, latest: currentSession)
                     currentSession = updated
                     visibleSegments = updated.segments
                     editedTranscript = updated.userEdits ?? TranscriptFormatter.format(updated)
@@ -922,6 +1104,9 @@ final class AppModel: ObservableObject {
             do {
                 try await store.delete(sessionIDs: sessionIDs, recoveryIDs: recoveryIDs)
                 if let currentID = currentSession?.id, sessionIDs.contains(currentID) {
+                    coachingCoordinator?.disable()
+                    coachingCoordinator = nil
+                    coachingObservation = nil
                     currentSession = nil
                     visibleSegments = []
                     editedTranscript = ""
@@ -950,6 +1135,7 @@ final class AppModel: ObservableObject {
         activeRecovery == nil
             && state.allowsHistorySelection
             && recoveringSessionID == nil
+            && !isClearingCoaching
             && !isDeleting(record)
     }
 
@@ -961,6 +1147,9 @@ final class AppModel: ObservableObject {
             state = .modelUnavailable("Download the local model before recovering this session.")
             return
         }
+        coachingCoordinator?.disable()
+        coachingCoordinator = nil
+        coachingObservation = nil
         recoveryOperations = operations
         state = .finalizing
         statusMessage = "Recovering interrupted transcript…"
@@ -1030,6 +1219,7 @@ final class AppModel: ObservableObject {
                 populateDefaultSpeakerNames(in: &session)
                 session.userEdits = TranscriptFormatter.format(session)
                 session.title = generatedTitle(for: session)
+                session = Self.preservingLatestCoaching(in: session, latest: currentSession)
                 try await store.save(session)
                 let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
                 let diarizationDiagnosticsWarning = await persistDiarizationDiagnosticsIfEnabled(
@@ -1101,9 +1291,75 @@ final class AppModel: ObservableObject {
         do {
             if let segments = try await transcriber.ingest(chunk), state == .recording {
                 visibleSegments = Self.presentingLiveTranscript(segments)
+                coachingCoordinator?.ingest(
+                    visibleSegments,
+                    speakerNames: currentSession?.speakerNames ?? [:]
+                )
             }
         } catch {
             statusMessage = "Live transcription delayed: \(error.localizedDescription)"
+        }
+    }
+
+    private func applyCoachingRecord(_ record: CoachingRecord?, for expectedSessionID: UUID? = nil) {
+        guard var session = currentSession else { return }
+        guard expectedSessionID == nil || expectedSessionID == session.id else { return }
+        coachingMutationRevision &+= 1
+        session.coaching = record
+        currentSession = session
+        if var recovery = activeRecovery, recovery.session.id == session.id {
+            recovery.session.coaching = record
+            activeRecovery = recovery
+        }
+        if let index = recoveries.firstIndex(where: { $0.session.id == session.id }) {
+            recoveries[index].session.coaching = record
+        }
+        let previousPersistence = coachingPersistenceTask
+        let sessionID = session.id
+        let persistenceRevision = (coachingPersistenceRevisions[sessionID] ?? 0) &+ 1
+        coachingPersistenceRevisions[sessionID] = persistenceRevision
+        coachingPersistenceErrors[sessionID] = nil
+        let shouldRefreshLibrary = session.status == .ready
+        coachingPersistenceTask = Task { [weak self] in
+            await previousPersistence?.value
+            guard let self else { return }
+            do {
+                let updated = try await store.updateCoachingEverywhere(id: sessionID, coaching: record)
+                guard updated else { throw SessionStoreError.sessionNotFound(sessionID) }
+            } catch {
+                guard coachingPersistenceRevisions[sessionID] == persistenceRevision else { return }
+                let message = "Coaching data could not be saved: \(error.localizedDescription)"
+                coachingPersistenceErrors[sessionID] = message
+                statusMessage = message
+                return
+            }
+            if coachingPersistenceRevisions[sessionID] == persistenceRevision {
+                coachingPersistenceErrors[sessionID] = nil
+            }
+            guard shouldRefreshLibrary else { return }
+            do {
+                try await refreshLibrary()
+            } catch {
+                statusMessage = "Coaching was saved, but the session list could not refresh: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func reconcileFinalizedCoaching(in session: inout TranscriptSession) async throws {
+        while true {
+            await coachingPersistenceTask?.value
+            let revision = coachingMutationRevision
+            let latestRecord = currentSession?.id == session.id
+                ? currentSession?.coaching
+                : session.coaching
+            if session.coaching == latestRecord, revision == coachingMutationRevision { return }
+            session.coaching = latestRecord
+            if let latestRecord {
+                _ = try await store.updateCoaching(id: session.id, coaching: latestRecord)
+            } else {
+                _ = try await store.clearCoaching(id: session.id)
+            }
+            if revision == coachingMutationRevision { return }
         }
     }
 
