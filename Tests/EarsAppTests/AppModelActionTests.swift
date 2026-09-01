@@ -11,6 +11,7 @@ import Testing
         coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
     )
     model.currentSession = TranscriptSession(status: .recording)
+    model.state = .recording
 
     #expect(model.coachingMode == .disabled)
     #expect(model.currentSession?.coaching == nil)
@@ -19,6 +20,22 @@ import Testing
     #expect(model.currentSession?.coaching?.provider.name == "Claude Code")
 
     await model.clearCoaching()
+    #expect(model.coachingMode == .disabled)
+    #expect(model.currentSession?.coaching == nil)
+}
+
+@MainActor
+@Test func coachingCannotBeEnabledBeforeRecordingPersistenceIsReady() {
+    let model = AppModel(
+        automaticallyBootstrap: false,
+        coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
+    )
+    model.currentSession = TranscriptSession(status: .recording)
+    model.state = .preparing
+
+    model.enableCoaching()
+
+    #expect(!model.canEnableCoaching)
     #expect(model.coachingMode == .disabled)
     #expect(model.currentSession?.coaching == nil)
 }
@@ -60,6 +77,7 @@ import Testing
     let persisted = try decoder.decode(RecoveryRecord.self, from: Data(contentsOf: manifestURL))
     #expect(persisted.session.coaching == nil)
     #expect(persisted.failureReason == "Capture failed")
+    #expect(abs(persisted.updatedAt.timeIntervalSince(recovery.updatedAt)) < 0.001)
 }
 
 @MainActor
@@ -118,6 +136,7 @@ import Testing
         ]
     )
     model.currentSession = first
+    model.state = .recording
     model.visibleSegments = first.segments
     model.enableCoaching()
     let clock = ContinuousClock()

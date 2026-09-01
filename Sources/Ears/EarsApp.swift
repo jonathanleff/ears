@@ -721,7 +721,7 @@ private struct CoachingInspector: View {
                     isConsentPresented = true
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.currentSession == nil || !model.claudeExecutableAvailable)
+                .disabled(!model.canEnableCoaching || !model.claudeExecutableAvailable)
             case .active:
                 Button("Pause") { model.pauseCoaching() }
                 Button("Disable") { model.disableCoaching() }

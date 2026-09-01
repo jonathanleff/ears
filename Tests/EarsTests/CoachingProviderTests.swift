@@ -160,6 +160,25 @@ import Testing
     #expect(started.duration(to: clock.now) < .seconds(1))
 }
 
+@Test func foundationProcessRunnerTimeoutTerminatesDescendants() async throws {
+    let runner = FoundationCoachingProcessRunner()
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let marker = root.appendingPathComponent("descendant-survived")
+    await #expect(throws: CoachingProcessError.timedOut) {
+        try await runner.run(CoachingProcessInvocation(
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "(sleep 0.4; touch \"$1\") & wait", "sh", marker.path],
+            standardInput: Data(),
+            timeout: .milliseconds(20),
+            maximumOutputBytes: 1_000
+        ))
+    }
+    try await Task.sleep(for: .milliseconds(600))
+    #expect(!FileManager.default.fileExists(atPath: marker.path))
+}
+
 @Test func foundationProcessRunnerBoundsCapturedOutput() async {
     let runner = FoundationCoachingProcessRunner()
     let clock = ContinuousClock()
@@ -379,7 +398,7 @@ import Testing
     let provider = RecordingCoachingProvider()
     let coordinator = CoachingCoordinator(provider: provider, minimumLiveInterval: .zero)
     coordinator.enable(session: TranscriptSession(status: .recording), configuredModel: nil)
-    let text = String(repeating: "a", count: CoachingCoordinator.maximumTranscriptChunkUnicodeScalars + 1)
+    let text = String(repeating: "a", count: CoachingCoordinator.maximumTranscriptChunkUnicodeScalars * 2)
     coordinator.ingest([
         TranscriptSegment(source: .others, startOffset: 1, endOffset: 2, text: text, isFinal: true),
     ], speakerNames: [:])

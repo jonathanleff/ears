@@ -196,7 +196,16 @@ final class AppModel: ObservableObject {
     }
     var coachingErrorMessage: String? { coachingCoordinator?.errorMessage ?? coachingPersistenceError }
     var coachingRecord: CoachingRecord? { currentSession?.coaching }
-    var canClearCoaching: Bool { coachingRecord != nil || coachingPersistenceError != nil }
+    var canEnableCoaching: Bool {
+        currentSession != nil
+            && (state == .recording || state == .ready)
+            && !isClearingCoaching
+            && recoveringSessionID == nil
+    }
+    var canClearCoaching: Bool {
+        (coachingRecord != nil || coachingPersistenceError != nil)
+            && recoveringSessionID == nil
+    }
     var claudeExecutableAvailable: Bool {
         FileManager.default.isExecutableFile(atPath: NSString(string: claudeExecutablePath).expandingTildeInPath)
     }
@@ -530,8 +539,8 @@ final class AppModel: ObservableObject {
     }
 
     func enableCoaching() {
-        guard let session = currentSession else {
-            statusMessage = "Start or select a session before enabling coaching."
+        guard canEnableCoaching, let session = currentSession else {
+            statusMessage = "Wait until the session is ready before enabling coaching."
             return
         }
         let executableURL = URL(
@@ -582,6 +591,10 @@ final class AppModel: ObservableObject {
 
     func clearCoaching() async {
         guard !isClearingCoaching else { return }
+        guard recoveringSessionID == nil else {
+            statusMessage = "Wait for recovery to finish before clearing coaching data."
+            return
+        }
         isClearingCoaching = true
         if let coordinator = coachingCoordinator {
             coordinator.clear()
@@ -1110,6 +1123,7 @@ final class AppModel: ObservableObject {
         activeRecovery == nil
             && state.allowsHistorySelection
             && recoveringSessionID == nil
+            && !isClearingCoaching
             && !isDeleting(record)
     }
 
@@ -1193,6 +1207,7 @@ final class AppModel: ObservableObject {
                 populateDefaultSpeakerNames(in: &session)
                 session.userEdits = TranscriptFormatter.format(session)
                 session.title = generatedTitle(for: session)
+                session = Self.preservingLatestCoaching(in: session, latest: currentSession)
                 try await store.save(session)
                 let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
                 let diarizationDiagnosticsWarning = await persistDiarizationDiagnosticsIfEnabled(
@@ -1282,12 +1297,10 @@ final class AppModel: ObservableObject {
         currentSession = session
         if var recovery = activeRecovery, recovery.session.id == session.id {
             recovery.session.coaching = record
-            recovery.updatedAt = Date()
             activeRecovery = recovery
         }
         if let index = recoveries.firstIndex(where: { $0.session.id == session.id }) {
             recoveries[index].session.coaching = record
-            recoveries[index].updatedAt = Date()
         }
         let previousPersistence = coachingPersistenceTask
         let sessionID = session.id
@@ -1299,7 +1312,8 @@ final class AppModel: ObservableObject {
             await previousPersistence?.value
             guard let self else { return }
             do {
-                _ = try await store.updateCoachingEverywhere(id: sessionID, coaching: record)
+                let updated = try await store.updateCoachingEverywhere(id: sessionID, coaching: record)
+                guard updated else { throw SessionStoreError.sessionNotFound(sessionID) }
             } catch {
                 guard coachingPersistenceRevisions[sessionID] == persistenceRevision else { return }
                 let message = "Coaching data could not be saved: \(error.localizedDescription)"

@@ -41,7 +41,7 @@ struct CoachingTranscriptMoment: Codable, Hashable, Sendable {
     }
 
     var fingerprint: String {
-        "\(evidence.source.rawValue)|\(evidence.startOffset)|\(evidence.endOffset)|\(evidence.quote)"
+        "\(token)|\(evidence.source.rawValue)|\(evidence.startOffset)|\(evidence.endOffset)|\(evidence.quote)"
     }
 }
 
@@ -139,15 +139,41 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
     }
 
     private final class ProcessBox: @unchecked Sendable {
-        let process = Process()
         private let lock = NSLock()
+        private var processGroupID: pid_t = 0
+        private var parentPID: pid_t = 0
+        private var parentHandles: [FileHandle] = []
+
+        func install(pid: pid_t, parentHandles: [FileHandle]) {
+            lock.lock()
+            processGroupID = pid
+            parentPID = pid
+            self.parentHandles = parentHandles
+            lock.unlock()
+        }
+
+        func waitUntilExit() -> Int32 {
+            lock.lock()
+            let pid = parentPID
+            lock.unlock()
+            guard pid > 0 else { return 1 }
+            var status: Int32 = 0
+            while Darwin.waitpid(pid, &status, 0) == -1, errno == EINTR {}
+            lock.lock()
+            parentPID = 0
+            lock.unlock()
+            let signal = status & 0x7f
+            return signal == 0 ? (status >> 8) & 0xff : 128 + signal
+        }
 
         func stop() {
             lock.lock()
-            let shouldStop = process.isRunning
-            if shouldStop { process.terminate() }
+            let groupID = processGroupID
+            let handles = parentHandles
             lock.unlock()
-            guard shouldStop else { return }
+            guard groupID > 0 else { return }
+            Darwin.kill(-groupID, SIGTERM)
+            for handle in handles { try? handle.close() }
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) { [weak self] in
                 self?.forceKillIfNeeded()
             }
@@ -155,9 +181,12 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
 
         private func forceKillIfNeeded() {
             lock.lock()
-            defer { lock.unlock() }
-            guard process.isRunning else { return }
-            Darwin.kill(process.processIdentifier, SIGKILL)
+            let groupID = processGroupID
+            let handles = parentHandles
+            lock.unlock()
+            guard groupID > 0 else { return }
+            Darwin.kill(-groupID, SIGKILL)
+            for handle in handles { try? handle.close() }
         }
     }
 
@@ -182,15 +211,20 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
             try? outputPipe.fileHandleForReading.close()
             try? errorPipe.fileHandleForReading.close()
         }
-        box.process.executableURL = invocation.executableURL
-        box.process.arguments = invocation.arguments
-        box.process.currentDirectoryURL = directory
-        box.process.standardInput = inputPipe
-        box.process.standardOutput = outputPipe
-        box.process.standardError = errorPipe
-
         do {
-            try box.process.run()
+            let pid = try Self.spawn(
+                executableURL: invocation.executableURL,
+                arguments: invocation.arguments,
+                currentDirectoryURL: directory,
+                standardInput: inputPipe.fileHandleForReading.fileDescriptor,
+                standardOutput: outputPipe.fileHandleForWriting.fileDescriptor,
+                standardError: errorPipe.fileHandleForWriting.fileDescriptor
+            )
+            box.install(pid: pid, parentHandles: [
+                inputPipe.fileHandleForWriting,
+                outputPipe.fileHandleForReading,
+                errorPipe.fileHandleForReading,
+            ])
         } catch {
             throw CoachingProcessError.executableUnavailable(invocation.executableURL.path)
         }
@@ -201,8 +235,7 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
         let result: CoachingProcessResult = try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: ProcessEvent.self) { group in
                 group.addTask {
-                    box.process.waitUntilExit()
-                    return .exited(box.process.terminationStatus)
+                    .exited(box.waitUntilExit())
                 }
                 group.addTask {
                     try await Task.sleep(for: invocation.timeout)
@@ -254,6 +287,59 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
             box.stop()
         }
         return result
+    }
+
+    private nonisolated static func spawn(
+        executableURL: URL,
+        arguments: [String],
+        currentDirectoryURL: URL,
+        standardInput: Int32,
+        standardOutput: Int32,
+        standardError: Int32
+    ) throws -> pid_t {
+        var fileActions: posix_spawn_file_actions_t?
+        try check(posix_spawn_file_actions_init(&fileActions))
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        try check(posix_spawn_file_actions_adddup2(&fileActions, standardInput, STDIN_FILENO))
+        try check(posix_spawn_file_actions_adddup2(&fileActions, standardOutput, STDOUT_FILENO))
+        try check(posix_spawn_file_actions_adddup2(&fileActions, standardError, STDERR_FILENO))
+        try check(currentDirectoryURL.path.withCString {
+            posix_spawn_file_actions_addchdir_np(&fileActions, $0)
+        })
+
+        var attributes: posix_spawnattr_t?
+        try check(posix_spawnattr_init(&attributes))
+        defer { posix_spawnattr_destroy(&attributes) }
+        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        try check(posix_spawnattr_setflags(&attributes, flags))
+        try check(posix_spawnattr_setpgroup(&attributes, 0))
+
+        let values = [executableURL.path] + arguments
+        let strings = values.map { strdup($0) }
+        defer { strings.forEach { free($0) } }
+        var argv: [UnsafeMutablePointer<CChar>?] = strings
+        argv.append(nil)
+        var pid: pid_t = 0
+        let result = executableURL.path.withCString { executablePath in
+            argv.withUnsafeMutableBufferPointer { arguments in
+                posix_spawn(
+                    &pid,
+                    executablePath,
+                    &fileActions,
+                    &attributes,
+                    arguments.baseAddress,
+                    environ
+                )
+            }
+        }
+        try check(result)
+        return pid
+    }
+
+    private nonisolated static func check(_ result: Int32) throws {
+        guard result == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(result))
+        }
     }
 
     private nonisolated static func readBounded(
