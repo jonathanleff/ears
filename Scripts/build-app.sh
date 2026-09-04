@@ -30,6 +30,7 @@ binary_path="$binary_dir/Ears"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary_path" "$app/Contents/MacOS/Ears"
 cp "$repo_root/Resources/Info.plist" "$app/Contents/Info.plist"
+cp "$repo_root/Resources/Ears.icns" "$app/Contents/Resources/Ears.icns"
 for resource_bundle in "$binary_dir"/*.bundle(N); do
     rm -rf "$app/Contents/Resources/${resource_bundle:t}"
     cp -R "$resource_bundle" "$app/Contents/Resources/"

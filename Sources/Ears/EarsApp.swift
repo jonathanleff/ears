@@ -4,6 +4,7 @@ import SwiftUI
 
 @main
 struct EarsApp: App {
+    @NSApplicationDelegateAdaptor(EarsAppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
 
     var body: some Scene {
@@ -17,6 +18,9 @@ struct EarsApp: App {
             MainWindow(model: model)
                 .frame(minWidth: 720, minHeight: 540)
                 .onOpenURL { model.handleGoogleSignInURL($0) }
+                .background {
+                    TranscriptWindowRegistration(appDelegate: appDelegate)
+                }
         }
         .defaultSize(width: 860, height: 680)
 
@@ -28,6 +32,39 @@ struct EarsApp: App {
     }
 }
 
+@MainActor
+private final class EarsAppDelegate: NSObject, NSApplicationDelegate {
+    var openTranscriptWindow: (() -> Void)?
+
+    func applicationShouldHandleReopen(
+        _ sender: NSApplication,
+        hasVisibleWindows flag: Bool
+    ) -> Bool {
+        openTranscriptWindow?()
+        sender.activate()
+        return true
+    }
+}
+
+private struct TranscriptWindowRegistration: View {
+    @Environment(\.openWindow) private var openWindow
+    let appDelegate: EarsAppDelegate
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .onAppear {
+                appDelegate.openTranscriptWindow = showTranscriptWindow
+            }
+    }
+
+    private func showTranscriptWindow() {
+        openWindow(id: "transcript")
+        NSApplication.shared.activate()
+    }
+}
+
 private struct MenuContent: View {
     @ObservedObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
@@ -35,12 +72,12 @@ private struct MenuContent: View {
     var body: some View {
         Button(model.isRecording ? "Stop Recording" : "Start Recording") {
             model.toggleRecording()
-            openWindow(id: "transcript")
+            showTranscriptWindow()
         }
         .keyboardShortcut("r", modifiers: [.command, .option])
         .disabled(!model.isRecording && !model.canStart)
 
-        Button("Show Transcript") { openWindow(id: "transcript") }
+        Button("Show Transcript") { showTranscriptWindow() }
         Divider()
         Text(model.statusMessage)
         if model.isRecording {
@@ -50,6 +87,11 @@ private struct MenuContent: View {
         SettingsLink { Text("Settings…") }
         Button("Quit Ears") { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")
+    }
+
+    private func showTranscriptWindow() {
+        openWindow(id: "transcript")
+        NSApplication.shared.activate()
     }
 }
 
@@ -585,6 +627,8 @@ private struct MainWindow: View {
                 Button("Plain Text…") { model.exportLocally(format: .plainText) }
                 Button("Markdown…") { model.exportLocally(format: .markdown) }
                 Button("Structured JSON…") { model.exportLocally(format: .structuredJSON) }
+                Divider()
+                Button("Google Docs…") { model.exportToGoogle() }
             }
             .disabled(!model.canExport)
             Button("Copy") { model.copyTranscript() }
@@ -1728,6 +1772,12 @@ private struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            GoogleAccountSettingsView(
+                account: model.googleAccount,
+                isActionInProgress: model.isTranscriptActionInProgress,
+                connect: model.connectGoogleAccount,
+                disconnect: model.disconnectGoogleAccount
+            )
             Section("Shortcut") {
                 LabeledContent("Start / Stop", value: "⌥⌘R")
             }
