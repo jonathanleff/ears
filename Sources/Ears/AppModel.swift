@@ -20,6 +20,8 @@ enum CallContextMutationError: LocalizedError {
 
 @MainActor
 final class AppModel: ObservableObject {
+    private static let pendingTranscriptSyncSessionIDsKey = "EarsPendingTranscriptSyncSessionIDs"
+
     struct CallContextStartReservation {
         let appliedContext: AppliedCallContext?
         fileprivate let oneSessionRevision: Int
@@ -61,6 +63,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var actionFeedback: TranscriptActionFeedback?
     @Published private(set) var isTranscriptActionInProgress = false
     @Published private(set) var lastGoogleDocumentURL: URL?
+    @Published private(set) var transcriptSyncFolderPath: String?
+    @Published private(set) var transcriptSyncError: String?
     @Published private(set) var contextTemplates: [CallContextTemplate] = []
     @Published private(set) var selectedContextTemplateID: UUID?
     @Published private(set) var oneSessionCallContext = CallContext()
@@ -106,6 +110,7 @@ final class AppModel: ObservableObject {
     private var pendingCaptureFailure: String?
     private var experimentalDiarizationReadyForSession = false
     private let transcriptExporter: any TranscriptExporting = DefaultTranscriptExporter()
+    private let transcriptFolderSync = TranscriptFolderSync()
     private let sessionSearcher: any SessionSearching = LocalSessionSearcher()
     private let googleDocumentExporter: any GoogleDocumentExporting = GoogleDriveDocumentExporter()
     private let coachingProviderFactory: (URL) -> any CoachingProviding
@@ -114,6 +119,8 @@ final class AppModel: ObservableObject {
     private var coachingPersistenceTask: Task<Void, Never>?
     private var coachingMutationRevision: UInt64 = 0
     private var coachingPersistenceRevisions: [UUID: UInt64] = [:]
+    private var pendingTranscriptSyncSessionIDs: Set<UUID> = []
+    private var transcriptSyncConfigurationRevision: UInt64 = 0
 
     var isRecording: Bool { state == .recording }
     var canStart: Bool {
@@ -354,6 +361,11 @@ final class AppModel: ObservableObject {
         let savedExecutable = UserDefaults.standard.string(forKey: "EarsClaudeExecutablePath")
         claudeExecutablePath = savedExecutable ?? Self.defaultClaudeExecutablePath()
         claudeModel = UserDefaults.standard.string(forKey: "EarsClaudeModel") ?? ""
+        transcriptSyncFolderPath = UserDefaults.standard.string(forKey: "EarsTranscriptSyncFolderPath")
+        pendingTranscriptSyncSessionIDs = Set(
+            (UserDefaults.standard.stringArray(forKey: Self.pendingTranscriptSyncSessionIDsKey) ?? [])
+                .compactMap(UUID.init(uuidString:))
+        )
         self.coachingProviderFactory = coachingProviderFactory ?? { url in
             ClaudeCodeCoachingProvider(executableURL: url)
         }
@@ -362,6 +374,9 @@ final class AppModel: ObservableObject {
         transcriber = LocalTranscriptionService(modelDirectory: modelRoot)
         selectedContextTemplateID = UserDefaults.standard.string(forKey: "EarsSelectedCallContextTemplateID")
             .flatMap(UUID.init(uuidString:))
+        if transcriptSyncFolderPath != nil, !pendingTranscriptSyncSessionIDs.isEmpty {
+            transcriptSyncError = Self.pendingTranscriptSyncMessage(count: pendingTranscriptSyncSessionIDs.count)
+        }
         hotkey.register { [weak self] in self?.toggleRecording() }
         if automaticallyBootstrap {
             Task { await bootstrap() }
@@ -770,6 +785,7 @@ final class AppModel: ObservableObject {
                 session.title = generatedTitle(for: session)
                 session.coaching = coachingCoordinator?.record ?? session.coaching
                 try await store.save(session)
+                let transcriptSyncWarning = syncTranscriptCopy(session: session, editedText: processed)
                 let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
                 let diarizationDiagnosticsWarning = await persistDiarizationDiagnosticsIfEnabled(
                     diarization,
@@ -824,6 +840,7 @@ final class AppModel: ObservableObject {
                     microphoneIncompleteWarning,
                     diarizationDiagnosticsWarning,
                     coachingPersistenceWarning,
+                    transcriptSyncWarning,
                     finalizationMetrics
                 ]
                     .compactMap { $0 }
@@ -852,7 +869,8 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
             do {
-                _ = try await store.updateTranscript(id: sessionID, userEdits: edits)
+                let updated = try await store.updateTranscript(id: sessionID, userEdits: edits)
+                self?.syncTranscriptCopy(session: updated, editedText: edits)
             } catch let error as SessionStoreError {
                 guard case .sessionNotFound = error else {
                     self?.statusMessage = error.localizedDescription
@@ -860,6 +878,68 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 self?.statusMessage = "Transcript edits could not be saved: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func chooseTranscriptSyncFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Transcript Sync Folder"
+        panel.prompt = "Choose"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        if let transcriptSyncFolderPath {
+            panel.directoryURL = URL(fileURLWithPath: transcriptSyncFolderPath, isDirectory: true)
+        }
+        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+        transcriptSyncConfigurationRevision &+= 1
+        transcriptSyncFolderPath = folderURL.path
+        transcriptSyncError = pendingTranscriptSyncSessionIDs.isEmpty
+            ? nil
+            : Self.pendingTranscriptSyncMessage(count: pendingTranscriptSyncSessionIDs.count)
+        UserDefaults.standard.set(folderURL.path, forKey: "EarsTranscriptSyncFolderPath")
+        if let session = currentSession, session.status == .ready {
+            syncTranscriptCopy(session: session, editedText: editedTranscript)
+        }
+    }
+
+    func stopTranscriptFolderSync() {
+        transcriptSyncConfigurationRevision &+= 1
+        transcriptSyncFolderPath = nil
+        transcriptSyncError = nil
+        pendingTranscriptSyncSessionIDs.removeAll()
+        persistPendingTranscriptSyncSessionIDs()
+        UserDefaults.standard.removeObject(forKey: "EarsTranscriptSyncFolderPath")
+    }
+
+    func retryTranscriptFolderSync() {
+        guard transcriptSyncFolderPath != nil, !pendingTranscriptSyncSessionIDs.isEmpty else { return }
+        let configurationRevision = transcriptSyncConfigurationRevision
+        let sessionIDs = pendingTranscriptSyncSessionIDs
+        Task {
+            for sessionID in sessionIDs {
+                guard transcriptSyncConfigurationRevision == configurationRevision,
+                      transcriptSyncFolderPath != nil else { return }
+                do {
+                    guard let session = try await store.session(id: sessionID) else {
+                        clearPendingTranscriptSyncSessionIDs(Set([sessionID]))
+                        continue
+                    }
+                    guard transcriptSyncConfigurationRevision == configurationRevision,
+                          transcriptSyncFolderPath != nil else { return }
+                    syncTranscriptCopy(
+                        session: session,
+                        editedText: session.userEdits ?? TranscriptFormatter.format(session)
+                    )
+                } catch {
+                    transcriptSyncError = "Folder sync retry failed: \(error.localizedDescription)"
+                }
+            }
+            if transcriptSyncConfigurationRevision == configurationRevision,
+               pendingTranscriptSyncSessionIDs.isEmpty {
+                showSuccess("Transcript folder sync restored")
             }
         }
     }
@@ -987,7 +1067,11 @@ final class AppModel: ObservableObject {
         state = .ready
         statusMessage = "Viewing saved transcript"
         if cleaned != original {
-            Task { try? await store.updateTranscript(id: cleanedSession.id, userEdits: cleaned) }
+            Task {
+                if let updated = try? await store.updateTranscript(id: cleanedSession.id, userEdits: cleaned) {
+                    syncTranscriptCopy(session: updated, editedText: cleaned)
+                }
+            }
         }
     }
 
@@ -1004,6 +1088,10 @@ final class AppModel: ObservableObject {
                     renamed = Self.preservingLatestCoaching(in: renamed, latest: currentSession)
                     currentSession = renamed
                 }
+                syncTranscriptCopy(
+                    session: renamed,
+                    editedText: renamed.userEdits ?? TranscriptFormatter.format(renamed)
+                )
                 try await refreshLibrary()
                 statusMessage = "Session renamed"
             } catch {
@@ -1049,6 +1137,10 @@ final class AppModel: ObservableObject {
                     visibleSegments = renamed.segments
                     editedTranscript = renamed.userEdits ?? TranscriptFormatter.format(renamed)
                 }
+                syncTranscriptCopy(
+                    session: renamed,
+                    editedText: renamed.userEdits ?? TranscriptFormatter.format(renamed)
+                )
                 try await refreshLibrary()
                 statusMessage = "Speaker renamed"
             } catch {
@@ -1079,6 +1171,10 @@ final class AppModel: ObservableObject {
                     visibleSegments = updated.segments
                     editedTranscript = updated.userEdits ?? TranscriptFormatter.format(updated)
                 }
+                syncTranscriptCopy(
+                    session: updated,
+                    editedText: updated.userEdits ?? TranscriptFormatter.format(updated)
+                )
                 try await refreshLibrary()
                 statusMessage = enabled ? "Speaker labels enabled" : "Speaker labels hidden"
             } catch {
@@ -1103,6 +1199,7 @@ final class AppModel: ObservableObject {
             }
             do {
                 try await store.delete(sessionIDs: sessionIDs, recoveryIDs: recoveryIDs)
+                clearPendingTranscriptSyncSessionIDs(sessionIDs)
                 if let currentID = currentSession?.id, sessionIDs.contains(currentID) {
                     coachingCoordinator?.disable()
                     coachingCoordinator = nil
@@ -1163,6 +1260,10 @@ final class AppModel: ObservableObject {
             do {
                 if let existing = try await store.session(id: record.session.id) {
                     try await store.save(existing)
+                    let transcriptSyncWarning = syncTranscriptCopy(
+                        session: existing,
+                        editedText: existing.userEdits ?? TranscriptFormatter.format(existing)
+                    )
                     try await store.completeRecovery(
                         for: record.session.id,
                         retainingSystemAudio: diarizationDebugAudioEnabled,
@@ -1171,7 +1272,7 @@ final class AppModel: ObservableObject {
                     try await refreshLibrary()
                     state = .ready
                     selectHistory(existing)
-                    statusMessage = "Recovered session was already saved"
+                    statusMessage = transcriptSyncWarning ?? "Recovered session was already saved"
                     return
                 }
                 guard RecoveryAudioInspector.hasReadableAudio(record) else {
@@ -1221,6 +1322,10 @@ final class AppModel: ObservableObject {
                 session.title = generatedTitle(for: session)
                 session = Self.preservingLatestCoaching(in: session, latest: currentSession)
                 try await store.save(session)
+                let transcriptSyncWarning = syncTranscriptCopy(
+                    session: session,
+                    editedText: session.userEdits ?? TranscriptFormatter.format(session)
+                )
                 let diagnosticsWarning = await persistDiagnosticsIfEnabled(for: session.id)
                 let diarizationDiagnosticsWarning = await persistDiarizationDiagnosticsIfEnabled(
                     diarization,
@@ -1248,6 +1353,7 @@ final class AppModel: ObservableObject {
                     captureDiagnosticsWarning,
                     microphoneIncompleteWarning,
                     diarizationDiagnosticsWarning,
+                    transcriptSyncWarning,
                 ]
                     .compactMap { $0 }
                     .joined(separator: " ")
@@ -1645,6 +1751,51 @@ final class AppModel: ObservableObject {
             for: session,
             dateText: session.startedAt.formatted(date: .abbreviated, time: .shortened)
         )
+    }
+
+    @discardableResult
+    private func syncTranscriptCopy(session: TranscriptSession, editedText: String) -> String? {
+        guard let transcriptSyncFolderPath else { return nil }
+        do {
+            _ = try transcriptFolderSync.write(
+                session: session,
+                editedText: editedText,
+                to: URL(fileURLWithPath: transcriptSyncFolderPath, isDirectory: true)
+            )
+            clearPendingTranscriptSyncSessionIDs(Set([session.id]))
+            return nil
+        } catch {
+            let message = "Transcript saved in Ears, but folder sync failed: \(error.localizedDescription)"
+            pendingTranscriptSyncSessionIDs.insert(session.id)
+            persistPendingTranscriptSyncSessionIDs()
+            transcriptSyncError = message
+            return message
+        }
+    }
+
+    private func clearPendingTranscriptSyncSessionIDs(_ sessionIDs: Set<UUID>) {
+        guard !pendingTranscriptSyncSessionIDs.isDisjoint(with: sessionIDs) else { return }
+        pendingTranscriptSyncSessionIDs.subtract(sessionIDs)
+        persistPendingTranscriptSyncSessionIDs()
+        transcriptSyncError = pendingTranscriptSyncSessionIDs.isEmpty
+            ? nil
+            : Self.pendingTranscriptSyncMessage(count: pendingTranscriptSyncSessionIDs.count)
+    }
+
+    private func persistPendingTranscriptSyncSessionIDs() {
+        let defaults = UserDefaults.standard
+        if pendingTranscriptSyncSessionIDs.isEmpty {
+            defaults.removeObject(forKey: Self.pendingTranscriptSyncSessionIDsKey)
+        } else {
+            defaults.set(
+                pendingTranscriptSyncSessionIDs.map(\.uuidString).sorted(),
+                forKey: Self.pendingTranscriptSyncSessionIDsKey
+            )
+        }
+    }
+
+    private nonisolated static func pendingTranscriptSyncMessage(count: Int) -> String {
+        "\(count) transcript\(count == 1 ? " is" : "s are") waiting to sync."
     }
 
     private func deletionStatus(sessionCount: Int, recoveryCount: Int) -> String {

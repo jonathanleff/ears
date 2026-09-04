@@ -16,25 +16,13 @@ Ears is a private, local-first macOS call transcription app. It captures system 
 4. Open `dist/Ears.app`.
 5. In Settings, download the local model and grant Microphone, System Audio Recording, and Accessibility permissions.
 
-The model download is the only required network-backed operation for recording. Local exports remain offline. Google Docs transmits transcript content only after explicit selection and Google consent.
+The model download is the only required network-backed operation for recording. Local exports remain offline. Ears can also keep Markdown transcript copies in a user-selected folder, including a folder synced by Google Drive for desktop.
 
 The build script uses a stable designated requirement for local ad-hoc signing, so macOS privacy grants survive normal rebuilds. If a development certificate is installed, set `CODE_SIGN_IDENTITY` to its name when building instead.
 
-### Optional Google Docs export
+### Synced transcript folder
 
-Google Docs export uses Google Sign-In 9.x with only the `drive.file` scope. Configure an iOS-type OAuth client for bundle identifier `com.jonathan.ears`, then package an Apple-signed build without storing credentials in the repository:
-
-```sh
-GOOGLE_CLIENT_ID="…apps.googleusercontent.com" \
-GOOGLE_REVERSED_CLIENT_ID="com.googleusercontent.apps.…" \
-APPLE_TEAM_ID="…" \
-CODE_SIGN_IDENTITY="Apple Development: …" \
-./Scripts/build-app.sh
-```
-
-The build script injects the client ID and reversed callback scheme into the packaged app and signs it with the Keychain access group required for persistent macOS sign-in. A normal local build omits Google configuration and shows an actionable message in Settings.
-
-If the Apple account’s App Identifier Prefix differs from its Team ID, also set `APP_IDENTIFIER_PREFIX` to the prefix shown in the Apple Developer portal.
+Choose a folder in Settings to keep external Markdown copies of completed transcripts. Ears writes a copy when a transcript is finalized and updates the same copy as edits are saved. Selecting a folder managed by Google Drive for desktop syncs those files to Drive without Google OAuth or Apple Developer signing. Stopping sync leaves existing copies untouched.
 
 ## Usage
 
@@ -57,7 +45,7 @@ Pre-call context is optional and local to this Mac. Templates are stored atomica
 
 Only normalized participant names and vocabulary influence local Whisper decoding. Ears keeps up to 128 entries per list and 128 Unicode scalar values per entry, trims empty entries, removes duplicates, filters special/control tokens, and caps the prompt to Whisper's supported token budget separately for each audio channel. Meeting purpose, desired outcomes, and instructions are limited to 8,000 Unicode scalar values per field; they remain structured context for future local coaching and never enter Whisper. Prompt state is cleared between calls.
 
-Plain text, Markdown, structured JSON, insertion, clipboard, and Google Docs exports omit call context. Ears does not transmit templates; an applied snapshot is transmitted only when the user explicitly enables optional coaching as described below. A one-session draft clears only after capture starts successfully; a failed start preserves it. Saved-template selection persists until changed or the template is deleted.
+Plain text, Markdown, structured JSON, synced-folder, insertion, and clipboard exports omit call context. Ears does not transmit templates; an applied snapshot is transmitted only when the user explicitly enables optional coaching as described below. A one-session draft clears only after capture starts successfully; a failed start preserves it. Saved-template selection persists until changed or the template is deleted.
 
 ### Optional Claude coaching
 
