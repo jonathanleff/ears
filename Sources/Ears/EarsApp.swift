@@ -574,13 +574,17 @@ private struct MainWindow: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(feedback.accessibilityText)
             }
+            if let syncError = model.transcriptSyncError {
+                Label(syncError, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                Button("Retry Sync") { model.retryTranscriptFolderSync() }
+            }
             Spacer()
             Menu("Export") {
                 Button("Plain Text…") { model.exportLocally(format: .plainText) }
                 Button("Markdown…") { model.exportLocally(format: .markdown) }
                 Button("Structured JSON…") { model.exportLocally(format: .structuredJSON) }
-                Divider()
-                Button("Google Docs…") { model.exportToGoogle() }
             }
             .disabled(!model.canExport)
             Button("Copy") { model.copyTranscript() }
@@ -1700,12 +1704,30 @@ private struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            GoogleAccountSettingsView(
-                account: model.googleAccount,
-                isActionInProgress: model.isTranscriptActionInProgress,
-                connect: model.connectGoogleAccount,
-                disconnect: model.disconnectGoogleAccount
-            )
+            Section("Synced transcript folder") {
+                if let path = model.transcriptSyncFolderPath {
+                    LabeledContent("Folder") {
+                        Text(path)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .lineLimit(2)
+                    }
+                    HStack {
+                        Button("Choose Another Folder…") { model.chooseTranscriptSyncFolder() }
+                        Button("Stop Syncing", role: .destructive) { model.stopTranscriptFolderSync() }
+                    }
+                } else {
+                    Button("Choose Folder…") { model.chooseTranscriptSyncFolder() }
+                }
+                if let error = model.transcriptSyncError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                Text("Ears writes a Markdown copy after finalization and keeps it updated when transcript edits are saved. Choose a folder managed by Google Drive for desktop to sync copies to Drive. Stopping sync does not delete existing files.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Section("Shortcut") {
                 LabeledContent("Start / Stop", value: "⌥⌘R")
             }

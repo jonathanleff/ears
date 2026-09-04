@@ -124,6 +124,47 @@ public struct DefaultTranscriptExporter: TranscriptExporting {
     }
 }
 
+public struct TranscriptFolderSync: Sendable {
+    private let exporter: any TranscriptExporting
+
+    public init(exporter: any TranscriptExporting = DefaultTranscriptExporter()) {
+        self.exporter = exporter
+    }
+
+    @discardableResult
+    public func write(
+        session: TranscriptSession,
+        editedText: String,
+        to folderURL: URL
+    ) throws -> URL {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw TranscriptFolderSyncError.folderUnavailable(folderURL.path)
+        }
+        let payload = try exporter.makePayload(
+            format: .markdown,
+            session: session,
+            editedText: editedText
+        )
+        let sessionID = session.id.uuidString.lowercased()
+        let destination = folderURL.appendingPathComponent("Transcript [\(sessionID)].md")
+        try payload.data.write(to: destination, options: .atomic)
+        return destination
+    }
+}
+
+public enum TranscriptFolderSyncError: LocalizedError, Equatable {
+    case folderUnavailable(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .folderUnavailable(path):
+            "The transcript sync folder is unavailable: \(path)"
+        }
+    }
+}
+
 public enum ExportFilenameSanitizer {
     public static func sanitize(_ title: String) -> String {
         let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|")
