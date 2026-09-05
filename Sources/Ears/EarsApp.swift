@@ -110,6 +110,39 @@ private struct MainWindow: View {
         NavigationSplitView {
             VStack(spacing: 0) {
                 List(selection: $selection) {
+                    if !model.finalizingSessions.isEmpty {
+                        Section("Finalizing") {
+                            ForEach(model.finalizingSessions) { session in
+                                HStack {
+                                    ProgressView().controlSize(.small)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(model.title(for: session)).lineLimit(2)
+                                        Text("Finishing in the background")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !model.backgroundFinalizationErrors.isEmpty {
+                        Section("Finalization issues") {
+                            ForEach(model.backgroundFinalizationErrors.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in
+                                Label(model.backgroundFinalizationErrors[id] ?? "", systemImage: "exclamationmark.triangle")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                    if !model.finalizationWarnings.isEmpty {
+                        Section("Transcript warnings") {
+                            ForEach(model.finalizationWarnings.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in
+                                Label(model.finalizationWarnings[id] ?? "", systemImage: "exclamationmark.triangle")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
                     Section("History") {
                         if model.searchResults.isEmpty {
                             Text(model.searchQuery.isEmpty ? "No saved transcripts" : "No matching transcripts")

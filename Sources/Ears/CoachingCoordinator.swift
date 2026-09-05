@@ -169,6 +169,12 @@ final class CoachingCoordinator: ObservableObject {
         }
     }
 
+    var postCallGeneration: UInt64 { postGeneration }
+
+    func waitForPostCall() async {
+        await postTask?.value
+    }
+
     private func scheduleDrain() {
         guard liveTask == nil, mode == .active, !pending.isEmpty else { return }
         liveGeneration &+= 1
