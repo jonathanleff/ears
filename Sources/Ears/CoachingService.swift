@@ -128,6 +128,7 @@ enum CoachingProcessError: LocalizedError, Equatable {
     case executableUnavailable(String)
     case timedOut
     case outputTooLarge
+    case inputClosed
     case failed(exitCode: Int32, message: String)
 
     var errorDescription: String? {
@@ -136,6 +137,8 @@ enum CoachingProcessError: LocalizedError, Equatable {
             "Claude Code was not found at \(path). Choose its executable in Settings."
         case .timedOut:
             "Claude Code took too long to respond. Try again or choose a faster model."
+        case .inputClosed:
+            "Claude Code closed its input before receiving the request. Check the selected executable and CLI installation, then retry coaching."
         case .outputTooLarge:
             "Claude Code returned more data than Ears can safely process."
         case let .failed(_, message):
@@ -183,21 +186,20 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
         func stop() {
             lock.lock()
             let groupID = processGroupID
+            processGroupID = 0
             let handles = parentHandles
+            parentHandles = []
             lock.unlock()
             guard groupID > 0 else { return }
-            let terminationResult = Darwin.kill(-groupID, SIGTERM)
-            let terminationError = errno
+            // Stop the group once, while we still own its identity. A delayed
+            // kill could target a reused process group after this run finishes.
+            Darwin.kill(-groupID, SIGKILL)
             for handle in handles { try? handle.close() }
-            guard terminationResult == 0 || terminationError != ESRCH else { return }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
-                Darwin.kill(-groupID, SIGKILL)
-                for handle in handles { try? handle.close() }
-            }
         }
     }
 
     func run(_ invocation: CoachingProcessInvocation) async throws -> CoachingProcessResult {
+        try Task.checkCancellation()
         guard FileManager.default.isExecutableFile(atPath: invocation.executableURL.path) else {
             throw CoachingProcessError.executableUnavailable(invocation.executableURL.path)
         }
@@ -205,8 +207,8 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("Ears-Coaching-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
 
         let box = ProcessBox()
         let inputPipe = Pipe()
@@ -216,7 +218,12 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
             try? inputPipe.fileHandleForReading.close()
             try? inputPipe.fileHandleForWriting.close()
             try? outputPipe.fileHandleForReading.close()
+            try? outputPipe.fileHandleForWriting.close()
             try? errorPipe.fileHandleForReading.close()
+            try? errorPipe.fileHandleForWriting.close()
+        }
+        guard fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         do {
             let pid = try Self.spawn(
@@ -249,8 +256,13 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
                     throw CoachingProcessError.timedOut
                 }
                 group.addTask {
-                    try inputPipe.fileHandleForWriting.write(contentsOf: invocation.standardInput)
-                    try inputPipe.fileHandleForWriting.close()
+                    defer { try? inputPipe.fileHandleForWriting.close() }
+                    do {
+                        try inputPipe.fileHandleForWriting.write(contentsOf: invocation.standardInput)
+                    } catch {
+                        if Task.isCancelled { throw CancellationError() }
+                        throw CoachingProcessError.inputClosed
+                    }
                     return .standardInputWritten
                 }
                 group.addTask {
@@ -356,7 +368,7 @@ actor FoundationCoachingProcessRunner: CoachingProcessRunning {
         var result = Data()
         while true {
             let remaining = maximumBytes - result.count
-            let data = handle.readData(ofLength: min(8_192, max(1, remaining + 1)))
+            let data = try handle.read(upToCount: min(8_192, max(1, remaining + 1))) ?? Data()
             guard !data.isEmpty else { return result }
             result.append(data)
             guard result.count <= maximumBytes else { throw CoachingProcessError.outputTooLarge }

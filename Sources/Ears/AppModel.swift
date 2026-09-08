@@ -95,6 +95,7 @@ final class AppModel: ObservableObject {
     }
     private var oneSessionCallContextRevision = 0
 
+    private let persistTranscriptEdits: @Sendable (UUID, String) async throws -> TranscriptSession
     let store: SessionStore
     private let contextTemplateStore: CallContextTemplateStore
     let tracker = FrontmostApplicationTracker()
@@ -119,7 +120,18 @@ final class AppModel: ObservableObject {
         .me: AudioMeterSmoother(),
         .others: AudioMeterSmoother(),
     ]
-    private var editSaveTask: Task<Void, Never>?
+    private struct EditDraft {
+        let text: String
+        let revision: UInt64
+    }
+    private var editDrafts: [UUID: EditDraft] = [:]
+    private var editRevisions: [UUID: UInt64] = [:]
+    private var editOverrides: [UUID: String] = [:]
+    private var editSaveTasks: [UUID: Task<Void, Never>] = [:]
+    private var deletingSessionIDs: Set<UUID> = []
+    @Published private(set) var libraryError: String?
+    @Published private(set) var editSaveErrors: [UUID: String] = [:]
+    @Published private(set) var isFlushingEdits = false
     private var actionFeedbackTask: Task<Void, Never>?
     private var audioURLs: (microphone: URL, system: URL)?
     private var activeRecovery: RecoveryRecord?
@@ -146,6 +158,7 @@ final class AppModel: ObservableObject {
         (state == .idle || state == .ready || isFailureState
                 || (state == .finalizing && !finalizingSessions.isEmpty))
             && !isStoppingCapture
+            && !isFlushingEdits
             && recoveringSessionID == nil
             && modelProgress == nil
             && experimentalSortformerModelProgress == nil
@@ -176,6 +189,8 @@ final class AppModel: ObservableObject {
     }
     var canEditTranscript: Bool {
         state == .ready
+            && !isFlushingEdits
+            && currentSession.map { !deletingSessionIDs.contains($0.id) } == true
             && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker || isUpdatingDiarization)
     }
     var canToggleDiarization: Bool {
@@ -379,10 +394,14 @@ final class AppModel: ObservableObject {
         sessionStore: SessionStore = SessionStore(),
         contextTemplateStore: CallContextTemplateStore = CallContextTemplateStore(),
         automaticallyBootstrap: Bool = true,
+        persistTranscriptEdits: (@Sendable (UUID, String) async throws -> TranscriptSession)? = nil,
         coachingProviderFactory: ((URL) -> any CoachingProviding)? = nil,
         finalizeTranscript: (@MainActor (LocalTranscriptionService, URL?, URL?) async throws -> TranscriptionFinalization)? = nil
     ) {
         store = sessionStore
+        self.persistTranscriptEdits = persistTranscriptEdits ?? { id, text in
+            try await sessionStore.updateTranscript(id: id, userEdits: text)
+        }
         self.contextTemplateStore = contextTemplateStore
         let savedExecutable = UserDefaults.standard.string(forKey: "EarsClaudeExecutablePath")
         claudeExecutablePath = savedExecutable ?? Self.defaultClaudeExecutablePath()
@@ -1016,29 +1035,93 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func setTranscriptFromEditor(_ text: String) {
+        guard canEditTranscript else { return }
+        editedTranscript = text
+        saveEdits()
+    }
+
     func saveEdits() {
-        guard var session = currentSession else { return }
-        session.userEdits = editedTranscript
-        currentSession = session
-        guard !isRenamingSpeaker, !isUpdatingDiarization else { return }
-        editSaveTask?.cancel()
-        let sessionID = session.id
-        let edits = editedTranscript
-        editSaveTask = Task { [weak self, store] in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled else { return }
+        guard let session = currentSession, session.status == .ready,
+              !deletingSessionIDs.contains(session.id),
+              !isRenamingSpeaker, !isUpdatingDiarization else { return }
+        let revision = (editRevisions[session.id] ?? 0) &+ 1
+        editRevisions[session.id] = revision
+        editDrafts[session.id] = EditDraft(text: editedTranscript, revision: revision)
+        cacheEdits(editedTranscript, for: session.id)
+        scheduleEditSave(for: session.id, debounce: true)
+    }
+
+    private func cacheEdits(_ text: String, for id: UUID) {
+        editOverrides[id] = text
+        if currentSession?.id == id { currentSession?.userEdits = text }
+        if let index = history.firstIndex(where: { $0.id == id }) {
+            history[index].userEdits = text
+        }
+    }
+
+    private func applyingEdits(to session: TranscriptSession) -> TranscriptSession {
+        var result = session
+        if let text = editOverrides[session.id] { result.userEdits = text }
+        return result
+    }
+
+    private func scheduleEditSave(for id: UUID, debounce: Bool) {
+        guard let draft = editDrafts[id] else { return }
+        let previous = editSaveTasks[id]
+        previous?.cancel()
+        editSaveTasks[id] = Task { [weak self, persistTranscriptEdits] in
+            // Cancellation only skips the debounce. An already submitted store
+            // write must finish before the next revision can be written.
+            await previous?.value
+            if debounce { try? await Task.sleep(for: .milliseconds(300)) }
+            guard !Task.isCancelled, let self,
+                  editDrafts[id]?.revision == draft.revision else { return }
             do {
-                let updated = try await store.updateTranscript(id: sessionID, userEdits: edits)
-                self?.syncTranscriptCopy(session: updated, editedText: edits)
-            } catch let error as SessionStoreError {
-                guard case .sessionNotFound = error else {
-                    self?.statusMessage = error.localizedDescription
-                    return
-                }
+                let updated = try await persistTranscriptEdits(id, draft.text)
+                guard editDrafts[id]?.revision == draft.revision else { return }
+                editDrafts[id] = nil
+                editSaveErrors[id] = nil
+                cacheEdits(draft.text, for: id)
+                syncTranscriptCopy(session: updated, editedText: draft.text)
             } catch {
-                self?.statusMessage = "Transcript edits could not be saved: \(error.localizedDescription)"
+                guard editDrafts[id]?.revision == draft.revision else { return }
+                editSaveErrors[id] = "Transcript edits could not be saved: \(error.localizedDescription)"
             }
         }
+    }
+
+    /// Used by metadata transformations and normal termination. Failed drafts
+    /// stay in memory and can be retried; a failed flush must not permit quit.
+    func flushTranscriptEdits(sessionIDs: Set<UUID>? = nil) async throws {
+        let ids = sessionIDs ?? Set(editDrafts.keys)
+        for id in ids { scheduleEditSave(for: id, debounce: false) }
+        let tasks = ids.compactMap { editSaveTasks[$0] }
+        for task in tasks { await task.value }
+        if let id = ids.first(where: { editDrafts[$0] != nil }) {
+            throw NSError(domain: "Ears.Edits", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: editSaveErrors[id] ?? "Transcript edits are still pending. Retry saving before continuing."
+            ])
+        }
+    }
+
+    func prepareToQuit() async -> Bool {
+        guard !isFlushingEdits else { return false }
+        isFlushingEdits = true
+        defer { isFlushingEdits = false }
+        do {
+            try await flushTranscriptEdits()
+            return true
+        } catch {
+            libraryError = error.localizedDescription
+            return false
+        }
+    }
+
+    func dismissLibraryError() { libraryError = nil }
+
+    func retryTranscriptEdits() {
+        for id in editDrafts.keys { scheduleEditSave(for: id, debounce: false) }
     }
 
     func chooseTranscriptSyncFolder() {
@@ -1214,6 +1297,7 @@ final class AppModel: ObservableObject {
     func selectHistory(_ session: TranscriptSession) {
         guard canSelectHistory else { return }
         leaveCurrentCoachingSession()
+        let session = applyingEdits(to: history.first(where: { $0.id == session.id }) ?? session)
         var cleanedSession = Self.preservingLatestCoaching(
             in: session, latest: retainedCoachingSessions[session.id]
         )
@@ -1226,13 +1310,7 @@ final class AppModel: ObservableObject {
         editedTranscript = cleaned
         state = .ready
         statusMessage = "Viewing saved transcript"
-        if cleaned != original {
-            Task {
-                if let updated = try? await store.updateTranscript(id: cleanedSession.id, userEdits: cleaned) {
-                    syncTranscriptCopy(session: updated, editedText: cleaned)
-                }
-            }
-        }
+        if cleaned != original { saveEdits() }
     }
 
     func title(for session: TranscriptSession) -> String {
@@ -1244,6 +1322,7 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 var renamed = try await store.renameSession(id: session.id, title: title)
+                renamed = applyingEdits(to: renamed)
                 if currentSession?.id == session.id {
                     renamed = Self.preservingLatestCoaching(in: renamed, latest: currentSession)
                     currentSession = renamed
@@ -1255,8 +1334,7 @@ final class AppModel: ObservableObject {
                 try await refreshLibrary()
                 statusMessage = "Session renamed"
             } catch {
-                state = .failed(error.localizedDescription)
-                statusMessage = "Rename failed"
+                libraryError = "Rename failed: \(error.localizedDescription)"
             }
         }
     }
@@ -1268,11 +1346,11 @@ final class AppModel: ObservableObject {
             ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
         let cleanedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         isRenamingSpeaker = true
-        editSaveTask?.cancel()
         let currentEdits = editedTranscript
         Task {
             defer { isRenamingSpeaker = false }
             do {
+                try await flushTranscriptEdits(sessionIDs: [sessionID])
                 var renamed = try await store.renameSpeaker(
                     sessionID: sessionID,
                     speakerID: speakerID,
@@ -1297,6 +1375,7 @@ final class AppModel: ObservableObject {
                     visibleSegments = renamed.segments
                     editedTranscript = renamed.userEdits ?? TranscriptFormatter.format(renamed)
                 }
+                cacheEdits(renamed.userEdits ?? TranscriptFormatter.format(renamed), for: sessionID)
                 syncTranscriptCopy(
                     session: renamed,
                     editedText: renamed.userEdits ?? TranscriptFormatter.format(renamed)
@@ -1315,11 +1394,11 @@ final class AppModel: ObservableObject {
               session.diarizationEnabled != enabled else { return }
         let sessionID = session.id
         isUpdatingDiarization = true
-        editSaveTask?.cancel()
         let currentEdits = editedTranscript
         Task {
             defer { isUpdatingDiarization = false }
             do {
+                try await flushTranscriptEdits(sessionIDs: [sessionID])
                 var updated = try await store.setDiarizationEnabled(
                     enabled,
                     for: sessionID,
@@ -1331,6 +1410,7 @@ final class AppModel: ObservableObject {
                     visibleSegments = updated.segments
                     editedTranscript = updated.userEdits ?? TranscriptFormatter.format(updated)
                 }
+                cacheEdits(updated.userEdits ?? TranscriptFormatter.format(updated), for: sessionID)
                 syncTranscriptCopy(
                     session: updated,
                     editedText: updated.userEdits ?? TranscriptFormatter.format(updated)
@@ -1354,8 +1434,10 @@ final class AppModel: ObservableObject {
             return false
         }
         recoveryOperations = operations
+        deletingSessionIDs.formUnion(sessionIDs)
         Task {
             defer {
+                deletingSessionIDs.subtract(sessionIDs)
                 var operations = recoveryOperations
                 operations.endDeletion(recoveryIDs)
                 recoveryOperations = operations
@@ -1365,7 +1447,18 @@ final class AppModel: ObservableObject {
                     retainedCoachingCoordinators[id]?.disable()
                     releaseRetainedCoaching(for: id)
                 }
+                // Wait for in-flight writes, but deletion does not require
+                // successfully saving text the user has chosen to delete.
+                let pending = sessionIDs.compactMap { editSaveTasks[$0] }
+                pending.forEach { $0.cancel() }
+                for task in pending { await task.value }
                 try await store.delete(sessionIDs: sessionIDs, recoveryIDs: recoveryIDs)
+                for id in sessionIDs {
+                    editDrafts[id] = nil
+                    editOverrides[id] = nil
+                    editSaveErrors[id] = nil
+                    editSaveTasks[id] = nil
+                }
                 clearPendingTranscriptSyncSessionIDs(sessionIDs)
                 for id in sessionIDs.union(recoveryIDs) {
                     backgroundFinalizationErrors[id] = nil
@@ -1383,9 +1476,20 @@ final class AppModel: ObservableObject {
                 try await refreshLibrary()
                 statusMessage = deletionStatus(sessionCount: sessionIDs.count, recoveryCount: recoveryIDs.count)
             } catch {
+                // Bulk deletion can succeed for some IDs before another fails.
+                // Only discard drafts whose files are confirmed absent.
+                for id in sessionIDs {
+                    do {
+                        if try await store.session(id: id) == nil {
+                            editDrafts[id] = nil
+                            editOverrides[id] = nil
+                            editSaveErrors[id] = nil
+                            editSaveTasks[id] = nil
+                        }
+                    } catch { /* Keep the draft when storage cannot be read. */ }
+                }
                 try? await refreshLibrary()
-                state = .failed(error.localizedDescription)
-                statusMessage = "Some selected items could not be deleted"
+                libraryError = "Some selected items could not be deleted: \(error.localizedDescription)"
             }
         }
         return true
@@ -1896,9 +2000,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func refreshLibrary() async throws {
+    func refreshLibrary() async throws {
         let sessions = try await store.loadSessions()
         history = sessions.filter { session in !finalizingSessions.contains { $0.id == session.id } }
+            .map { applyingEdits(to: $0) }
         let excludedIDs = Set(finalizingSessions.map(\.id))
             .union(activeRecovery.map { Set([$0.session.id]) } ?? [])
         recoveries = try await store.loadRecoveries(
