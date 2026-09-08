@@ -45,15 +45,12 @@ if [[ -n "$google_client_id" ]]; then
 fi
 
 if [[ "$signing_identity" == "-" ]]; then
-    # An ordinary ad-hoc signature derives its designated requirement from the
-    # binary hash. That hash changes on every build, causing macOS TCC to treat
-    # each build as a new application. Embed a stable local requirement so
-    # privacy grants remain associated with this bundle identifier.
+    # Preserve the ordinary hash-bound ad-hoc identity. Identifier-only
+    # requirements allow unrelated code to impersonate this application.
     codesign \
         --force \
         --deep \
         --sign - \
-        --requirements '=designated => identifier "com.jonathan.ears"' \
         "$app"
 else
     codesign_args=(--force --deep --sign "$signing_identity")

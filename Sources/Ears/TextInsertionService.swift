@@ -93,15 +93,32 @@ enum TextInsertionService {
         return AXUIElementSetAttributeValue(focused as! AXUIElement, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success
     }
 
-    private static func pasteWithClipboardFallback(_ text: String) throws {
-        let pasteboard = NSPasteboard.general
-        let previous = pasteboard.pasteboardItems?.compactMap { $0.copy() as? NSPasteboardItem } ?? []
+    @discardableResult
+    static func pasteWithClipboardFallback(
+        _ text: String,
+        pasteboard: NSPasteboard = .general,
+        hasAccessibilityPermission: Bool = PermissionManager.hasAccessibilityPermission,
+        restoreDelay: Duration = .milliseconds(750),
+        postPaste: () throws -> Void = postPasteEvent
+    ) throws -> Task<Void, Never> {
+        guard hasAccessibilityPermission else {
+            throw insertionError("Enable Ears in System Settings → Privacy & Security → Accessibility, then retry insertion. You can also use Copy and paste manually.")
+        }
+        let previous = ClipboardSnapshot(pasteboard: pasteboard)
         pasteboard.clearContents()
         guard pasteboard.setString(text, forType: .string) else {
+            previous.restore(to: pasteboard, ifUnchanged: pasteboard.changeCount)
             throw insertionError("Could not copy the transcript for insertion.")
         }
         let stagedChangeCount = pasteboard.changeCount
+        try postPaste()
+        return Task { @MainActor in
+            try? await Task.sleep(for: restoreDelay)
+            previous.restore(to: pasteboard, ifUnchanged: stagedChangeCount)
+        }
+    }
 
+    static func postPasteEvent() throws {
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else {
@@ -111,13 +128,6 @@ enum TextInsertionService {
         up.flags = .maskCommand
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
-
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(750))
-            guard pasteboard.changeCount == stagedChangeCount else { return }
-            pasteboard.clearContents()
-            if !previous.isEmpty { pasteboard.writeObjects(previous) }
-        }
     }
 
     private static func insertionError(_ message: String) -> NSError {

@@ -18,7 +18,7 @@ Ears is a private, local-first macOS call transcription app. It captures system 
 
 The model download is the only required network-backed operation for recording. Local exports remain offline. Ears can also keep Markdown transcript copies in a user-selected folder, including a folder synced by Google Drive for desktop. Google Docs transmits transcript content only after explicit selection and Google consent.
 
-The build script uses a stable designated requirement for local ad-hoc signing, so macOS privacy grants survive normal rebuilds. If a development certificate is installed, set `CODE_SIGN_IDENTITY` to its name when building instead.
+The default build uses ordinary hash-bound ad-hoc signing. Rebuilding changes this identity and may require granting macOS privacy permissions again. For a stable certificate-bound development identity, set `CODE_SIGN_IDENTITY` to an installed development certificate's name when building. The build never creates certificates or changes the TCC database.
 
 ### Synced transcript folder
 
