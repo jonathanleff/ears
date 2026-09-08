@@ -5,7 +5,14 @@ import SwiftUI
 @main
 struct EarsApp: App {
     @NSApplicationDelegateAdaptor(EarsAppDelegate.self) private var appDelegate
-    @StateObject private var model = AppModel()
+    @StateObject private var model: AppModel
+
+    init() {
+        // Register before any window opens, so menu-bar-only quit also flushes.
+        let model = AppModel()
+        _model = StateObject(wrappedValue: model)
+        appDelegate.prepareToQuit = { await model.prepareToQuit() }
+    }
 
     var body: some Scene {
         MenuBarExtra {
@@ -35,6 +42,24 @@ struct EarsApp: App {
 @MainActor
 private final class EarsAppDelegate: NSObject, NSApplicationDelegate {
     var openTranscriptWindow: (() -> Void)?
+    var prepareToQuit: (() async -> Bool)?
+    private var terminationPending = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminationPending else { return .terminateLater }
+        guard let prepareToQuit else { return .terminateNow }
+        terminationPending = true
+        Task { @MainActor in
+            let saved = await prepareToQuit()
+            terminationPending = false
+            if !saved {
+                openTranscriptWindow?()
+                sender.activate()
+            }
+            sender.reply(toApplicationShouldTerminate: saved)
+        }
+        return .terminateLater
+    }
 
     func applicationShouldHandleReopen(
         _ sender: NSApplication,
@@ -259,6 +284,24 @@ private struct MainWindow: View {
         } detail: {
             VStack(spacing: 0) {
                 statusBar
+                if let error = model.libraryError {
+                    HStack {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                        Spacer()
+                        Button("Dismiss") { model.dismissLibraryError() }
+                    }
+                    .padding(.horizontal)
+                    .foregroundStyle(.red)
+                }
+                if !model.editSaveErrors.isEmpty {
+                    HStack {
+                        Text("Some transcript edits have not been saved. Keep Ears open and retry.")
+                        Spacer()
+                        Button("Retry Save") { model.retryTranscriptEdits() }
+                    }
+                    .padding(.horizontal)
+                    .foregroundStyle(.red)
+                }
                 if model.isRecording {
                     inputMeters
                 }
@@ -571,11 +614,10 @@ private struct MainWindow: View {
                     }
                     Divider()
                 }
-                TextEditor(text: $model.editedTranscript)
+                TextEditor(text: Binding(get: { model.editedTranscript }, set: { model.setTranscriptFromEditor($0) }))
                     .font(.body.monospaced())
                     .padding(8)
                     .disabled(!model.canEditTranscript)
-                    .onChange(of: model.editedTranscript) { _, _ in model.saveEdits() }
             }
         } else if model.visibleSegments.isEmpty {
             ContentUnavailableView(

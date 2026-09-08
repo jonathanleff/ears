@@ -194,10 +194,8 @@ final class AudioCaptureService: @unchecked Sendable {
                 commonFormat: .pcmFormatInt16,
                 interleaved: false
             )
-            lock.withLock {
-                recoveryFiles[.me] = microphoneRecoveryFile
-                recoveryFiles[.others] = systemRecoveryFile
-            }
+            setRecoveryFile(microphoneRecoveryFile, for: .me)
+            setRecoveryFile(systemRecoveryFile, for: .others)
 
             try systemCapture.start(
                 handler: { [weak self] buffer, hostTime in
@@ -692,6 +690,10 @@ final class AudioCaptureService: @unchecked Sendable {
 
     private func captureIdentity(from format: AVAudioFormat) -> String {
         "\(Int(format.sampleRate))hz \(format.channelCount)ch \(format.commonFormat)"
+    }
+
+    func setRecoveryFile(_ file: AVAudioFile?, for source: AudioSource) {
+        lock.withLock { recoveryFiles[source] = file }
     }
 
     // Called serially on outputQueue; internal so deterministic buffers can

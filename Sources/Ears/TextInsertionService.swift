@@ -99,7 +99,7 @@ enum TextInsertionService {
         pasteboard: NSPasteboard = .general,
         hasAccessibilityPermission: Bool = PermissionManager.hasAccessibilityPermission,
         restoreDelay: Duration = .milliseconds(750),
-        postPaste: () throws -> Void = postPasteEvent
+        postPaste: @MainActor () throws -> Void = postPasteEvent
     ) throws -> Task<Void, Never> {
         guard hasAccessibilityPermission else {
             throw insertionError("Enable Ears in System Settings → Privacy & Security → Accessibility, then retry insertion. You can also use Copy and paste manually.")
