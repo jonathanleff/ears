@@ -18,7 +18,7 @@ Ears is a private, local-first macOS call transcription app. It captures system 
 
 The model download is the only required network-backed operation for recording. Local exports remain offline. Ears can also keep Markdown transcript copies in a user-selected folder, including a folder synced by Google Drive for desktop. Google Docs transmits transcript content only after explicit selection and Google consent.
 
-The build script uses a stable designated requirement for local ad-hoc signing, so macOS privacy grants survive normal rebuilds. If a development certificate is installed, set `CODE_SIGN_IDENTITY` to its name when building instead.
+The default build uses ordinary hash-bound ad-hoc signing. Rebuilding changes this identity and may require granting macOS privacy permissions again. For a stable certificate-bound development identity, set `CODE_SIGN_IDENTITY` to an installed development certificate's name when building. The build never creates certificates or changes the TCC database.
 
 ### Synced transcript folder
 
@@ -51,7 +51,7 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 - Press `⌥⌘R` or **Stop** to finalize. Once capture stops, **Start** and the hotkey are available for the next meeting while the previous transcript finishes in the background. The sidebar lists finalizing sessions; completed transcripts appear in History without interrupting the new recording. Each meeting keeps its own audio, call context, and transcription state. Nonfatal finalization warnings stay visible under **Transcript warnings** in the sidebar for the current app session. Overlapping transcription uses additional memory and compute.
 - Rename detected speakers from the ready-state speaker list. Renames update label prefixes atomically without rerunning inference or replacing body edits.
 - Use the ready-state **Speaker labels** switch to hide or restore diarization for that transcript. This changes generated prefixes only, preserves body edits, and never reruns inference.
-- Edit the transcript, then choose **Export**, **Insert…**, or **Copy**. Insertion always asks you to confirm one of the currently running foreground applications.
+- Edit the transcript, then choose **Export**, **Insert…**, or **Copy**. Edits save independently for each session, including after switching History or starting another recording. If saving fails, Ears retains the draft, shows **Retry Save**, and prevents normal quit until the edits are saved. Insertion always asks you to confirm one of the currently running foreground applications.
 - Rename saved sessions from the sidebar, or Command/Shift-select completed and interrupted sessions to delete them together. Ears always confirms whether deletion removes saved transcript files, temporary recovery audio, or both.
 
 Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save unless the developer-only diarization audio setting below is enabled. If the app stops unexpectedly, Ears shows the recovery state, audio age, expiry time, and any known failure reason on the next launch. Empty interrupted recordings are discarded automatically, and abandoned recovery files expire after 24 hours. Recovery is idempotent: retrying a session that was already saved will not create a duplicate history entry.
@@ -102,3 +102,5 @@ FluidAudio and its model assets are downloaded only during explicit standard or 
 Run `swift test` after selecting full Xcode. Tests cover timestamps, ordering, overlap stabilization, deduplication, post-processing, atomic persistence, edits, recovery retention, deterministic exports, local search, Drive uploads, and insertion destination validation.
 
 Live acceptance testing requires real macOS permissions and call applications. Validate Zoom, browser-based Google Meet, headphones, microphone switching, sleep/wake, revoked permissions, and long-running calls before relying on Ears for important meetings.
+
+See [P1 validation](Docs/P1Validation.md) for the September reliability regressions and remaining live acceptance checks.

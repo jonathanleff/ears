@@ -194,10 +194,8 @@ final class AudioCaptureService: @unchecked Sendable {
                 commonFormat: .pcmFormatInt16,
                 interleaved: false
             )
-            lock.withLock {
-                recoveryFiles[.me] = microphoneRecoveryFile
-                recoveryFiles[.others] = systemRecoveryFile
-            }
+            setRecoveryFile(microphoneRecoveryFile, for: .me)
+            setRecoveryFile(systemRecoveryFile, for: .others)
 
             try systemCapture.start(
                 handler: { [weak self] buffer, hostTime in
@@ -694,7 +692,13 @@ final class AudioCaptureService: @unchecked Sendable {
         "\(Int(format.sampleRate))hz \(format.channelCount)ch \(format.commonFormat)"
     }
 
-    private func convert(_ input: AVAudioPCMBuffer, source: AudioSource) throws -> [Float] {
+    func setRecoveryFile(_ file: AVAudioFile?, for source: AudioSource) {
+        lock.withLock { recoveryFiles[source] = file }
+    }
+
+    // Called serially on outputQueue; internal so deterministic buffers can
+    // exercise the same conversion and recovery boundary without live devices.
+    func convert(_ input: AVAudioPCMBuffer, source: AudioSource) throws -> [Float] {
         let sourceFormat = input.format
 
         let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
@@ -703,6 +707,7 @@ final class AudioCaptureService: @unchecked Sendable {
             guard let created = AVAudioConverter(from: sourceFormat, to: outputFormat) else {
                 throw AudioCaptureError.conversionFailed
             }
+            created.downmix = true
             converters[source] = created
             return created
         }
