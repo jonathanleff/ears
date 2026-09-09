@@ -32,6 +32,7 @@ private final class RecordingResources {
 @MainActor
 final class AppModel: ObservableObject {
     private static let pendingTranscriptSyncSessionIDsKey = "EarsPendingTranscriptSyncSessionIDs"
+    private static let transcriptSyncFilenamesKey = "EarsTranscriptSyncFilenames"
 
     struct CallContextStartReservation {
         let appliedContext: AppliedCallContext?
@@ -151,6 +152,9 @@ final class AppModel: ObservableObject {
     private var coachingMutationRevision: UInt64 = 0
     private var coachingPersistenceRevisions: [UUID: UInt64] = [:]
     private var pendingTranscriptSyncSessionIDs: Set<UUID> = []
+    /// Filename last written into the sync folder per session, so retitling a
+    /// transcript moves its existing file instead of leaving a stale copy behind.
+    private var transcriptSyncFilenames: [UUID: String] = [:]
     private var transcriptSyncConfigurationRevision: UInt64 = 0
 
     var isRecording: Bool { state == .recording }
@@ -410,6 +414,9 @@ final class AppModel: ObservableObject {
         pendingTranscriptSyncSessionIDs = Set(
             (UserDefaults.standard.stringArray(forKey: Self.pendingTranscriptSyncSessionIDsKey) ?? [])
                 .compactMap(UUID.init(uuidString:))
+        )
+        transcriptSyncFilenames = Self.decodeTranscriptSyncFilenames(
+            UserDefaults.standard.dictionary(forKey: Self.transcriptSyncFilenamesKey)
         )
         self.coachingProviderFactory = coachingProviderFactory ?? { url in
             ClaudeCodeCoachingProvider(executableURL: url)
@@ -1137,6 +1144,11 @@ final class AppModel: ObservableObject {
         }
         guard panel.runModal() == .OK, let folderURL = panel.url else { return }
         transcriptSyncConfigurationRevision &+= 1
+        if folderURL.path != transcriptSyncFolderPath {
+            // Remembered names point into the previous folder; the new one starts clean.
+            transcriptSyncFilenames.removeAll()
+            persistTranscriptSyncFilenames()
+        }
         transcriptSyncFolderPath = folderURL.path
         transcriptSyncError = pendingTranscriptSyncSessionIDs.isEmpty
             ? nil
@@ -1153,6 +1165,8 @@ final class AppModel: ObservableObject {
         transcriptSyncError = nil
         pendingTranscriptSyncSessionIDs.removeAll()
         persistPendingTranscriptSyncSessionIDs()
+        transcriptSyncFilenames.removeAll()
+        persistTranscriptSyncFilenames()
         UserDefaults.standard.removeObject(forKey: "EarsTranscriptSyncFolderPath")
     }
 
@@ -2074,11 +2088,19 @@ final class AppModel: ObservableObject {
     private func syncTranscriptCopy(session: TranscriptSession, editedText: String) -> String? {
         guard let transcriptSyncFolderPath else { return nil }
         do {
-            _ = try transcriptFolderSync.write(
+            let result = try transcriptFolderSync.write(
                 session: session,
                 editedText: editedText,
-                to: URL(fileURLWithPath: transcriptSyncFolderPath, isDirectory: true)
+                to: URL(fileURLWithPath: transcriptSyncFolderPath, isDirectory: true),
+                previousFilename: transcriptSyncFilenames[session.id],
+                reservedFilenames: Set(
+                    transcriptSyncFilenames.filter { $0.key != session.id }.values
+                )
             )
+            if transcriptSyncFilenames[session.id] != result.filename {
+                transcriptSyncFilenames[session.id] = result.filename
+                persistTranscriptSyncFilenames()
+            }
             clearPendingTranscriptSyncSessionIDs(Set([session.id]))
             return nil
         } catch {
@@ -2108,6 +2130,30 @@ final class AppModel: ObservableObject {
                 pendingTranscriptSyncSessionIDs.map(\.uuidString).sorted(),
                 forKey: Self.pendingTranscriptSyncSessionIDsKey
             )
+        }
+    }
+
+    private func persistTranscriptSyncFilenames() {
+        let defaults = UserDefaults.standard
+        if transcriptSyncFilenames.isEmpty {
+            defaults.removeObject(forKey: Self.transcriptSyncFilenamesKey)
+        } else {
+            defaults.set(
+                Dictionary(
+                    uniqueKeysWithValues: transcriptSyncFilenames.map { ($0.key.uuidString, $0.value) }
+                ),
+                forKey: Self.transcriptSyncFilenamesKey
+            )
+        }
+    }
+
+    private nonisolated static func decodeTranscriptSyncFilenames(
+        _ stored: [String: Any]?
+    ) -> [UUID: String] {
+        guard let stored else { return [:] }
+        return stored.reduce(into: [:]) { result, entry in
+            guard let id = UUID(uuidString: entry.key), let name = entry.value as? String else { return }
+            result[id] = name
         }
     }
 

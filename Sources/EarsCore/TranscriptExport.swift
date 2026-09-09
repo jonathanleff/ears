@@ -60,7 +60,10 @@ public struct DefaultTranscriptExporter: TranscriptExporting {
         editedText: String
     ) throws -> TranscriptExportPayload {
         let title = displayTitle(for: session)
-        let stem = ExportFilenameSanitizer.sanitize(title)
+        let stem = TranscriptFilename.prefixed(
+            ExportFilenameSanitizer.sanitize(title),
+            date: session.startedAt
+        )
 
         switch format {
         case .plainText:
@@ -101,7 +104,7 @@ public struct DefaultTranscriptExporter: TranscriptExporting {
             return TranscriptExportPayload(
                 data: Data(editedText.utf8),
                 contentType: "text/plain; charset=utf-8",
-                suggestedFilename: title
+                suggestedFilename: TranscriptFilename.prefixed(title, date: session.startedAt)
             )
         }
     }
@@ -125,18 +128,36 @@ public struct DefaultTranscriptExporter: TranscriptExporting {
 }
 
 public struct TranscriptFolderSync: Sendable {
+    /// Where a session's Markdown copy ended up, plus the filename to remember so a
+    /// later rename can move that same file instead of orphaning it.
+    public struct WriteResult: Equatable, Sendable {
+        public let url: URL
+        public let filename: String
+
+        public init(url: URL, filename: String) {
+            self.url = url
+            self.filename = filename
+        }
+    }
+
     private let exporter: any TranscriptExporting
 
     public init(exporter: any TranscriptExporting = DefaultTranscriptExporter()) {
         self.exporter = exporter
     }
 
+    /// - Parameters:
+    ///   - previousFilename: the name last written for this session, so a retitled
+    ///     session moves its existing file rather than leaving a stale copy behind.
+    ///   - reservedFilenames: names owned by other sessions, which this write must not take.
     @discardableResult
     public func write(
         session: TranscriptSession,
         editedText: String,
-        to folderURL: URL
-    ) throws -> URL {
+        to folderURL: URL,
+        previousFilename: String? = nil,
+        reservedFilenames: Set<String> = []
+    ) throws -> WriteResult {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
@@ -147,10 +168,59 @@ public struct TranscriptFolderSync: Sendable {
             session: session,
             editedText: editedText
         )
-        let sessionID = session.id.uuidString.lowercased()
-        let destination = folderURL.appendingPathComponent("Transcript [\(sessionID)].md")
+        let existing = existingFilename(
+            for: session,
+            in: folderURL,
+            previousFilename: previousFilename
+        )
+        let filename = availableFilename(
+            base: TranscriptFilename.syncStem(for: session),
+            in: folderURL,
+            ownedBySession: existing,
+            reservedFilenames: reservedFilenames
+        )
+        let destination = folderURL.appendingPathComponent(filename)
+        // Move before writing so Google Drive for desktop sees a rename and keeps the
+        // file's identity and version history instead of a delete plus a new upload.
+        if let existing, existing != filename {
+            let source = folderURL.appendingPathComponent(existing)
+            try? FileManager.default.removeItem(at: destination)
+            try? FileManager.default.moveItem(at: source, to: destination)
+        }
         try payload.data.write(to: destination, options: .atomic)
-        return destination
+        return WriteResult(url: destination, filename: filename)
+    }
+
+    /// The session's current file: the remembered name when it is still on disk,
+    /// otherwise a legacy id-keyed name left by an earlier version of Ears.
+    private func existingFilename(
+        for session: TranscriptSession,
+        in folderURL: URL,
+        previousFilename: String?
+    ) -> String? {
+        let candidates = [previousFilename].compactMap { $0 }
+            + TranscriptFilename.legacySyncFilenames(for: session)
+        return candidates.first {
+            FileManager.default.fileExists(atPath: folderURL.appendingPathComponent($0).path)
+        }
+    }
+
+    /// `base.md`, or `base 2.md`, `base 3.md`… when another session already holds the name.
+    private func availableFilename(
+        base: String,
+        in folderURL: URL,
+        ownedBySession: String?,
+        reservedFilenames: Set<String>
+    ) -> String {
+        var suffix = 1
+        while true {
+            let candidate = suffix == 1 ? "\(base).md" : "\(base) \(suffix).md"
+            if candidate == ownedBySession { return candidate }
+            let taken = reservedFilenames.contains(candidate)
+                || FileManager.default.fileExists(atPath: folderURL.appendingPathComponent(candidate).path)
+            if !taken { return candidate }
+            suffix += 1
+        }
     }
 }
 
@@ -162,6 +232,35 @@ public enum TranscriptFolderSyncError: LocalizedError, Equatable {
         case let .folderUnavailable(path):
             "The transcript sync folder is unavailable: \(path)"
         }
+    }
+}
+
+public enum TranscriptFilename {
+    /// Prefixes a transcript name with the session's start date in ISO `YYYY-MM-DD`
+    /// form so exports and synced files sort chronologically.
+    public static func prefixed(_ name: String, date: Date) -> String {
+        "\(isoDay(date)) \(name)"
+    }
+
+    /// Date-prefixed, filesystem-safe stem for a session's synced Markdown copy.
+    public static func syncStem(for session: TranscriptSession) -> String {
+        let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return prefixed(
+            ExportFilenameSanitizer.sanitize(title.isEmpty ? "Session" : title),
+            date: session.startedAt
+        )
+    }
+
+    /// Id-keyed names written before synced copies followed the transcript title.
+    public static func legacySyncFilenames(for session: TranscriptSession) -> [String] {
+        let stem = "Transcript [\(session.id.uuidString.lowercased())]"
+        return [prefixed(stem, date: session.startedAt) + ".md", stem + ".md"]
+    }
+
+    public static func isoDay(_ date: Date) -> String {
+        var formatter = Date.ISO8601FormatStyle(timeZone: .current)
+        formatter = formatter.year().month().day().dateSeparator(.dash)
+        return date.formatted(formatter)
     }
 }
 
