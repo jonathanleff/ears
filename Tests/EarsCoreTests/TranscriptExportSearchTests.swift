@@ -13,8 +13,9 @@ import Testing
 
     #expect(plain.data == Data(editedText.utf8))
     #expect(google.data == Data(editedText.utf8))
-    #expect(plain.suggestedFilename == "Weekly sync.txt")
-    #expect(google.suggestedFilename == "Weekly sync")
+    let day = TranscriptFilename.isoDay(session.startedAt)
+    #expect(plain.suggestedFilename == "\(day) Weekly sync.txt")
+    #expect(google.suggestedFilename == "\(day) Weekly sync")
     #expect(plain.contentType == "text/plain; charset=utf-8")
 }
 
@@ -41,7 +42,7 @@ import Testing
     [00:01] Me: Edited line
     Second line
     """)
-    #expect(payload.suggestedFilename == "Weekly sync.md")
+    #expect(payload.suggestedFilename == "\(TranscriptFilename.isoDay(session.startedAt)) Weekly sync.md")
 }
 
 @Test func structuredJSONIsVersionedAndContainsEditsAndUnchangedSegments() throws {
@@ -69,7 +70,7 @@ import Testing
     #expect(document.session.title == "Weekly sync")
     #expect(document.editedText == editedText)
     #expect(document.segments == session.segments)
-    #expect(payload.suggestedFilename == "Weekly sync.json")
+    #expect(payload.suggestedFilename == "\(TranscriptFilename.isoDay(session.startedAt)) Weekly sync.json")
     #expect(payload.data == repeatedPayload.data)
 }
 
@@ -129,10 +130,11 @@ import Testing
         editedText: "Text"
     )
 
-    #expect(payload.suggestedFilename == "Q3- Review.txt")
+    let day = TranscriptFilename.isoDay(session.startedAt)
+    #expect(payload.suggestedFilename == "\(day) Q3- Review.txt")
     #expect(!payload.suggestedFilename.contains("/"))
     #expect(!payload.suggestedFilename.contains(".."))
-    #expect(googlePayload.suggestedFilename == "../Q3: Review/\u{0000}")
+    #expect(googlePayload.suggestedFilename == "\(day) ../Q3: Review/\u{0000}")
 }
 
 @Test func searchMatchesTitleBeforeEditedTextAndSegments() {
