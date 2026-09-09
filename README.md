@@ -22,7 +22,7 @@ The default build uses ordinary hash-bound ad-hoc signing. Rebuilding changes th
 
 ### Synced transcript folder
 
-Choose a folder in Settings to keep external Markdown copies of completed transcripts. Ears writes a copy when a transcript is finalized and updates the same copy as edits are saved. Selecting a folder managed by Google Drive for desktop syncs those files to Drive without Google OAuth or Apple Developer signing. Stopping sync leaves existing copies untouched.
+Choose a folder in Settings to keep external Markdown copies of completed transcripts. Ears writes a copy when a transcript is finalized and updates the same copy as edits are saved. Copies are named `YYYY-MM-DD Title.md` from the session's start date and title, and renaming a transcript in Ears moves its existing file rather than leaving a stale copy behind. Selecting a folder managed by Google Drive for desktop syncs those files to Drive without Google OAuth or Apple Developer signing. Stopping sync leaves existing copies untouched.
 
 ### Optional Google Docs export
 
