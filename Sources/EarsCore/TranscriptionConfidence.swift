@@ -172,6 +172,90 @@ public struct AdaptiveAudioGateBank: Sendable {
     }
 }
 
+/// Time ranges in which the adaptive gate detected activity for one channel.
+/// Ranges use the same clock as transcript segment offsets.
+public struct AudioActivityTimeline: Equatable, Sendable {
+    public static let chunkDuration: TimeInterval = 0.1
+
+    public private(set) var activeRanges: [ClosedRange<TimeInterval>] = []
+    private let mergeTolerance: TimeInterval
+
+    public init(mergeTolerance: TimeInterval = 0.05) {
+        self.mergeTolerance = mergeTolerance
+    }
+
+    /// Builds a timeline by running a fresh gate over contiguous samples.
+    public static func analyze(
+        _ samples: [Float],
+        sampleRate: Int,
+        startTime: TimeInterval = 0,
+        chunkDuration: TimeInterval = chunkDuration
+    ) -> AudioActivityTimeline {
+        var gate = AdaptiveAudioGate(sampleRate: sampleRate)
+        var timeline = AudioActivityTimeline()
+        let chunkSize = max(1, Int(chunkDuration * Double(sampleRate)))
+        for start in stride(from: 0, to: samples.count, by: chunkSize) {
+            let end = min(samples.count, start + chunkSize)
+            let analysis = gate.analyze(Array(samples[start..<end]))
+            timeline.record(
+                active: analysis.hasActivity,
+                start: startTime + Double(start) / Double(sampleRate),
+                end: startTime + Double(end) / Double(sampleRate)
+            )
+        }
+        return timeline
+    }
+
+    public mutating func record(active: Bool, start: TimeInterval, end: TimeInterval) {
+        guard active, end > start else { return }
+        if let last = activeRanges.last, start <= last.upperBound + mergeTolerance {
+            if end > last.upperBound {
+                activeRanges[activeRanges.count - 1] = last.lowerBound...end
+            }
+            return
+        }
+        if let last = activeRanges.last, start < last.lowerBound {
+            // Out-of-order capture timestamps: keep the list sorted and merged.
+            activeRanges.append(start...end)
+            activeRanges.sort { $0.lowerBound < $1.lowerBound }
+            activeRanges = activeRanges.reduce(into: []) { merged, range in
+                if let previous = merged.last, range.lowerBound <= previous.upperBound + mergeTolerance {
+                    merged[merged.count - 1] = previous.lowerBound...max(previous.upperBound, range.upperBound)
+                } else {
+                    merged.append(range)
+                }
+            }
+            return
+        }
+        activeRanges.append(start...end)
+    }
+
+    public func activeDuration(from start: TimeInterval, to end: TimeInterval) -> TimeInterval {
+        guard end > start else { return 0 }
+        return activeRanges.reduce(into: TimeInterval.zero) { total, range in
+            let overlap = min(end, range.upperBound) - max(start, range.lowerBound)
+            if overlap > 0 { total += overlap }
+        }
+    }
+
+    /// Seconds between the end of the last activity that started before
+    /// `time` and `time` itself. Without any earlier activity, this is the
+    /// elapsed time since the timeline began.
+    public func secondsOfSilence(before time: TimeInterval, timelineStart: TimeInterval = 0) -> TimeInterval {
+        var lastActivityEnd: TimeInterval?
+        for range in activeRanges where range.lowerBound <= time {
+            lastActivityEnd = max(lastActivityEnd ?? range.upperBound, range.upperBound)
+        }
+        guard let lastActivityEnd else { return max(0, time - timelineStart) }
+        return max(0, time - lastActivityEnd)
+    }
+
+    /// Drops ranges that ended before `cutoff` so live timelines stay bounded.
+    public mutating func trim(before cutoff: TimeInterval) {
+        activeRanges.removeAll { $0.upperBound < cutoff }
+    }
+}
+
 public enum TranscriptConfidence: String, Codable, Hashable, Sendable {
     case high
     case low
@@ -187,6 +271,7 @@ public enum SegmentRejectionReason: String, Codable, Hashable, Sendable {
     case excessiveNoSpeechProbability
     case veryLowAverageLogProbability
     case isolatedAfterSilence
+    case insufficientAudioActivity
 }
 
 public struct SegmentClassification: Equatable, Sendable {
@@ -199,13 +284,40 @@ public struct SegmentClassification: Equatable, Sendable {
 }
 
 public struct TranscriptionConfidencePolicy: Sendable {
+    /// Padding applied around a candidate's decoder timestamps before looking
+    /// for gate activity. Whisper word timings can collapse to zero width.
+    public static let activityPadding: TimeInterval = 0.25
+
     public init() {}
 
+    /// Activity required per decoded word before a candidate is believed,
+    /// capped so long phrases are not penalized for coarse activity timing.
+    public static let minimumActivityPerWord: TimeInterval = 0.1
+    public static let maximumRequiredActivity: TimeInterval = 0.3
+
+    public static func requiredActiveAudioDuration(wordCount: Int) -> TimeInterval {
+        min(maximumRequiredActivity, minimumActivityPerWord * Double(max(1, wordCount)))
+    }
+
+    /// - Parameters:
+    ///   - activeAudioDuration: Seconds of gate-detected activity that overlap
+    ///     the candidate's padded span, or `nil` when no activity timeline is
+    ///     available. WhisperKit does not compute `noSpeechProbability`, so
+    ///     measured activity is the only signal that reliably separates speech
+    ///     from digital silence or a brief alert tone.
+    ///   - wordCount: Decoded words in the candidate; each needs a minimum of
+    ///     measured activity.
     public func classify(
         noSpeechProbability: Float,
         averageLogProbability: Float,
-        secondsSinceLastActivity: TimeInterval
+        secondsSinceLastActivity: TimeInterval,
+        activeAudioDuration: TimeInterval? = nil,
+        wordCount: Int = 1
     ) -> SegmentClassification {
+        if let activeAudioDuration,
+           activeAudioDuration < Self.requiredActiveAudioDuration(wordCount: wordCount) {
+            return SegmentClassification(decision: .rejected, rejectionReason: .insufficientAudioActivity)
+        }
         if noSpeechProbability >= 0.6 {
             return SegmentClassification(decision: .rejected, rejectionReason: .excessiveNoSpeechProbability)
         }
@@ -234,6 +346,7 @@ public struct SegmentDiagnostics: Codable, Hashable, Sendable {
     public var processingLatency: TimeInterval
     public var decision: SegmentDecision
     public var rejectionReason: SegmentRejectionReason?
+    public var activeAudioDuration: TimeInterval?
 
     public init(
         source: AudioSource,
@@ -245,7 +358,8 @@ public struct SegmentDiagnostics: Codable, Hashable, Sendable {
         averageLogProbability: Float,
         processingLatency: TimeInterval,
         decision: SegmentDecision,
-        rejectionReason: SegmentRejectionReason? = nil
+        rejectionReason: SegmentRejectionReason? = nil,
+        activeAudioDuration: TimeInterval? = nil
     ) {
         self.source = source
         self.startOffset = startOffset
@@ -257,5 +371,6 @@ public struct SegmentDiagnostics: Codable, Hashable, Sendable {
         self.processingLatency = processingLatency
         self.decision = decision
         self.rejectionReason = rejectionReason
+        self.activeAudioDuration = activeAudioDuration
     }
 }

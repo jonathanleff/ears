@@ -59,6 +59,7 @@ actor LocalTranscriptionService {
     private var lastDecodeTimes: [AudioSource: TimeInterval] = [.me: 0, .others: 0]
     private var gateBank = AdaptiveAudioGateBank(sampleRate: sampleRate)
     private var latestGateAnalysis: [AudioSource: AudioGateAnalysis] = [:]
+    private var activityTimelines: [AudioSource: AudioActivityTimeline] = [:]
     private var pendingActivity: [AudioSource: Bool] = [.me: false, .others: false]
     private var decodingSources: Set<AudioSource> = []
     private var decodeWaiters: [AudioSource: [CheckedContinuation<Void, Never>]] = [:]
@@ -126,6 +127,7 @@ actor LocalTranscriptionService {
         lastDecodeTimes = [.me: 0, .others: 0]
         gateBank.reset()
         latestGateAnalysis.removeAll()
+        activityTimelines.removeAll()
         pendingActivity = [.me: false, .others: false]
         decodingSources.removeAll()
         decodeWaiters.removeAll()
@@ -185,6 +187,11 @@ actor LocalTranscriptionService {
         windows[chunk.source, default: RollingAudioWindow(sampleRate: Self.sampleRate)]
             .append(chunk.samples, at: chunk.timestamp)
         let duration = Double(chunk.samples.count) / Double(Self.sampleRate)
+        activityTimelines[chunk.source, default: AudioActivityTimeline()].record(
+            active: gateAnalysis.hasActivity,
+            start: chunk.timestamp,
+            end: chunk.timestamp + duration
+        )
         latestTimes[chunk.source] = max(latestTimes[chunk.source] ?? 0, chunk.timestamp + duration)
         let latest = latestTimes[chunk.source] ?? 0
         guard latest - (lastDecodeTimes[chunk.source] ?? 0) >= 8 else { return nil }
@@ -276,6 +283,10 @@ actor LocalTranscriptionService {
             guard FileManager.default.fileExists(atPath: url.path), let engine = engines[source] else { continue }
             readableSourceCount += 1
             let startedAt = ProcessInfo.processInfo.systemUptime
+            // The whole-file pass sees every second of silence in the call, which
+            // is where Whisper invents text. Measure activity independently so the
+            // same evidence gates both passes.
+            let timeline = RecoveryAudioInspector.activityTimeline(at: url)
             let results = try await engine.transcribe(
                 audioPath: url.path,
                 decodeOptions: promptState.decodingOptions(for: source)
@@ -284,10 +295,17 @@ actor LocalTranscriptionService {
             for segment in results.flatMap(\.segments) {
                 let text = TranscriptSanitizer.clean(segment.text)
                 guard !text.isEmpty else { continue }
+                let activeAudioDuration = Self.activeAudioDuration(
+                    in: timeline,
+                    startOffset: Double(segment.start),
+                    endOffset: Double(segment.end)
+                )
                 let classification = confidencePolicy.classify(
                     noSpeechProbability: segment.noSpeechProb,
                     averageLogProbability: segment.avgLogprob,
-                    secondsSinceLastActivity: 0
+                    secondsSinceLastActivity: timeline?.secondsOfSilence(before: Double(segment.start)) ?? 0,
+                    activeAudioDuration: activeAudioDuration,
+                    wordCount: Self.wordCount(text)
                 )
                 let diagnostics = SegmentDiagnostics(
                     source: source,
@@ -305,7 +323,8 @@ actor LocalTranscriptionService {
                     averageLogProbability: segment.avgLogprob,
                     processingLatency: processingLatency,
                     decision: classification.decision,
-                    rejectionReason: classification.rejectionReason
+                    rejectionReason: classification.rejectionReason,
+                    activeAudioDuration: activeAudioDuration
                 )
                 if diagnosticsEnabled { diagnosticRecords.append(diagnostics) }
                 guard classification.decision == .accepted else { continue }
@@ -356,17 +375,26 @@ actor LocalTranscriptionService {
         }
         let processingLatency = ProcessInfo.processInfo.systemUptime - startedAt
         windows[source]?.trim(before: decodedThrough - 2)
+        let timeline = activityTimelines[source]
+        activityTimelines[source]?.trim(before: decodedThrough - 30)
         var candidates: [TranscriptSegment] = []
         for segment in results.flatMap(\.segments) {
             let text = TranscriptSanitizer.clean(segment.text)
             guard !text.isEmpty else { continue }
+            let activeAudioDuration = Self.activeAudioDuration(
+                in: timeline,
+                startOffset: windowStart + Double(segment.start),
+                endOffset: windowStart + Double(segment.end)
+            )
             let classification = confidencePolicy.classify(
                 noSpeechProbability: segment.noSpeechProb,
                 averageLogProbability: segment.avgLogprob,
                 secondsSinceLastActivity: gateAnalysis?.secondsOfSilence(
                     before: windowStart + Double(segment.start),
                     latestAudioTime: latestAudioTime
-                ) ?? 0
+                ) ?? 0,
+                activeAudioDuration: activeAudioDuration,
+                wordCount: Self.wordCount(text)
             )
             let diagnostics = SegmentDiagnostics(
                 source: source,
@@ -384,7 +412,8 @@ actor LocalTranscriptionService {
                 averageLogProbability: segment.avgLogprob,
                 processingLatency: processingLatency,
                 decision: classification.decision,
-                rejectionReason: classification.rejectionReason
+                rejectionReason: classification.rejectionReason,
+                activeAudioDuration: activeAudioDuration
             )
             if diagnosticsEnabled { diagnosticRecords.append(diagnostics) }
             guard classification.decision != .rejected else { continue }
@@ -418,6 +447,23 @@ actor LocalTranscriptionService {
         decodingSources.remove(source)
         let waiters = decodeWaiters.removeValue(forKey: source) ?? []
         for waiter in waiters { waiter.resume() }
+    }
+
+    nonisolated static func wordCount(_ text: String) -> Int {
+        text.split(whereSeparator: \.isWhitespace).count
+    }
+
+    nonisolated static func activeAudioDuration(
+        in timeline: AudioActivityTimeline?,
+        startOffset: TimeInterval,
+        endOffset: TimeInterval
+    ) -> TimeInterval? {
+        guard let timeline else { return nil }
+        let padding = TranscriptionConfidencePolicy.activityPadding
+        return timeline.activeDuration(
+            from: min(startOffset, endOffset) - padding,
+            to: max(startOffset, endOffset) + padding
+        )
     }
 
     private func rms(samples: [Float], startOffset: TimeInterval, endOffset: TimeInterval) -> Float {
