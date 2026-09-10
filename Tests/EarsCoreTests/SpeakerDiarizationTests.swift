@@ -37,6 +37,36 @@ import Testing
     #expect(try JSONDecoder().decode(DiarizationDiagnosticReport.self, from: encoded) == report)
 }
 
+// TSK-71: Diagnostic reports round-trip stage timings and still decode without them.
+@Test func diarizationDiagnosticReportRoundTripsOptionalTimings() throws {
+    let timings = DiarizationTimingReport(
+        audioDuration: 2700,
+        inference: 40,
+        embeddingWindowCount: 900,
+        embeddingExtraction: 30,
+        clustering: 0.4,
+        clusterCount: 3,
+        total: 71
+    )
+    let report = DiarizationDiagnosticReport(
+        isAuthoritative: true,
+        warning: nil,
+        ranges: [DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 2, qualityScore: 1)],
+        timings: timings
+    )
+
+    let encoded = try JSONEncoder().encode(report)
+    let decoded = try JSONDecoder().decode(DiarizationDiagnosticReport.self, from: encoded)
+    #expect(decoded == report)
+    #expect(decoded.timings?.embeddingWindowCount == 900)
+    #expect(abs((decoded.timings?.realTimeFactor ?? 0) - 71.0 / 2700.0) < 1e-9)
+
+    let legacy = Data(#"{"isAuthoritative":false,"warning":"Offline diarization failed.","ranges":[],"speakers":[]}"#.utf8)
+    let legacyReport = try JSONDecoder().decode(DiarizationDiagnosticReport.self, from: legacy)
+    #expect(legacyReport.timings == nil)
+    #expect(legacyReport.warning == "Offline diarization failed.")
+}
+
 // TS-55-2: Word timestamps split a Whisper segment at authoritative speaker changes.
 @Test func diarizationAlignsWordsAndSplitsSpeakerTurns() {
     let segment = TranscriptSegment(

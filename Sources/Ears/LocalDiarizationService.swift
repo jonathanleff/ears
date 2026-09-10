@@ -4,10 +4,11 @@ import Foundation
 
 /// Per-finalization knobs forwarded to the diarizer.
 struct DiarizationOptions: Sendable, Equatable {
-    /// Exact number of speakers on the diarized track. In measurement, FluidAudio's
-    /// offline clusterer did not reliably respect min/max bounds and collapsed a
-    /// room into one cluster unconstrained; only an exact count separated the
-    /// speakers. `nil` leaves clustering unconstrained.
+    /// Number of speakers on the diarized track. The Sortformer hybrid treats it as an
+    /// upper bound on identities. FluidAudio VBx treats it as exact: in measurement its
+    /// offline clusterer did not reliably respect min/max bounds and collapsed a room
+    /// into one cluster unconstrained, so only an exact count separated the speakers.
+    /// `nil` leaves clustering unconstrained.
     var expectedSpeakerCount: Int? = nil
 }
 
@@ -15,12 +16,19 @@ protocol SpeakerDiarizationBackend: Sendable {
     func prepareModels(allowDownload: Bool) async throws
     func diarize(fileURL: URL, options: DiarizationOptions) async throws -> [DiarizationRange]
     func resetSession() async
+    /// Stage timings of the most recent `diarize` call, when the backend measures them.
+    func lastTimings() async -> DiarizationTimingReport?
+}
+
+extension SpeakerDiarizationBackend {
+    func lastTimings() async -> DiarizationTimingReport? { nil }
 }
 
 struct DiarizationFinalization: Sendable {
     var ranges: [DiarizationRange]
     var isAuthoritative: Bool
     var warning: String?
+    var timings: DiarizationTimingReport? = nil
 }
 
 /// Whole-call speaker analysis over one retained audio track. Model preparation
@@ -91,7 +99,16 @@ actor LocalDiarizationService {
             return DiarizationFinalization(
                 ranges: ranges,
                 isAuthoritative: true,
-                warning: ranges.isEmpty ? Self.noSpeechWarning : nil
+                warning: ranges.isEmpty ? Self.noSpeechWarning : nil,
+                timings: await backend.lastTimings()
+            )
+        } catch let error as ExperimentalSortformerError where error.isWorkloadBound {
+            // TSK-71: a refused workload is reported in its own words so the fallback
+            // to the standard engine is visible, not folded into a generic failure.
+            return DiarizationFinalization(
+                ranges: [],
+                isAuthoritative: false,
+                warning: error.errorDescription
             )
         } catch {
             return DiarizationFinalization(
@@ -181,7 +198,7 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         switch Self.offlineLoadingStrategy(allowDownload: allowDownload) {
         case .repairFromNetwork:
             // The embedding/segmentation assets are shared with the Sortformer
-            // beta and checked by `hasInstalledModels`; setup keeps them current.
+            // hybrid engine and checked by `hasInstalledModels`; setup keeps them current.
             // Runtime preparation never loads them: only the offline set is used.
             _ = try await DiarizerModels.downloadIfNeeded(to: modelDirectory)
             try await OfflineDiarizerManager().prepareModels(directory: modelDirectory)
