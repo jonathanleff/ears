@@ -121,6 +121,23 @@ import Testing
     #expect(try String(contentsOf: result.url, encoding: .utf8).contains("Draft"))
 }
 
+@Test func transcriptFolderSyncDoesNotRepeatDateAlreadyLeadingGeneratedTitle() throws {
+    // Generated titles open with the session date; the filename must not stamp it twice.
+    let root = try makeSyncFolder()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var session = TranscriptSession(status: .ready)
+    session.title = SessionTitleGenerator.generate(
+        for: session,
+        dateText: TranscriptFilename.isoMinute(session.startedAt)
+    )
+
+    let result = try TranscriptFolderSync().write(session: session, editedText: "Draft", to: root)
+
+    let day = TranscriptFilename.isoDay(session.startedAt)
+    #expect(result.filename.hasPrefix(day))
+    #expect(!result.filename.dropFirst(day.count).contains(day))
+}
+
 @Test func transcriptFolderSyncRejectsMissingFolder() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let session = TranscriptSession(status: .ready)

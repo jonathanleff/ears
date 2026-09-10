@@ -91,7 +91,7 @@ public actor SessionStore {
         try prepareDirectories()
         var savedSession = session
         if savedSession.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-            let dateText = savedSession.startedAt.formatted(date: .abbreviated, time: .shortened)
+            let dateText = TranscriptFilename.isoMinute(savedSession.startedAt)
             savedSession.title = SessionTitleGenerator.generate(for: savedSession, dateText: dateText)
         }
         let stem = savedSession.id.uuidString
