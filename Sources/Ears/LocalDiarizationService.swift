@@ -2,10 +2,16 @@ import EarsCore
 import FluidAudio
 import Foundation
 
+/// Per-finalization knobs forwarded to the diarizer.
+struct DiarizationOptions: Sendable, Equatable {
+    /// Exact number of speakers on the diarized track. FluidAudio's offline
+    /// clusterer only honors an exact count; `nil` leaves clustering unconstrained.
+    var expectedSpeakerCount: Int? = nil
+}
+
 protocol SpeakerDiarizationBackend: Sendable {
     func prepareModels(allowDownload: Bool) async throws
-    func diarize(samples: [Float]) async throws -> [DiarizationRange]
-    func diarize(fileURL: URL) async throws -> [DiarizationRange]
+    func diarize(fileURL: URL, options: DiarizationOptions) async throws -> [DiarizationRange]
     func resetSession() async
 }
 
@@ -15,35 +21,33 @@ struct DiarizationFinalization: Sendable {
     var warning: String?
 }
 
+/// Whole-call speaker analysis over one retained audio track. Model preparation
+/// and finalization each hold the service busy so concurrent callers queue
+/// rather than interleave across the actor's suspension points.
 actor LocalDiarizationService {
     static let sampleRate = 16_000
-    static let liveWindowDuration: TimeInterval = 10
-    static let liveCadence: TimeInterval = 2
 
     private let backend: any SpeakerDiarizationBackend
-    private var audioWindow = RollingAudioWindow(sampleRate: sampleRate)
-    private var liveRegistry = SpeakerIDRegistry()
-    private var liveRanges: [DiarizationRange] = []
-    private var nextAnalysisTime: TimeInterval?
-    private var isAnalyzingLiveWindow = false
-    private var analysisWaiters: [CheckedContinuation<Void, Never>] = []
-    private var sessionGeneration = 0
+    private var isBusy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
     private var modelPreparationFailed = false
 
     init(backend: any SpeakerDiarizationBackend = FluidAudioDiarizationBackend()) {
         self.backend = backend
     }
 
-    var bufferedSampleCount: Int { audioWindow.samples.count }
-
     static func modelsAreInstalled(in modelRoot: URL) -> Bool {
         FluidAudioDiarizationBackend.hasInstalledModels(in: modelRoot)
     }
 
+    /// Whether the last preparation succeeded, so callers can tell a genuine
+    /// analysis failure apart from models that were never available.
+    var modelsPrepared: Bool { !modelPreparationFailed }
+
     func prepareModels(allowDownload: Bool = true) async throws {
-        await waitForLiveAnalysis()
-        isAnalyzingLiveWindow = true
-        defer { finishLiveAnalysis() }
+        await waitUntilIdle()
+        isBusy = true
+        defer { finishWork() }
         do {
             try await backend.prepareModels(allowDownload: allowDownload)
             modelPreparationFailed = false
@@ -62,110 +66,52 @@ actor LocalDiarizationService {
         }
     }
 
-    func ingest(samples: [Float], at timestamp: TimeInterval) async throws -> [DiarizationRange]? {
-        guard !samples.isEmpty else { return nil }
-        audioWindow.append(samples, at: timestamp)
-        let bufferedEnd = audioWindow.startTime
-            + Double(audioWindow.samples.count) / Double(Self.sampleRate)
-
-        if nextAnalysisTime == nil {
-            nextAnalysisTime = audioWindow.startTime + Self.liveWindowDuration
-        }
-        guard let due = nextAnalysisTime, bufferedEnd >= due else {
-            audioWindow.trim(keeping: Self.liveWindowDuration)
-            return nil
-        }
-        guard !isAnalyzingLiveWindow else {
-            audioWindow.trim(keeping: Self.liveWindowDuration)
-            return nil
-        }
-
-        let snapshot = audioWindow.suffix(maxDuration: Self.liveWindowDuration)
-        nextAnalysisTime = due + Self.liveCadence
-        audioWindow.trim(keeping: Self.liveWindowDuration)
-        isAnalyzingLiveWindow = true
-        let generation = sessionGeneration
-        defer { finishLiveAnalysis() }
-        let rawRanges = try await backend.diarize(samples: snapshot.samples).map { range in
-            DiarizationRange(
-                speakerID: range.speakerID,
-                startOffset: range.startOffset + snapshot.startTime,
-                endOffset: range.endOffset + snapshot.startTime,
-                qualityScore: range.qualityScore
-            )
-        }
-        guard generation == sessionGeneration else { return nil }
-        let canonicalRanges = liveRegistry.canonicalize(rawRanges)
-        mergeLiveRanges(canonicalRanges, replacingFrom: snapshot.startTime)
-        return canonicalRanges
-    }
-
-    func finalize(systemAudioURL: URL) async throws -> [DiarizationRange] {
-        await waitForLiveAnalysis()
+    func finalize(audioURL: URL, options: DiarizationOptions = DiarizationOptions()) async throws -> [DiarizationRange] {
+        await waitUntilIdle()
         guard !modelPreparationFailed else {
             throw FluidAudioBackendError.modelsNotPrepared
         }
-        isAnalyzingLiveWindow = true
-        defer { finishLiveAnalysis() }
-        let ranges = try await backend.diarize(fileURL: systemAudioURL)
+        isBusy = true
+        defer { finishWork() }
+        let ranges = try await backend.diarize(fileURL: audioURL, options: options)
         var finalRegistry = SpeakerIDRegistry()
         return finalRegistry.canonicalize(ranges)
     }
 
-    func finalizeWithFallback(systemAudioURL: URL) async -> DiarizationFinalization {
+    func finalizeWithFallback(audioURL: URL, options: DiarizationOptions = DiarizationOptions()) async -> DiarizationFinalization {
         do {
             return DiarizationFinalization(
-                ranges: try await finalize(systemAudioURL: systemAudioURL),
+                ranges: try await finalize(audioURL: audioURL, options: options),
                 isAuthoritative: true,
                 warning: nil
             )
         } catch {
             return DiarizationFinalization(
-                ranges: liveRanges,
+                ranges: [],
                 isAuthoritative: false,
-                warning: liveRanges.isEmpty
-                    ? "Whole-call speaker analysis failed. Transcript was saved without speaker separation."
-                    : "Whole-call speaker analysis failed. Tentative speaker labels were preserved."
+                warning: "Whole-call speaker analysis failed. Transcript was saved without speaker separation."
             )
         }
     }
 
-    func currentLiveRanges() -> [DiarizationRange] {
-        liveRanges
-    }
-
     func reset() async {
-        sessionGeneration += 1
-        await waitForLiveAnalysis()
+        await waitUntilIdle()
         await backend.resetSession()
-        audioWindow.removeAll()
-        liveRegistry = SpeakerIDRegistry()
-        liveRanges.removeAll(keepingCapacity: false)
-        nextAnalysisTime = nil
     }
 
-    private func waitForLiveAnalysis() async {
-        while isAnalyzingLiveWindow {
+    private func waitUntilIdle() async {
+        while isBusy {
             await withCheckedContinuation { continuation in
-                analysisWaiters.append(continuation)
+                waiters.append(continuation)
             }
         }
     }
 
-    private func finishLiveAnalysis() {
-        isAnalyzingLiveWindow = false
-        let waiters = analysisWaiters
-        analysisWaiters.removeAll(keepingCapacity: false)
-        for waiter in waiters { waiter.resume() }
-    }
-
-    private func mergeLiveRanges(_ ranges: [DiarizationRange], replacingFrom cutoff: TimeInterval) {
-        liveRanges.removeAll { $0.endOffset > cutoff }
-        liveRanges.append(contentsOf: ranges)
-        liveRanges.sort { lhs, rhs in
-            if lhs.startOffset == rhs.startOffset { return lhs.speakerID < rhs.speakerID }
-            return lhs.startOffset < rhs.startOffset
-        }
+    private func finishWork() {
+        isBusy = false
+        let resumed = waiters
+        waiters.removeAll(keepingCapacity: false)
+        for waiter in resumed { waiter.resume() }
     }
 }
 
@@ -175,10 +121,11 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         case repairFromNetwork
     }
 
-    private let liveManager = DiarizerManager()
-    private let offlineManager = OfflineDiarizerManager()
     private let modelDirectory: URL
-    private var modelsPrepared = false
+    /// `OfflineDiarizerManager` takes its configuration at construction, so the
+    /// loaded models are cached here and a manager is built per finalization
+    /// with that call's speaker-count constraint.
+    private var offlineModels: OfflineDiarizerModels?
 
     init(modelDirectory: URL? = nil) {
         self.modelDirectory = modelDirectory
@@ -207,8 +154,14 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         allowDownload ? .repairFromNetwork : .preserveLocalAssets
     }
 
+    static func offlineConfiguration(for options: DiarizationOptions) -> OfflineDiarizerConfig {
+        var config = OfflineDiarizerConfig.default
+        config.clustering.numSpeakers = options.expectedSpeakerCount
+        return config
+    }
+
     func prepareModels(allowDownload: Bool) async throws {
-        modelsPrepared = false
+        offlineModels = nil
         ModelHub.offlineMode = !allowDownload
         // Setup is the sole network-enabled path. Leave the SDK offline so its
         // internal recovery behavior cannot download during recording/finalization.
@@ -217,34 +170,29 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         guard allowDownload || Self.hasInstalledModels(in: modelRoot) else {
             throw FluidAudioBackendError.modelsNotInstalled
         }
-        let models = try await DiarizerModels.downloadIfNeeded(to: modelDirectory)
-        liveManager.initialize(models: models)
+        // The embedding/segmentation assets are shared with the Sortformer beta
+        // and checked by `hasInstalledModels`; keep them managed here.
+        _ = try await DiarizerModels.downloadIfNeeded(to: modelDirectory)
         switch Self.offlineLoadingStrategy(allowDownload: allowDownload) {
         case .repairFromNetwork:
-            try await offlineManager.prepareModels(directory: modelDirectory)
+            try await OfflineDiarizerManager().prepareModels(directory: modelDirectory)
         case .preserveLocalAssets:
             // OfflineDiarizerManager.prepareModels deletes the local repo when
             // its first load fails. Runtime preparation must never mutate the
-            // setup-managed assets, so load and initialize them directly.
-            let offlineModels = try await OfflineDiarizerModels.load(from: modelDirectory)
-            offlineManager.initialize(models: offlineModels)
+            // setup-managed assets, so load them directly.
+            break
         }
-        modelsPrepared = true
+        offlineModels = try await OfflineDiarizerModels.load(from: modelDirectory)
     }
 
-    func diarize(samples: [Float]) async throws -> [DiarizationRange] {
-        guard modelsPrepared else { throw FluidAudioBackendError.modelsNotPrepared }
-        return map(try liveManager.performCompleteDiarization(samples))
+    func diarize(fileURL: URL, options: DiarizationOptions) async throws -> [DiarizationRange] {
+        guard let offlineModels else { throw FluidAudioBackendError.modelsNotPrepared }
+        let manager = OfflineDiarizerManager(config: Self.offlineConfiguration(for: options))
+        manager.initialize(models: offlineModels)
+        return map(try await manager.process(fileURL))
     }
 
-    func diarize(fileURL: URL) async throws -> [DiarizationRange] {
-        guard modelsPrepared else { throw FluidAudioBackendError.modelsNotPrepared }
-        return map(try await offlineManager.process(fileURL))
-    }
-
-    func resetSession() async {
-        liveManager.speakerManager.reset()
-    }
+    func resetSession() async {}
 
     private func map(_ result: DiarizationResult) -> [DiarizationRange] {
         result.segments.map { segment in

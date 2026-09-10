@@ -281,10 +281,12 @@ public actor SessionStore {
                 guard !excludedIDs.contains(record.session.id) else { continue }
                 if let completedSession = completedSessions[record.session.id] {
                     try save(completedSession)
+                    let diarizedSource = completedSession.captureTopology.diarizedSource
                     try completeRecovery(
                         for: record.session.id,
-                        retainingSystemAudio: retainingSystemAudioForCompletedSessions,
+                        retainingSystemAudio: retainingSystemAudioForCompletedSessions && diarizedSource == .others,
                         preserveMicrophoneAudio: !record.isMicrophoneCaptureComplete
+                            || (retainingSystemAudioForCompletedSessions && diarizedSource == .me)
                     )
                     continue
                 }
@@ -537,6 +539,12 @@ public enum RecoveryAudioInspector {
                   let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { return false }
             return file.length > 0
         }
+    }
+
+    /// Whether a single recovery track contains any sample above the activity
+    /// floor. Missing files are silent; unreadable non-empty files are assumed audible.
+    public static func hasMeaningfulAudio(atPath path: String) -> Bool {
+        hasMeaningfulAudio(at: URL(fileURLWithPath: path))
     }
 
     private static func hasMeaningfulAudio(at url: URL) -> Bool {

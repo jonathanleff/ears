@@ -104,7 +104,7 @@ public struct LocalSessionSearcher: SessionSearching {
     }
 
     private func searchableEditedText(_ session: TranscriptSession) -> String {
-        collapseWhitespace(session.userEdits ?? TranscriptFormatter.format(session.segments))
+        collapseWhitespace(session.userEdits ?? TranscriptFormatter.format(session))
     }
 
     private func collapseWhitespace(_ text: String) -> String {

@@ -147,7 +147,8 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
         return try performDiarization(samples: samples)
     }
 
-    func diarize(fileURL: URL) async throws -> [DiarizationRange] {
+    /// The Sortformer hybrid has no speaker-count constraint; `options` is ignored.
+    func diarize(fileURL: URL, options: DiarizationOptions) async throws -> [DiarizationRange] {
         guard prepared else { throw ExperimentalSortformerError.modelsNotPrepared }
         let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(fileURL)
         return try performDiarization(samples: samples)

@@ -21,11 +21,12 @@ enum CallContextMutationError: LocalizedError {
 /// Mutable inference state belongs to one recording until its finalization has finished.
 private final class RecordingResources {
     let transcriber: LocalTranscriptionService
-    let diarizer = LocalDiarizationService()
+    let diarizer: LocalDiarizationService
     let experimentalDiarizer = LocalDiarizationService(backend: ExperimentalSortformerDiarizationBackend())
 
-    init(modelRoot: URL) {
+    init(modelRoot: URL, makeDiarizationBackend: @Sendable () -> any SpeakerDiarizationBackend) {
         transcriber = LocalTranscriptionService(modelDirectory: modelRoot)
+        diarizer = LocalDiarizationService(backend: makeDiarizationBackend())
     }
 }
 
@@ -69,6 +70,26 @@ final class AppModel: ObservableObject {
     @Published var experimentalSortformerEnabled = UserDefaults.standard.bool(forKey: "EarsExperimentalSortformerEnabled") {
         didSet {
             UserDefaults.standard.set(experimentalSortformerEnabled, forKey: "EarsExperimentalSortformerEnabled")
+        }
+    }
+    /// Applies to the next recording; each session keeps the topology it started with.
+    @Published var captureTopology = CaptureTopology(
+        rawValue: UserDefaults.standard.string(forKey: "EarsCaptureTopology") ?? ""
+    ) ?? .remoteCall {
+        didSet {
+            UserDefaults.standard.set(captureTopology.rawValue, forKey: "EarsCaptureTopology")
+        }
+    }
+    @Published var inPersonSpeakerCount = AppModel.clampedSpeakerCount(
+        UserDefaults.standard.object(forKey: "EarsInPersonSpeakerCount") as? Int ?? AppModel.defaultInPersonSpeakerCount
+    ) {
+        didSet {
+            let clamped = Self.clampedSpeakerCount(inPersonSpeakerCount)
+            if clamped != inPersonSpeakerCount {
+                // Assigning inside the observer does not re-trigger it.
+                inPersonSpeakerCount = clamped
+            }
+            UserDefaults.standard.set(clamped, forKey: "EarsInPersonSpeakerCount")
         }
     }
     @Published private(set) var experimentalSortformerModelInstalled = false
@@ -139,6 +160,8 @@ final class AppModel: ObservableObject {
     private var captureDiagnosticEvents: [AudioCaptureDiagnosticEvent] = []
     private var pendingCaptureFailure: String?
     private var experimentalDiarizationReadyForSession = false
+    private var diarizationModelsReadyForSession = false
+    private let makeDiarizationBackend: @Sendable () -> any SpeakerDiarizationBackend
     private let transcriptExporter: any TranscriptExporting = DefaultTranscriptExporter()
     private let transcriptFolderSync = TranscriptFolderSync()
     private let sessionSearcher: any SessionSearching = LocalSessionSearcher()
@@ -198,8 +221,9 @@ final class AppModel: ObservableObject {
             && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker || isUpdatingDiarization)
     }
     var canToggleDiarization: Bool {
-        state == .ready
-            && currentSession?.segments.contains { $0.source == .others && $0.speakerAssignment?.speakerID != nil } == true
+        let diarizedSource = currentSession?.captureTopology.diarizedSource ?? .others
+        return state == .ready
+            && currentSession?.segments.contains { $0.source == diarizedSource && $0.speakerAssignment?.speakerID != nil } == true
             && !isRenamingSpeaker
             && !isUpdatingDiarization
     }
@@ -247,8 +271,10 @@ final class AppModel: ObservableObject {
     }
     var coachingErrorMessage: String? { coachingCoordinator?.errorMessage ?? coachingPersistenceError }
     var coachingRecord: CoachingRecord? { currentSession?.coaching }
+    var isInPersonSession: Bool { currentSession?.captureTopology == .inPerson }
     var canEnableCoaching: Bool {
         currentSession != nil
+            && !isInPersonSession
             && (state == .recording || state == .ready)
             && !isClearingCoaching
             && recoveringSessionID == nil
@@ -320,6 +346,29 @@ final class AppModel: ObservableObject {
         hasRanges: Bool
     ) -> Bool {
         isAuthoritative && hasRanges
+    }
+
+    nonisolated static let speakerCountRange = 2...12
+    nonisolated static let defaultInPersonSpeakerCount = 2
+
+    nonisolated static func clampedSpeakerCount(_ count: Int) -> Int {
+        min(speakerCountRange.upperBound, max(speakerCountRange.lowerBound, count))
+    }
+
+    /// The exact speaker count reaches FluidAudio only for in-person sessions;
+    /// remote calls keep unconstrained clustering.
+    nonisolated static func diarizationOptions(for session: TranscriptSession) -> DiarizationOptions {
+        DiarizationOptions(
+            expectedSpeakerCount: session.captureTopology == .inPerson ? session.expectedSpeakerCount : nil
+        )
+    }
+
+    nonisolated static func diarizedAudioURL(
+        for topology: CaptureTopology,
+        microphone: URL?,
+        system: URL?
+    ) -> URL? {
+        topology.diarizedSource == .me ? microphone : system
     }
 
     private var isFailureState: Bool {
@@ -400,7 +449,8 @@ final class AppModel: ObservableObject {
         automaticallyBootstrap: Bool = true,
         persistTranscriptEdits: (@Sendable (UUID, String) async throws -> TranscriptSession)? = nil,
         coachingProviderFactory: ((URL) -> any CoachingProviding)? = nil,
-        finalizeTranscript: (@MainActor (LocalTranscriptionService, URL?, URL?) async throws -> TranscriptionFinalization)? = nil
+        finalizeTranscript: (@MainActor (LocalTranscriptionService, URL?, URL?) async throws -> TranscriptionFinalization)? = nil,
+        diarizationBackend: (@Sendable () -> any SpeakerDiarizationBackend)? = nil
     ) {
         store = sessionStore
         self.persistTranscriptEdits = persistTranscriptEdits ?? { id, text in
@@ -423,7 +473,9 @@ final class AppModel: ObservableObject {
         }
         modelRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Ears/Models", isDirectory: true)
-        recordingResources = RecordingResources(modelRoot: modelRoot)
+        let makeDiarizationBackend = diarizationBackend ?? { FluidAudioDiarizationBackend() }
+        self.makeDiarizationBackend = makeDiarizationBackend
+        recordingResources = RecordingResources(modelRoot: modelRoot, makeDiarizationBackend: makeDiarizationBackend)
         self.finalizeTranscript = finalizeTranscript ?? { transcriber, microphoneURL, systemURL in
             try await transcriber.finalize(microphoneAudioURL: microphoneURL, systemAudioURL: systemURL)
         }
@@ -619,6 +671,10 @@ final class AppModel: ObservableObject {
     }
 
     func enableCoaching(for expectedSessionID: UUID, configuredModel expectedModel: String) {
+        guard !isInPersonSession else {
+            statusMessage = "Coaching is unavailable for in-person meetings."
+            return
+        }
         guard canEnableCoaching, let session = currentSession else {
             statusMessage = "Wait until the session is ready before enabling coaching."
             return
@@ -715,6 +771,7 @@ final class AppModel: ObservableObject {
     }
 
     private func generatePostCallCoaching(for session: TranscriptSession) {
+        guard session.captureTopology != .inPerson else { return }
         let coordinator = retainedCoachingCoordinators[session.id]
             ?? (currentSession?.id == session.id ? coachingCoordinator : nil)
         guard let coordinator, coordinator.mode == .active else { return }
@@ -762,7 +819,13 @@ final class AppModel: ObservableObject {
         statusMessage = "Loading local model…"
         let contextReservation = reserveCallContextForStart()
         let appliedContext = contextReservation.appliedContext
-        let session = TranscriptSession(status: .recording, appliedCallContext: appliedContext)
+        let topology = captureTopology
+        let session = TranscriptSession(
+            status: .recording,
+            captureTopology: topology,
+            expectedSpeakerCount: topology == .inPerson ? inPersonSpeakerCount : nil,
+            appliedCallContext: appliedContext
+        )
         currentSession = session
         visibleSegments = []
         editedTranscript = ""
@@ -776,9 +839,10 @@ final class AppModel: ObservableObject {
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 await diarizer.reset()
                 let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
+                diarizationModelsReadyForSession = diarizationPreparationWarning == nil
                 experimentalDiarizationReadyForSession = false
                 var experimentalPreparationWarning: String?
-                if Self.shouldUseExperimentalDiarization(
+                if topology == .remoteCall, Self.shouldUseExperimentalDiarization(
                     isEnabled: experimentalSortformerEnabled,
                     modelsInstalled: experimentalSortformerModelInstalled
                 ) {
@@ -879,17 +943,20 @@ final class AppModel: ObservableObject {
     ) -> Task<Void, Never> {
         let resources = recordingResources
         let resourceGeneration = recordingResourceGeneration
-        let urls = audioURLs
+        let urls = audioURLs ?? recovery.map {
+            (microphone: URL(fileURLWithPath: $0.microphoneAudioPath), system: URL(fileURLWithPath: $0.systemAudioPath))
+        }
         let captureEvents = captureDiagnosticEvents
         let diagnosticsEnabled = diagnosticsEnabled
         let retainDebugAudio = diarizationDebugAudioEnabled
         let useExperimental = experimentalDiarizationReadyForSession
+        let diarizationReady = diarizationModelsReadyForSession
         if let coordinator = coachingCoordinator {
             coordinator.prepareForFinalization()
             retainedCoachingCoordinators[stoppedSession.id] = coordinator
             retainedCoachingSessions[stoppedSession.id] = stoppedSession
         }
-        let nextResources = RecordingResources(modelRoot: modelRoot)
+        let nextResources = RecordingResources(modelRoot: modelRoot, makeDiarizationBackend: makeDiarizationBackend)
         recordingResources = nextResources
         finalizingSessions.append(stoppedSession)
         backgroundFinalizationErrors[stoppedSession.id] = nil
@@ -898,28 +965,25 @@ final class AppModel: ObservableObject {
             do {
                 let finalization = try await finalizeTranscript(resources.transcriber, urls?.microphone, urls?.system)
                 let transcribedSegments = finalization.segments
-                let diarizationResult = if let systemURL = urls?.system {
-                    await finalizeDiarization(
-                        systemAudioURL: systemURL,
-                        diarizer: resources.diarizer,
-                        experimentalDiarizer: resources.experimentalDiarizer,
-                        useExperimental: useExperimental
-                    )
-                } else {
-                    (
-                        DiarizationFinalization(
-                            ranges: await resources.diarizer.currentLiveRanges(),
-                            isAuthoritative: false,
-                            warning: "Whole-call speaker analysis could not find the system-audio file."
-                        ),
-                        DiarizationEngine.fluidAudioVBx
-                    )
-                }
+                let diarizedSource = stoppedSession.captureTopology.diarizedSource
+                let diarizationResult = await finalizeDiarization(
+                    audioURL: Self.diarizedAudioURL(
+                        for: stoppedSession.captureTopology,
+                        microphone: urls?.microphone,
+                        system: urls?.system
+                    ),
+                    options: Self.diarizationOptions(for: stoppedSession),
+                    diarizedSource: diarizedSource,
+                    diarizer: resources.diarizer,
+                    experimentalDiarizer: resources.experimentalDiarizer,
+                    useExperimental: useExperimental
+                )
                 let diarization = diarizationResult.0
                 var segments = SpeakerAttributor.align(
                     transcribedSegments,
                     to: diarization.ranges,
-                    tentative: !diarization.isAuthoritative
+                    tentative: !diarization.isAuthoritative,
+                    diarizedSource: diarizedSource
                 )
                 if !diarization.isAuthoritative {
                     segments = SpeakerAttributor.markAssignmentsLowConfidence(segments)
@@ -968,10 +1032,23 @@ final class AppModel: ObservableObject {
                 let microphoneIncompleteWarning = recovery?.isMicrophoneCaptureComplete == false
                     ? "Microphone capture was interrupted and may be incomplete."
                     : nil
+                let mismatchWarning = await Self.topologyMismatchWarning(
+                    topology: session.captureTopology,
+                    microphoneURL: urls?.microphone,
+                    systemURL: urls?.system
+                )
+                let retention = CaptureTopologyAdvisor.retention(
+                    diarizedSource: diarizedSource,
+                    hasTranscriptionWarning: finalization.warning != nil,
+                    hasDiarizationFailure: diarization.warning != nil && diarizationReady,
+                    retainDebugAudio: retainDebugAudio,
+                    microphoneCaptureComplete: recovery?.isMicrophoneCaptureComplete != false,
+                    hasMismatch: mismatchWarning != nil
+                )
                 try await store.completeRecovery(
                     for: session.id,
-                    retainingSystemAudio: finalization.warning != nil || retainDebugAudio,
-                    preserveMicrophoneAudio: recovery?.isMicrophoneCaptureComplete == false
+                    retainingSystemAudio: retention.retainSystemAudio,
+                    preserveMicrophoneAudio: retention.preserveMicrophoneAudio
                 )
                 var coachingPersistenceWarning: String?
                 do {
@@ -986,6 +1063,7 @@ final class AppModel: ObservableObject {
                     diagnosticsWarning,
                     captureDiagnosticsWarning,
                     microphoneIncompleteWarning,
+                    mismatchWarning,
                     diarizationDiagnosticsWarning,
                     coachingPersistenceWarning,
                     transcriptSyncWarning,
@@ -1574,9 +1652,10 @@ final class AppModel: ObservableObject {
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 await diarizer.reset()
                 let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
+                diarizationModelsReadyForSession = diarizationPreparationWarning == nil
                 experimentalDiarizationReadyForSession = false
                 var experimentalPreparationWarning: String?
-                if Self.shouldUseExperimentalDiarization(
+                if record.session.captureTopology == .remoteCall, Self.shouldUseExperimentalDiarization(
                     isEnabled: experimentalSortformerEnabled,
                     modelsInstalled: experimentalSortformerModelInstalled
                 ) {
@@ -1587,18 +1666,28 @@ final class AppModel: ObservableObject {
                         experimentalPreparationWarning = "Sortformer beta unavailable; standard speaker analysis will be used."
                     }
                 }
+                let microphoneURL = URL(fileURLWithPath: record.microphoneAudioPath)
+                let systemURL = URL(fileURLWithPath: record.systemAudioPath)
                 let transcribedSegments = try await transcriber.recover(
-                    microphoneURL: URL(fileURLWithPath: record.microphoneAudioPath),
-                    systemURL: URL(fileURLWithPath: record.systemAudioPath)
+                    microphoneURL: microphoneURL,
+                    systemURL: systemURL
                 )
+                let diarizedSource = record.session.captureTopology.diarizedSource
                 let diarizationResult = await finalizeDiarization(
-                    systemAudioURL: URL(fileURLWithPath: record.systemAudioPath)
+                    audioURL: Self.diarizedAudioURL(
+                        for: record.session.captureTopology,
+                        microphone: microphoneURL,
+                        system: systemURL
+                    ),
+                    options: Self.diarizationOptions(for: record.session),
+                    diarizedSource: diarizedSource
                 )
                 let diarization = diarizationResult.0
                 var segments = SpeakerAttributor.align(
                     transcribedSegments,
                     to: diarization.ranges,
-                    tentative: !diarization.isAuthoritative
+                    tentative: !diarization.isAuthoritative,
+                    diarizedSource: diarizedSource
                 )
                 if !diarization.isAuthoritative {
                     segments = SpeakerAttributor.markAssignmentsLowConfidence(segments)
@@ -1626,10 +1715,23 @@ final class AppModel: ObservableObject {
                 let microphoneIncompleteWarning = !record.isMicrophoneCaptureComplete
                     ? "Microphone capture was incomplete."
                     : nil
+                let mismatchWarning = await Self.topologyMismatchWarning(
+                    topology: session.captureTopology,
+                    microphoneURL: microphoneURL,
+                    systemURL: systemURL
+                )
+                let retention = CaptureTopologyAdvisor.retention(
+                    diarizedSource: diarizedSource,
+                    hasTranscriptionWarning: false,
+                    hasDiarizationFailure: diarization.warning != nil && diarizationModelsReadyForSession,
+                    retainDebugAudio: diarizationDebugAudioEnabled,
+                    microphoneCaptureComplete: record.isMicrophoneCaptureComplete,
+                    hasMismatch: mismatchWarning != nil
+                )
                 try await store.completeRecovery(
                     for: session.id,
-                    retainingSystemAudio: diarizationDebugAudioEnabled,
-                    preserveMicrophoneAudio: !record.isMicrophoneCaptureComplete
+                    retainingSystemAudio: retention.retainSystemAudio,
+                    preserveMicrophoneAudio: retention.preserveMicrophoneAudio
                 )
                 currentSession = session
                 visibleSegments = segments
@@ -1643,6 +1745,7 @@ final class AppModel: ObservableObject {
                     diagnosticsWarning,
                     captureDiagnosticsWarning,
                     microphoneIncompleteWarning,
+                    mismatchWarning,
                     diarizationDiagnosticsWarning,
                     transcriptSyncWarning,
                 ]
@@ -1785,28 +1888,65 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Scans both recovery tracks off the main actor and reports when the
+    /// selected topology disagrees with which track actually carried sound.
+    nonisolated static func topologyMismatchWarning(
+        topology: CaptureTopology,
+        microphoneURL: URL?,
+        systemURL: URL?
+    ) async -> String? {
+        guard let microphoneURL, let systemURL else { return nil }
+        let activity = await Task.detached(priority: .utility) {
+            (
+                microphone: RecoveryAudioInspector.hasMeaningfulAudio(atPath: microphoneURL.path),
+                system: RecoveryAudioInspector.hasMeaningfulAudio(atPath: systemURL.path)
+            )
+        }.value
+        return CaptureTopologyAdvisor.mismatchWarning(
+            topology: topology,
+            microphoneHasAudio: activity.microphone,
+            systemHasAudio: activity.system
+        )
+    }
+
+    /// Diarizes the track selected by the session's capture topology. The
+    /// Sortformer beta only applies to remote calls; in-person rooms always use
+    /// the FluidAudio offline pass, which is the one that honors a speaker count.
     private func finalizeDiarization(
-        systemAudioURL: URL,
+        audioURL: URL?,
+        options: DiarizationOptions,
+        diarizedSource: AudioSource,
         diarizer: LocalDiarizationService? = nil,
         experimentalDiarizer: LocalDiarizationService? = nil,
         useExperimental: Bool? = nil
     ) async -> (DiarizationFinalization, DiarizationEngine) {
-        let diarizer = diarizer ?? self.diarizer
-        let experimentalDiarizer = experimentalDiarizer ?? self.experimentalDiarizer
-        guard useExperimental ?? experimentalDiarizationReadyForSession else {
+        guard let audioURL else {
+            let track = diarizedSource == .me ? "microphone" : "system-audio"
             return (
-                await diarizer.finalizeWithFallback(systemAudioURL: systemAudioURL),
+                DiarizationFinalization(
+                    ranges: [],
+                    isAuthoritative: false,
+                    warning: "Whole-call speaker analysis could not find the \(track) file."
+                ),
                 .fluidAudioVBx
             )
         }
-        let experimental = await experimentalDiarizer.finalizeWithFallback(systemAudioURL: systemAudioURL)
+        let diarizer = diarizer ?? self.diarizer
+        let experimentalDiarizer = experimentalDiarizer ?? self.experimentalDiarizer
+        guard diarizedSource == .others, useExperimental ?? experimentalDiarizationReadyForSession else {
+            return (
+                await diarizer.finalizeWithFallback(audioURL: audioURL, options: options),
+                .fluidAudioVBx
+            )
+        }
+        let experimental = await experimentalDiarizer.finalizeWithFallback(audioURL: audioURL, options: options)
         if Self.experimentalDiarizationResultIsUsable(
             isAuthoritative: experimental.isAuthoritative,
             hasRanges: !experimental.ranges.isEmpty
         ) {
             return (experimental, .experimentalSortformerHybrid)
         }
-        let fallback = await diarizer.finalizeWithFallback(systemAudioURL: systemAudioURL)
+        let fallback = await diarizer.finalizeWithFallback(audioURL: audioURL, options: options)
         let warning = [
             "Sortformer beta analysis failed; standard speaker analysis was used.",
             fallback.warning,

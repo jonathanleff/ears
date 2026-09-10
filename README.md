@@ -1,6 +1,6 @@
 # Ears
 
-Ears is a private, local-first macOS call transcription app. It captures system audio and the microphone as separate channels, transcribes both with WhisperKit, keeps the microphone labeled **Me**, and uses FluidAudio to identify remote speakers within each session.
+Ears is a private, local-first macOS meeting transcription app. It captures system audio and the microphone as separate channels, transcribes both with WhisperKit, and uses FluidAudio to separate speakers within each session. In **Call** mode the microphone is labeled **Me** and remote speakers are identified on the system-audio track; in **In person** mode everyone in the room is identified on the microphone track.
 
 ## Requirements
 
@@ -44,17 +44,19 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 
 - Click the Ears Dock icon or choose **Show Transcript** from the menu bar to bring the transcript window forward.
 - Press `⌥⌘R` or choose **Start Recording** from the menu bar.
+- Choose the capture mode before starting. **Call** is for headphones-on remote meetings: you are **Me** on the microphone and speakers on the system-audio track are separated. **In person** is for a room: everyone is on the microphone, so set how many people are present with the speaker stepper. FluidAudio only separates an exact number of voices, so an accurate count matters. The last mode and count are remembered for the next recording, and each session keeps the mode it started with.
 - Optionally choose **Context…** before starting. **This session only** applies a one-call draft; **Saved template** stores reusable context locally and remains selected for future calls. Starting never requires context.
-- Keep the transcript window open to see live, timestamped hypotheses. Remote speech stays labeled `Others` while recording; dim text is still unstable.
-- Open **Coaching** to optionally enable Claude Code for the current call. Ears shows a consent sheet before sending applied context or finalized transcript text through Claude Code to its configured model provider; coaching is off again for every new call.
+- Keep the transcript window open to see live, timestamped hypotheses. Speech on the diarized track stays labeled `Others` (calls) or `Speaker` (in person) while recording; dim text is still unstable.
+- Open **Coaching** to optionally enable Claude Code for the current call. Ears shows a consent sheet before sending applied context or finalized transcript text through Claude Code to its configured model provider; coaching is off again for every new call. Coaching is unavailable for in-person sessions because it treats the microphone as you.
 - Watch the independent **Me** and **Others** meters to confirm that both inputs are arriving. Amber text with a warning icon is low confidence and must be corroborated before Ears keeps it.
 - Press `⌥⌘R` or **Stop** to finalize. Once capture stops, **Start** and the hotkey are available for the next meeting while the previous transcript finishes in the background. The sidebar lists finalizing sessions; completed transcripts appear in History without interrupting the new recording. Each meeting keeps its own audio, call context, and transcription state. Nonfatal finalization warnings stay visible under **Transcript warnings** in the sidebar for the current app session. Overlapping transcription uses additional memory and compute.
+- Finalization checks the chosen mode against what the tracks actually carried. A call whose system-audio track was silent, or an in-person session whose system-audio track carried sound, produces a warning naming the mismatch and keeps both audio tracks so the session can be re-run in the right mode.
 - Rename detected speakers from the ready-state speaker list. Renames update label prefixes atomically without rerunning inference or replacing body edits.
 - Use the ready-state **Speaker labels** switch to hide or restore diarization for that transcript. This changes generated prefixes only, preserves body edits, and never reruns inference.
 - Edit the transcript, then choose **Export**, **Insert…**, or **Copy**. Edits save independently for each session, including after switching History or starting another recording. If saving fails, Ears retains the draft, shows **Retry Save**, and prevents normal quit until the edits are saved. Insertion always asks you to confirm one of the currently running foreground applications.
 - Rename saved sessions from the sidebar, or Command/Shift-select completed and interrupted sessions to delete them together. Ears always confirms whether deletion removes saved transcript files, temporary recovery audio, or both.
 
-Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save unless the developer-only diarization audio setting below is enabled. If the app stops unexpectedly, Ears shows the recovery state, audio age, expiry time, and any known failure reason on the next launch. Empty interrupted recordings are discarded automatically, and abandoned recovery files expire after 24 hours. Recovery is idempotent: retrying a session that was already saved will not create a duplicate history entry.
+Completed transcripts are stored in `~/Library/Application Support/Ears/Sessions`. Temporary recovery audio is deleted after a successful save unless a finalization warning fires or the developer-only diarization audio setting below is enabled; in either case only the track that speaker analysis ran on is kept (both on a mode mismatch). If the app stops unexpectedly, Ears shows the recovery state, audio age, expiry time, and any known failure reason on the next launch. Empty interrupted recordings are discarded automatically, and abandoned recovery files expire after 24 hours. Recovery is idempotent: retrying a session that was already saved will not create a duplicate history entry.
 
 ### Pre-call context and privacy
 
@@ -80,7 +82,9 @@ Settings can enable an opt-in diagnostic report for each session. Reports are st
 
 ### Diarization debugging
 
-The separate **Retain system audio for diarization debugging** developer setting is off by default. When enabled, successful finalization moves only the system-audio channel to `Sessions/<session-id>.diarization.caf` and writes the model's timestamped ranges, quality scores, cluster summary, authoritative/fallback state, and warning to `<session-id>.diarization.json`. Microphone audio is still deleted and is never substituted when system audio is missing. The retained system channel can contain sensitive speech from other call participants; it remains local until the saved session is deleted, which removes both debug artifacts.
+The separate **Retain diarized audio for debugging** developer setting is off by default. When enabled, successful finalization moves the track that speaker analysis ran on into `Sessions/`: the system-audio channel to `<session-id>.diarization.caf` for calls, or the microphone channel to `<session-id>.microphone.caf` for in-person sessions. It also writes the model's timestamped ranges, quality scores, cluster summary, authoritative/fallback state, and warning to `<session-id>.diarization.json`. The retained track can contain sensitive speech; it remains local until the saved session is deleted, which removes every retained artifact.
+
+A retained microphone track can be re-clustered with the developer tool `swift run DiarizeBackfill --num-speakers N <session-uuid>`, which writes the result beside the current directory and applies it to the library with `--apply`. Use it for in-person meetings recorded in Call mode before the mode existed, or to try a different speaker count.
 
 ### Experimental Sortformer hybrid
 
