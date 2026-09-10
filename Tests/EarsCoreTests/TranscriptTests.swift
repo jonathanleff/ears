@@ -118,3 +118,85 @@ import Testing
     #expect(window.samples.count == 40)
     #expect(window.samples.suffix(20).allSatisfy { $0 == 0.2 })
 }
+
+// TSK-207: In an in-person session the microphone is the room, never "Me".
+@Test func inPersonFormatterLabelsMicrophoneAsSpeakers() {
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: "Unassigned", isFinal: true),
+            TranscriptSegment(
+                source: .me, startOffset: 2, endOffset: 3, text: "Assigned", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .me, startOffset: 4, endOffset: 5, text: "Renamed", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .low)
+            ),
+            TranscriptSegment(
+                source: .me, startOffset: 6, endOffset: 7, text: "Unknown", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: nil, confidence: .low, isUnknown: true)
+            ),
+            TranscriptSegment(source: .others, startOffset: 8, endOffset: 9, text: "Blip", isFinal: true),
+        ],
+        speakerNames: ["remote-2": "Casey"],
+        captureTopology: .inPerson,
+        expectedSpeakerCount: 3
+    )
+
+    #expect(TranscriptFormatter.format(session) == """
+    [00:00] Speaker: Unassigned
+    [00:02] Speaker 1: Assigned
+    [00:04] Casey?: Renamed
+    [00:06] Unknown Speaker?: Unknown
+    [00:08] Others: Blip
+    """)
+}
+
+// TSK-207: Hiding speaker labels on an in-person transcript collapses names to "Speaker" and keeps edits.
+@Test func inPersonLabelToggleRewritesMicrophonePrefixes() {
+    var session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .me, startOffset: 0, endOffset: 1, text: "Original", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .me, startOffset: 2, endOffset: 3, text: "Original", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+            ),
+        ],
+        userEdits: "[00:00] Casey: Edited one\n[00:02] Speaker 2: Edited two",
+        speakerNames: ["remote-1": "Casey"],
+        diarizationEnabled: true,
+        captureTopology: .inPerson
+    )
+
+    let disabled = TranscriptFormatter.settingDiarizationEnabled(false, in: session.userEdits!, for: session)
+    #expect(disabled == "[00:00] Speaker: Edited one\n[00:02] Speaker: Edited two")
+
+    session.diarizationEnabled = false
+    session.userEdits = disabled
+    let enabled = TranscriptFormatter.settingDiarizationEnabled(true, in: disabled, for: session)
+    #expect(enabled == "[00:00] Casey: Edited one\n[00:02] Speaker 2: Edited two")
+}
+
+// TSK-207: Remote-call rendering is unchanged by the diarized-source parameter's default.
+@Test func remoteCallFormattingIsUnchangedByDefaultDiarizedSource() {
+    let segments = [
+        TranscriptSegment(
+            source: .me, startOffset: 0, endOffset: 1, text: "Mine", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-9", confidence: .high)
+        ),
+        TranscriptSegment(
+            source: .others, startOffset: 2, endOffset: 3, text: "Theirs", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        ),
+    ]
+
+    #expect(TranscriptFormatter.format(segments) == "[00:00] Me: Mine\n[00:02] Speaker 1: Theirs")
+    #expect(TranscriptFormatter.undiarizedLabel(for: .me, diarizedSource: .others) == "Me")
+    #expect(TranscriptFormatter.undiarizedLabel(for: .me, diarizedSource: .me) == "Speaker")
+    #expect(TranscriptFormatter.undiarizedLabel(for: .others, diarizedSource: .me) == "Others")
+}

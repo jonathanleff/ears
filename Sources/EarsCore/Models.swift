@@ -12,6 +12,29 @@ public enum AudioSource: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// Which capture track carries the people being diarized. A headphones-on
+/// remote call puts you on the microphone and everyone else on system audio;
+/// an in-person meeting puts the whole room on the microphone while system
+/// audio stays silent.
+public enum CaptureTopology: String, Codable, Sendable {
+    case remoteCall
+    case inPerson
+
+    public var diarizedSource: AudioSource {
+        switch self {
+        case .remoteCall: .others
+        case .inPerson: .me
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .remoteCall: "Call"
+        case .inPerson: "In person"
+        }
+    }
+}
+
 public enum SessionStatus: String, Codable, Sendable {
     case recording
     case interrupted
@@ -157,6 +180,11 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
     public var speakerNames: [String: String]
     public var diarizationEnabled: Bool
     public var diarizationEngine: DiarizationEngine?
+    public var captureTopology: CaptureTopology
+    /// Number of people in the room for in-person sessions. FluidAudio's offline
+    /// clusterer only honors an exact count, so this is required for usable
+    /// in-person separation and ignored for remote calls.
+    public var expectedSpeakerCount: Int?
     public let appliedCallContext: AppliedCallContext?
     public var coaching: CoachingRecord?
 
@@ -171,6 +199,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         speakerNames: [String: String] = [:],
         diarizationEnabled: Bool = true,
         diarizationEngine: DiarizationEngine? = nil,
+        captureTopology: CaptureTopology = .remoteCall,
+        expectedSpeakerCount: Int? = nil,
         appliedCallContext: AppliedCallContext? = nil,
         coaching: CoachingRecord? = nil
     ) {
@@ -184,6 +214,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         self.speakerNames = speakerNames
         self.diarizationEnabled = diarizationEnabled
         self.diarizationEngine = diarizationEngine
+        self.captureTopology = captureTopology
+        self.expectedSpeakerCount = expectedSpeakerCount
         self.appliedCallContext = appliedCallContext
         self.coaching = coaching
     }
@@ -199,6 +231,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         case speakerNames
         case diarizationEnabled
         case diarizationEngine
+        case captureTopology
+        case expectedSpeakerCount
         case appliedCallContext
         case coaching
     }
@@ -213,8 +247,11 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         segments = try container.decodeIfPresent([TranscriptSegment].self, forKey: .segments) ?? []
         userEdits = try container.decodeIfPresent(String.self, forKey: .userEdits)
         speakerNames = try container.decodeIfPresent([String: String].self, forKey: .speakerNames) ?? [:]
+        captureTopology = try container.decodeIfPresent(CaptureTopology.self, forKey: .captureTopology) ?? .remoteCall
+        expectedSpeakerCount = try container.decodeIfPresent(Int.self, forKey: .expectedSpeakerCount)
+        let diarizedSource = captureTopology.diarizedSource
         diarizationEnabled = try container.decodeIfPresent(Bool.self, forKey: .diarizationEnabled)
-            ?? segments.contains { $0.source == .others && $0.speakerAssignment?.speakerID != nil }
+            ?? segments.contains { $0.source == diarizedSource && $0.speakerAssignment?.speakerID != nil }
         diarizationEngine = try container.decodeIfPresent(DiarizationEngine.self, forKey: .diarizationEngine)
         appliedCallContext = try container.decodeIfPresent(AppliedCallContext.self, forKey: .appliedCallContext)
         coaching = try container.decodeIfPresent(CoachingRecord.self, forKey: .coaching)

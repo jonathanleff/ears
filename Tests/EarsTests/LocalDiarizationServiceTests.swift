@@ -7,14 +7,12 @@ import WhisperKit
 private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
     enum Failure: Error { case requested }
 
-    var windowResults: [[DiarizationRange]] = []
     var fileResults: [DiarizationRange] = []
     var prepared = false
-    var windowSizes: [Int] = []
     var processedFile: URL?
+    var processedOptions: DiarizationOptions?
     var fileDiarizationCount = 0
     var failFileDiarization = false
-    var windowFailureCount = 0
     var failPreparation = false
     var resetCount = 0
 
@@ -23,24 +21,12 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
         prepared = true
     }
 
-    func diarize(samples: [Float]) async throws -> [DiarizationRange] {
-        windowSizes.append(samples.count)
-        if windowFailureCount > 0 {
-            windowFailureCount -= 1
-            throw Failure.requested
-        }
-        return windowResults.isEmpty ? [] : windowResults.removeFirst()
-    }
-
-    func diarize(fileURL: URL) async throws -> [DiarizationRange] {
+    func diarize(fileURL: URL, options: DiarizationOptions) async throws -> [DiarizationRange] {
         fileDiarizationCount += 1
         processedFile = fileURL
+        processedOptions = options
         if failFileDiarization { throw Failure.requested }
         return fileResults
-    }
-
-    func setWindowResults(_ results: [[DiarizationRange]]) {
-        windowResults = results
     }
 
     func setFileResults(_ results: [DiarizationRange]) {
@@ -49,10 +35,6 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
 
     func setFailFileDiarization(_ shouldFail: Bool) {
         failFileDiarization = shouldFail
-    }
-
-    func failNextWindows(_ count: Int) {
-        windowFailureCount = count
     }
 
     func setFailPreparation(_ shouldFail: Bool) {
@@ -87,14 +69,7 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
         await probe.end()
     }
 
-    func diarize(samples: [Float]) async throws -> [DiarizationRange] {
-        await probe.begin()
-        try await Task.sleep(for: .milliseconds(50))
-        await probe.end()
-        return []
-    }
-
-    func diarize(fileURL: URL) async throws -> [DiarizationRange] {
+    func diarize(fileURL: URL, options: DiarizationOptions) async throws -> [DiarizationRange] {
         await probe.begin()
         try await Task.sleep(for: .milliseconds(50))
         await probe.end()
@@ -158,31 +133,6 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(ExperimentalSortformerDiarizationBackend.hasInstalledModels(in: root))
 }
 
-// TS-55-10: Live diarization starts at ten seconds, advances every two seconds, and bounds audio memory.
-@Test func liveDiarizationUsesBoundedOverlappingWindows() async throws {
-    let backend = FakeDiarizationBackend()
-    await backend.setWindowResults([
-        [DiarizationRange(speakerID: "model-a", startOffset: 8, endOffset: 9, qualityScore: 0.9)],
-        [DiarizationRange(speakerID: "model-a", startOffset: 8, endOffset: 10, qualityScore: 0.8)],
-    ])
-    let service = LocalDiarizationService(backend: backend)
-    let eightSeconds = Array(repeating: Float(0.1), count: 8 * LocalDiarizationService.sampleRate)
-    let twoSeconds = Array(repeating: Float(0.1), count: 2 * LocalDiarizationService.sampleRate)
-    let oneSecond = Array(repeating: Float(0.1), count: LocalDiarizationService.sampleRate)
-
-    #expect(try await service.ingest(samples: eightSeconds, at: 0) == nil)
-    let first = try await service.ingest(samples: twoSeconds, at: 8)
-    #expect(first?.first?.speakerID == "remote-1")
-    #expect(first?.first?.startOffset == 8)
-    #expect(try await service.ingest(samples: oneSecond, at: 10) == nil)
-    let second = try await service.ingest(samples: oneSecond, at: 11)
-
-    #expect(second?.first?.speakerID == "remote-1")
-    #expect(second?.first?.startOffset == 10)
-    #expect(await service.bufferedSampleCount <= 10 * LocalDiarizationService.sampleRate)
-    #expect(await backend.windowSizes == [10 * LocalDiarizationService.sampleRate, 10 * LocalDiarizationService.sampleRate])
-}
-
 // TS-55-11: The final pass uses the full file and creates a fresh first-appearance mapping.
 @Test func finalDiarizationReplacesLiveIdentityMapping() async throws {
     let backend = FakeDiarizationBackend()
@@ -193,26 +143,65 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     let service = LocalDiarizationService(backend: backend)
     let url = URL(fileURLWithPath: "/tmp/system.caf")
 
-    let ranges = try await service.finalize(systemAudioURL: url)
+    let ranges = try await service.finalize(audioURL: url)
 
     #expect(ranges.map(\.speakerID) == ["remote-1", "remote-2"])
     #expect(ranges.map(\.startOffset) == [0, 5])
     #expect(await backend.processedFile == url)
+    #expect(await backend.processedOptions == DiarizationOptions())
 }
 
-// TS-55-12: Reset clears tentative ranges and buffered audio without unloading models.
+// TSK-207: An in-person speaker count reaches the backend as an exact constraint.
+@Test func expectedSpeakerCountReachesTheDiarizationBackend() async throws {
+    let backend = FakeDiarizationBackend()
+    let service = LocalDiarizationService(backend: backend)
+    let url = URL(fileURLWithPath: "/tmp/microphone.caf")
+
+    let result = await service.finalizeWithFallback(
+        audioURL: url,
+        options: DiarizationOptions(expectedSpeakerCount: 5)
+    )
+
+    #expect(result.isAuthoritative)
+    #expect(await backend.processedFile == url)
+    #expect(await backend.processedOptions?.expectedSpeakerCount == 5)
+}
+
+// TSK-207: A silent diarized track is a completed analysis with nothing to separate, not a failure.
+@Test func emptyDiarizationResultIsAuthoritativeWithNoSpeechWarning() async {
+    let backend = FakeDiarizationBackend()
+    let service = LocalDiarizationService(backend: backend)
+
+    let result = await service.finalizeWithFallback(audioURL: URL(fileURLWithPath: "/tmp/microphone.caf"))
+
+    #expect(result.isAuthoritative)
+    #expect(result.ranges.isEmpty)
+    #expect(result.warning == LocalDiarizationService.noSpeechWarning)
+}
+
+// TSK-207: The exact count is the only clustering knob FluidAudio's offline path honors.
+@Test func offlineConfigurationForwardsExpectedSpeakerCountAsNumSpeakers() {
+    let constrained = FluidAudioDiarizationBackend.offlineConfiguration(
+        for: DiarizationOptions(expectedSpeakerCount: 5)
+    )
+    let unconstrained = FluidAudioDiarizationBackend.offlineConfiguration(for: DiarizationOptions())
+
+    #expect(constrained.clustering.numSpeakers == 5)
+    #expect(unconstrained.clustering.numSpeakers == nil)
+    #expect(unconstrained.clustering.minSpeakers == nil)
+    #expect(unconstrained.clustering.maxSpeakers == nil)
+}
+
+// TS-55-12: Reset clears backend session state without unloading models.
 @Test func diarizationResetClearsSessionState() async throws {
     let backend = FakeDiarizationBackend()
-    await backend.setWindowResults([[DiarizationRange(speakerID: "speaker", startOffset: 0, endOffset: 1, qualityScore: 1)]])
     let service = LocalDiarizationService(backend: backend)
-    let samples = Array(repeating: Float(0.1), count: 10 * LocalDiarizationService.sampleRate)
-    _ = try await service.ingest(samples: samples, at: 0)
+    try await service.prepareModels()
 
     await service.reset()
 
-    #expect(await service.bufferedSampleCount == 0)
-    #expect(await service.currentLiveRanges().isEmpty)
     #expect(await backend.resetCount == 1)
+    #expect(await backend.prepared)
 }
 
 // TS-55-13: Whisper word timings survive conversion and receive the rolling-window offset.
@@ -232,54 +221,19 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(converted.map(\.probability) == [0.91, 0.82])
 }
 
-// TS-55-14: An offline runtime failure preserves tentative live ranges instead of failing finalization.
-@Test func offlineDiarizationFailureReturnsTentativeFallback() async throws {
-    let backend = FakeDiarizationBackend()
-    await backend.setWindowResults([[
-        DiarizationRange(speakerID: "live-speaker", startOffset: 0, endOffset: 1, qualityScore: 0.75),
-    ]])
-    await backend.setFailFileDiarization(true)
-    let service = LocalDiarizationService(backend: backend)
-    let samples = Array(repeating: Float(0.1), count: 10 * LocalDiarizationService.sampleRate)
-    _ = try await service.ingest(samples: samples, at: 0)
-
-    let result = await service.finalizeWithFallback(systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf"))
-
-    #expect(result.ranges.map(\.speakerID) == ["remote-1"])
-    #expect(result.isAuthoritative == false)
-    #expect(result.warning != nil)
-}
-
-// TS-55-35: With preliminary diarization disabled, an offline failure reports unseparated speakers.
-@Test func offlineDiarizationFailureWithoutLiveRangesExplainsFallback() async {
+// TS-55-35: An offline failure reports unseparated speakers; there is no live fallback.
+@Test func offlineDiarizationFailureExplainsFallback() async {
     let backend = FakeDiarizationBackend()
     await backend.setFailFileDiarization(true)
     let service = LocalDiarizationService(backend: backend)
 
     let result = await service.finalizeWithFallback(
-        systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf")
+        audioURL: URL(fileURLWithPath: "/tmp/system.caf")
     )
 
     #expect(result.ranges.isEmpty)
     #expect(result.isAuthoritative == false)
     #expect(result.warning == "Whole-call speaker analysis failed. Transcript was saved without speaker separation.")
-}
-
-// TS-55-16: A failed live pass does not retry on every incoming audio chunk.
-@Test func failedLiveDiarizationKeepsTwoSecondCadence() async throws {
-    let backend = FakeDiarizationBackend()
-    await backend.failNextWindows(1)
-    let service = LocalDiarizationService(backend: backend)
-    let tenSeconds = Array(repeating: Float(0.1), count: 10 * LocalDiarizationService.sampleRate)
-    let oneSecond = Array(repeating: Float(0.1), count: LocalDiarizationService.sampleRate)
-
-    await #expect(throws: FakeDiarizationBackend.Failure.self) {
-        try await service.ingest(samples: tenSeconds, at: 0)
-    }
-    #expect(try await service.ingest(samples: oneSecond, at: 10) == nil)
-    _ = try await service.ingest(samples: oneSecond, at: 11)
-
-    #expect(await backend.windowSizes.count == 2)
 }
 
 // TS-55-18: Model setup does not report success when diarization assets are incomplete.
@@ -313,9 +267,10 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
 
     _ = await service.prepareModelsWithFallback()
     let result = await service.finalizeWithFallback(
-        systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf")
+        audioURL: URL(fileURLWithPath: "/tmp/system.caf")
     )
 
+    #expect(await service.modelsPrepared == false)
     #expect(await backend.fileDiarizationCount == 0)
     #expect(result.isAuthoritative == false)
     #expect(result.warning != nil)
@@ -363,54 +318,6 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(FluidAudioDiarizationBackend.offlineLoadingStrategy(allowDownload: true) == .repairFromNetwork)
 }
 
-// TS-55-19: Whole-call assignments replace tentative live speaker grouping.
-@Test func authoritativeFinalPassReplacesTentativeLiveAssignments() async throws {
-    let backend = FakeDiarizationBackend()
-    await backend.setWindowResults([[
-        DiarizationRange(speakerID: "live", startOffset: 0, endOffset: 2, qualityScore: 0.9),
-    ]])
-    await backend.setFileResults([
-        DiarizationRange(speakerID: "first", startOffset: 0, endOffset: 1, qualityScore: 0.9),
-        DiarizationRange(speakerID: "second", startOffset: 1, endOffset: 2, qualityScore: 0.9),
-    ])
-    let service = LocalDiarizationService(backend: backend)
-    let samples = Array(repeating: Float(0.1), count: 10 * LocalDiarizationService.sampleRate)
-    _ = try await service.ingest(samples: samples, at: 0)
-    let segment = TranscriptSegment(
-        source: .others,
-        startOffset: 0,
-        endOffset: 2,
-        text: "One two",
-        isFinal: true,
-        words: [
-            TranscriptWord(text: "One", startOffset: 0, endOffset: 0.9, probability: 0.9),
-            TranscriptWord(text: " two", startOffset: 1.1, endOffset: 2, probability: 0.9),
-        ]
-    )
-
-    let live = SpeakerAttributor.align([segment], to: await service.currentLiveRanges(), tentative: true)
-    let finalRanges = try await service.finalize(systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf"))
-    let final = SpeakerAttributor.align([segment], to: finalRanges, tentative: false)
-
-    #expect(live.count == 1)
-    #expect(live[0].speakerAssignment?.isTentative == true)
-    #expect(final.map(\.speakerAssignment?.speakerID) == ["remote-1", "remote-2"])
-    #expect(final.allSatisfy { $0.speakerAssignment?.isTentative == false })
-}
-
-// TS-55-22: A 30-minute live session never retains more than its ten-second PCM window.
-@Test func thirtyMinuteDiarizationRunKeepsAudioBufferBounded() async throws {
-    let backend = FakeDiarizationBackend()
-    let service = LocalDiarizationService(backend: backend)
-    let oneSecond = Array(repeating: Float.zero, count: LocalDiarizationService.sampleRate)
-
-    for second in 0..<(30 * 60) {
-        _ = try await service.ingest(samples: oneSecond, at: TimeInterval(second))
-    }
-
-    #expect(await service.bufferedSampleCount <= 10 * LocalDiarizationService.sampleRate)
-}
-
 // TS-55-23: Preliminary diarization stays hidden until whole-call finalization.
 @Test @MainActor func liveTranscriptRowsRemainOthersUntilFinalization() {
     let visible = [TranscriptSegment(
@@ -428,59 +335,41 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
 }
 
 // TS-55-24: Actor reentrancy never allows concurrent access to a model backend.
-@Test func liveModelInvocationsAreSerialized() async throws {
+@Test func concurrentFinalizationsAreSerialized() async throws {
     let backend = SlowDiarizationBackend()
     let service = LocalDiarizationService(backend: backend)
-    let tenSeconds = Array(repeating: Float.zero, count: 10 * LocalDiarizationService.sampleRate)
-    let twoSeconds = Array(repeating: Float.zero, count: 2 * LocalDiarizationService.sampleRate)
 
-    async let first = service.ingest(samples: tenSeconds, at: 0)
+    async let first = service.finalize(audioURL: URL(fileURLWithPath: "/tmp/first.caf"))
     try await Task.sleep(for: .milliseconds(5))
-    async let second = service.ingest(samples: twoSeconds, at: 10)
+    async let second = service.finalize(audioURL: URL(fileURLWithPath: "/tmp/second.caf"))
     _ = try await (first, second)
 
     #expect(await backend.probe.maximum == 1)
 }
 
-// TS-55-33: Runtime model preparation waits for a live inference already using the backend.
-@Test func modelPreparationWaitsForActiveLiveInference() async throws {
+// TS-55-33: Runtime model preparation waits for a finalization already using the backend.
+@Test func modelPreparationWaitsForActiveFinalization() async throws {
     let backend = SlowDiarizationBackend()
     let service = LocalDiarizationService(backend: backend)
-    let tenSeconds = Array(repeating: Float.zero, count: 10 * LocalDiarizationService.sampleRate)
 
-    async let live = service.ingest(samples: tenSeconds, at: 0)
+    async let final = service.finalize(audioURL: URL(fileURLWithPath: "/tmp/system.caf"))
     try await Task.sleep(for: .milliseconds(5))
     async let preparation: Void = service.prepareModels(allowDownload: false)
-    _ = try await (live, preparation)
+    _ = try await (final, preparation)
 
     #expect(await backend.probe.maximum == 1)
 }
 
-// TS-55-35: Whole-call and live model work never overlap on the backend.
-@Test func offlineFinalizationBlocksLiveInference() async throws {
-    let backend = SlowDiarizationBackend()
-    let service = LocalDiarizationService(backend: backend)
-    let tenSeconds = Array(repeating: Float.zero, count: 10 * LocalDiarizationService.sampleRate)
-
-    async let final = service.finalize(systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf"))
-    try await Task.sleep(for: .milliseconds(5))
-    async let live = service.ingest(samples: tenSeconds, at: 0)
-    _ = try await (final, live)
-
-    #expect(await backend.probe.maximum == 1)
-}
-
-// TS-55-38: Multiple operations queued behind live work reacquire the backend one at a time.
+// TS-55-38: Multiple operations queued behind backend work reacquire it one at a time.
 @Test func queuedBackendWaitersRemainSerialized() async throws {
     let backend = SlowDiarizationBackend()
     let service = LocalDiarizationService(backend: backend)
-    let tenSeconds = Array(repeating: Float.zero, count: 10 * LocalDiarizationService.sampleRate)
 
-    async let live = service.ingest(samples: tenSeconds, at: 0)
+    async let first = service.finalize(audioURL: URL(fileURLWithPath: "/tmp/first.caf"))
     try await Task.sleep(for: .milliseconds(5))
     async let preparation: Void = service.prepareModels(allowDownload: false)
-    async let final = service.finalize(systemAudioURL: URL(fileURLWithPath: "/tmp/system.caf"))
-    _ = try await (live, preparation, final)
+    async let second = service.finalize(audioURL: URL(fileURLWithPath: "/tmp/second.caf"))
+    _ = try await (first, preparation, second)
 
     #expect(await backend.probe.maximum == 1)
 }

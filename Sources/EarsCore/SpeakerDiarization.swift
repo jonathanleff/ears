@@ -117,21 +117,25 @@ public enum SpeakerAttributor {
     public static let qualityThreshold: Float = 0.60
     public static let bridgeGap: TimeInterval = 1
 
+    /// Attributes speakers to the segments captured on `diarizedSource`; every
+    /// other segment passes through untouched. Remote calls diarize the system
+    /// track (`.others`); in-person meetings diarize the microphone (`.me`).
     public static func align(
         _ segments: [TranscriptSegment],
         to ranges: [DiarizationRange],
-        tentative: Bool
+        tentative: Bool,
+        diarizedSource: AudioSource = .others
     ) -> [TranscriptSegment] {
         var aligned = segments.flatMap { segment in
-            guard segment.source == .others else { return [segment] }
-            return alignRemoteSegment(segment, to: ranges, tentative: tentative)
+            guard segment.source == diarizedSource else { return [segment] }
+            return alignSegment(segment, to: ranges, tentative: tentative)
         }
         .sorted { lhs, rhs in
             if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
             return lhs.startOffset < rhs.startOffset
         }
-        bridgeUncoveredSegments(&aligned, tentative: tentative)
-        return coalesceAdjacentAssignments(aligned)
+        bridgeUncoveredSegments(&aligned, tentative: tentative, diarizedSource: diarizedSource)
+        return coalesceAdjacentAssignments(aligned, diarizedSource: diarizedSource)
     }
 
     public static func markAssignmentsLowConfidence(_ segments: [TranscriptSegment]) -> [TranscriptSegment] {
@@ -154,7 +158,7 @@ public enum SpeakerAttributor {
         var weightedQuality: Double = 0
     }
 
-    private static func alignRemoteSegment(
+    private static func alignSegment(
         _ segment: TranscriptSegment,
         to ranges: [DiarizationRange],
         tentative: Bool
@@ -224,14 +228,15 @@ public enum SpeakerAttributor {
 
     private static func bridgeUncoveredSegments(
         _ segments: inout [TranscriptSegment],
-        tentative: Bool
+        tentative: Bool,
+        diarizedSource: AudioSource
     ) {
         guard segments.count >= 3 else { return }
         for index in 1..<(segments.count - 1) {
-            guard segments[index].source == .others,
+            guard segments[index].source == diarizedSource,
                   segments[index].speakerAssignment?.speakerID == nil,
-                  segments[index - 1].source == .others,
-                  segments[index + 1].source == .others,
+                  segments[index - 1].source == diarizedSource,
+                  segments[index + 1].source == diarizedSource,
                   let speakerID = segments[index - 1].speakerAssignment?.speakerID,
                   segments[index + 1].speakerAssignment?.speakerID == speakerID,
                   segments[index].endOffset - segments[index].startOffset <= bridgeGap,
@@ -245,12 +250,15 @@ public enum SpeakerAttributor {
         }
     }
 
-    private static func coalesceAdjacentAssignments(_ segments: [TranscriptSegment]) -> [TranscriptSegment] {
+    private static func coalesceAdjacentAssignments(
+        _ segments: [TranscriptSegment],
+        diarizedSource: AudioSource
+    ) -> [TranscriptSegment] {
         var coalesced: [TranscriptSegment] = []
         for segment in segments {
             guard var previous = coalesced.last,
-                  previous.source == .others,
-                  segment.source == .others,
+                  previous.source == diarizedSource,
+                  segment.source == diarizedSource,
                   let previousAssignment = previous.speakerAssignment,
                   let assignment = segment.speakerAssignment,
                   previousAssignment.speakerID == assignment.speakerID,

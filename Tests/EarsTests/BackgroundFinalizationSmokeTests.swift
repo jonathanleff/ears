@@ -75,7 +75,7 @@ private actor SmokeFinalizationProgress {
     let diarizer = LocalDiarizationService()
     let preparationWarning = await diarizer.prepareModelsWithFallback()
     #expect(preparationWarning == nil)
-    let diarization = await diarizer.finalizeWithFallback(systemAudioURL: firstURL)
+    let diarization = await diarizer.finalizeWithFallback(audioURL: firstURL)
     #expect(diarization.isAuthoritative)
     #expect(!diarization.ranges.isEmpty)
     let report: [String: Any] = [

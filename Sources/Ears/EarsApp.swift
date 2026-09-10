@@ -513,6 +513,25 @@ private struct MainWindow: View {
                     .lineLimit(1)
                     .frame(maxWidth: 190, alignment: .trailing)
             }
+            Picker("Capture mode", selection: $model.captureTopology) {
+                ForEach([CaptureTopology.remoteCall, .inPerson], id: \.self) { topology in
+                    Text(topology.displayName).tag(topology)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 150)
+            .disabled(!model.canStart)
+            .help("Call separates speakers on the system-audio track; In person separates everyone on the microphone")
+            if model.captureTopology == .inPerson {
+                Stepper(
+                    "\(model.inPersonSpeakerCount) speakers",
+                    value: $model.inPersonSpeakerCount,
+                    in: AppModel.speakerCountRange
+                )
+                .disabled(!model.canStart)
+                .help("How many people are in the room; the speaker analysis separates exactly this many voices")
+            }
             Button("Context…") {
                 model.setContextEditorPresented(true)
                 isContextEditorPresented = true
@@ -582,6 +601,14 @@ private struct MainWindow: View {
                                         .padding(.vertical, 2)
                                         .background(.orange.opacity(0.16), in: Capsule())
                                 }
+                                if model.isInPersonSession {
+                                    Text("In person")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.blue.opacity(0.16), in: Capsule())
+                                        .help("Speakers were separated on the microphone track")
+                                }
                                 Divider().frame(height: 20)
                                 Text("Speakers").font(.caption).foregroundStyle(.secondary)
                                 ForEach(speakerIDs, id: \.self) { speakerID in
@@ -642,7 +669,10 @@ private struct MainWindow: View {
                                 Text(TranscriptFormatter.timestamp(segment.startOffset))
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
-                                Text(TranscriptFormatter.displayName(for: segment))
+                                Text(TranscriptFormatter.displayName(
+                                    for: segment,
+                                    diarizedSource: model.currentSession?.captureTopology.diarizedSource ?? .others
+                                ))
                                     .fontWeight(.semibold)
                                     .foregroundStyle(segment.speakerAssignment?.isTentative == true ? .secondary : .primary)
                                     .frame(width: 90, alignment: .leading)
@@ -671,8 +701,9 @@ private struct MainWindow: View {
 
     private var speakerIDs: [String] {
         let named = Set(model.currentSession?.speakerNames.keys ?? Dictionary<String, String>().keys)
+        let diarizedSource = model.currentSession?.captureTopology.diarizedSource ?? .others
         let assigned = Set(model.currentSession?.segments.compactMap {
-            $0.source == .others ? $0.speakerAssignment?.speakerID : nil
+            $0.source == diarizedSource ? $0.speakerAssignment?.speakerID : nil
         } ?? [])
         return Array(named.union(assigned))
             .sorted { lhs, rhs in
@@ -881,6 +912,11 @@ private struct CoachingInspector: View {
             Label("Choose a valid Claude Code executable in Settings.", systemImage: "terminal")
                 .font(.caption)
                 .foregroundStyle(.orange)
+        }
+        if model.isInPersonSession {
+            Label("Coaching is unavailable for in-person meetings.", systemImage: "person.3")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         if model.currentSession?.status == .ready, model.coachingRecord != nil {
             Button("Regenerate Post-Call Analysis…") {
@@ -1872,11 +1908,11 @@ private struct SettingsView: View {
                 Text("~/Library/Application Support/Ears/Sessions/*.diagnostics.json")
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
-                Toggle("Retain system audio for diarization debugging", isOn: $model.diarizationDebugAudioEnabled)
-                Text("Developer setting. Retains the system-audio channel, which may contain sensitive speech from other call participants, until you delete the session. Microphone audio is still deleted. Nothing is uploaded.")
+                Toggle("Retain diarized audio for debugging", isOn: $model.diarizationDebugAudioEnabled)
+                Text("Developer setting. Retains the track that speaker analysis ran on, which may contain sensitive speech: system audio for calls, microphone audio for in-person meetings. Audio stays until you delete the session. Nothing is uploaded.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("~/Library/Application Support/Ears/Sessions/*.diarization.caf\n~/Library/Application Support/Ears/Sessions/*.diarization.json")
+                Text("~/Library/Application Support/Ears/Sessions/*.diarization.caf\n~/Library/Application Support/Ears/Sessions/*.microphone.caf\n~/Library/Application Support/Ears/Sessions/*.diarization.json")
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
             }

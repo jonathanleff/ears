@@ -272,3 +272,94 @@ import Testing
     #expect(aligned.count == 3)
     #expect(aligned[1].speakerAssignment?.isUnknown == true)
 }
+
+// TSK-207: Sessions saved before capture topology existed decode as remote calls, unchanged.
+@Test func legacySessionsDecodeAsRemoteCalls() throws {
+    let data = #"{"id":"00000000-0000-0000-0000-000000000001","startedAt":0,"status":"ready","segments":[{"id":"00000000-0000-0000-0000-000000000002","source":"others","startOffset":0,"endOffset":1,"text":"Legacy","isFinal":true,"speakerAssignment":{"speakerID":"remote-1","confidence":"high"}},{"id":"00000000-0000-0000-0000-000000000003","source":"me","startOffset":2,"endOffset":3,"text":"Mine","isFinal":true}]}"#.data(using: .utf8)!
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+
+    let session = try decoder.decode(TranscriptSession.self, from: data)
+
+    #expect(session.captureTopology == .remoteCall)
+    #expect(session.expectedSpeakerCount == nil)
+    #expect(session.diarizationEnabled)
+    #expect(TranscriptFormatter.format(session) == "[00:00] Speaker 1: Legacy\n[00:02] Me: Mine")
+}
+
+// TSK-207: Topology and speaker count survive a save/load round trip.
+@Test func inPersonSessionRoundTripsTopologyAndSpeakerCount() throws {
+    let session = TranscriptSession(
+        status: .ready,
+        captureTopology: .inPerson,
+        expectedSpeakerCount: 5
+    )
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .secondsSince1970
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+
+    let decoded = try decoder.decode(TranscriptSession.self, from: try encoder.encode(session))
+
+    #expect(decoded.captureTopology == .inPerson)
+    #expect(decoded.expectedSpeakerCount == 5)
+    #expect(TranscriptSession(status: .ready).captureTopology == .remoteCall)
+}
+
+// TSK-207: An in-person session without the explicit flag infers speaker labels from its microphone segments.
+@Test func inPersonDecodeInfersDiarizationEnabledFromMicrophoneSegments() throws {
+    let data = #"{"id":"00000000-0000-0000-0000-000000000001","startedAt":0,"status":"ready","captureTopology":"inPerson","segments":[{"id":"00000000-0000-0000-0000-000000000002","source":"me","startOffset":0,"endOffset":1,"text":"Room","isFinal":true,"speakerAssignment":{"speakerID":"remote-1","confidence":"high"}}]}"#.data(using: .utf8)!
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+
+    let session = try decoder.decode(TranscriptSession.self, from: data)
+
+    #expect(session.diarizationEnabled)
+    #expect(TranscriptFormatter.format(session) == "[00:00] Speaker 1: Room")
+}
+
+// TSK-207: In-person alignment attributes the microphone and leaves the (silent) system track alone.
+@Test func inPersonAlignmentAttributesMicrophoneSegments() {
+    let room = TranscriptSegment(
+        source: .me,
+        startOffset: 0,
+        endOffset: 2,
+        text: "One two",
+        isFinal: true,
+        words: [
+            TranscriptWord(text: "One", startOffset: 0, endOffset: 0.9, probability: 0.9),
+            TranscriptWord(text: " two", startOffset: 1.1, endOffset: 2, probability: 0.9),
+        ]
+    )
+    let strayBlip = TranscriptSegment(source: .others, startOffset: 3, endOffset: 4, text: "Blip", isFinal: true)
+    let ranges = [
+        DiarizationRange(speakerID: "a", startOffset: 0, endOffset: 1, qualityScore: 0.9),
+        DiarizationRange(speakerID: "b", startOffset: 1, endOffset: 4, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([room, strayBlip], to: ranges, tentative: false, diarizedSource: .me)
+
+    #expect(aligned.map(\.source) == [.me, .me, .others])
+    #expect(aligned.map(\.speakerAssignment?.speakerID) == ["a", "b", nil])
+    #expect(aligned.map(\.text) == ["One", "two", "Blip"])
+}
+
+// TSK-207: Bridging and coalescing follow the diarized track rather than assuming the system channel.
+@Test func inPersonBridgeAndCoalesceUseMicrophoneSource() {
+    let segments = [
+        TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: "First", isFinal: true),
+        TranscriptSegment(source: .me, startOffset: 1.2, endOffset: 1.8, text: "gap", isFinal: true),
+        TranscriptSegment(source: .me, startOffset: 2, endOffset: 3, text: "third", isFinal: true),
+    ]
+    let ranges = [
+        DiarizationRange(speakerID: "a", startOffset: 0, endOffset: 1, qualityScore: 0.9),
+        DiarizationRange(speakerID: "a", startOffset: 2, endOffset: 3, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align(segments, to: ranges, tentative: false, diarizedSource: .me)
+
+    #expect(aligned.count == 1)
+    #expect(aligned[0].speakerAssignment?.speakerID == "a")
+    #expect(aligned[0].text == "First gap third")
+    #expect(aligned[0].startOffset == 0 && aligned[0].endOffset == 3)
+}
