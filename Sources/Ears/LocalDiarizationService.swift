@@ -80,12 +80,18 @@ actor LocalDiarizationService {
         return finalRegistry.canonicalize(ranges)
     }
 
+    static let noSpeechWarning =
+        "Whole-call speaker analysis found no speech on the diarized track, so there were no speakers to separate."
+
     func finalizeWithFallback(audioURL: URL, options: DiarizationOptions = DiarizationOptions()) async -> DiarizationFinalization {
         do {
+            let ranges = try await finalize(audioURL: audioURL, options: options)
+            // An empty result is a completed analysis of a silent track, not a
+            // failure: nothing to retain for a re-run, but the user should know.
             return DiarizationFinalization(
-                ranges: try await finalize(audioURL: audioURL, options: options),
+                ranges: ranges,
                 isAuthoritative: true,
-                warning: nil
+                warning: ranges.isEmpty ? Self.noSpeechWarning : nil
             )
         } catch {
             return DiarizationFinalization(
@@ -192,7 +198,13 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         guard let offlineModels else { throw FluidAudioBackendError.modelsNotPrepared }
         let manager = OfflineDiarizerManager(config: Self.offlineConfiguration(for: options))
         manager.initialize(models: offlineModels)
-        return map(try await manager.process(fileURL))
+        do {
+            return map(try await manager.process(fileURL))
+        } catch OfflineDiarizationError.noSpeechDetected {
+            // A silent track (an in-person session whose microphone delivered
+            // nothing, or a call where nobody else spoke) is a valid result.
+            return []
+        }
     }
 
     func resetSession() async {}

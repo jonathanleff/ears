@@ -159,6 +159,7 @@ private func finalize(_ model: AppModel, _ session: TranscriptSession, recovery:
     defer { try? FileManager.default.removeItem(at: root) }
     let store = SessionStore(baseURL: root)
     let backend = RecordingDiarizationBackend()
+    await backend.setResults([DiarizationRange(speakerID: "a", startOffset: 0, endOffset: 2, qualityScore: 0.9)])
     let model = makeModel(store: store, backend: backend, segments: roomSegments())
     let session = TranscriptSession(status: .recording)
     let recovery = try await writeRoomRecovery(session, to: store, systemAudibleSeconds: meetingSeconds)

@@ -167,6 +167,18 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(await backend.processedOptions?.expectedSpeakerCount == 5)
 }
 
+// TSK-207: A silent diarized track is a completed analysis with nothing to separate, not a failure.
+@Test func emptyDiarizationResultIsAuthoritativeWithNoSpeechWarning() async {
+    let backend = FakeDiarizationBackend()
+    let service = LocalDiarizationService(backend: backend)
+
+    let result = await service.finalizeWithFallback(audioURL: URL(fileURLWithPath: "/tmp/microphone.caf"))
+
+    #expect(result.isAuthoritative)
+    #expect(result.ranges.isEmpty)
+    #expect(result.warning == LocalDiarizationService.noSpeechWarning)
+}
+
 // TSK-207: The exact count is the only clustering knob FluidAudio's offline path honors.
 @Test func offlineConfigurationForwardsExpectedSpeakerCountAsNumSpeakers() {
     let constrained = FluidAudioDiarizationBackend.offlineConfiguration(
