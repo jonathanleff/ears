@@ -314,7 +314,7 @@ import Testing
     )
 
     #expect(SessionTitleGenerator.generate(for: session, dateText: "Jan 1, 1970, 12:00 AM") == "Jan 1, 1970, 12:00 AM — Opening words second")
-    #expect(SessionTitleGenerator.generate(for: TranscriptSession(status: .ready), dateText: "Jan 1") == "Session — Jan 1")
+    #expect(SessionTitleGenerator.generate(for: TranscriptSession(status: .ready), dateText: "Jan 1") == "Jan 1 — Session")
 
     let longText = String(repeating: "word ", count: 30)
     let longSession = TranscriptSession(status: .ready, segments: [
