@@ -14,24 +14,38 @@ public enum CaptureTopologyAdvisor {
         }
     }
 
-    public static let callModeMismatchWarning =
-        "Recorded in call mode, but the system audio track was silent. This looks like an in-person meeting; choose In person before recording room meetings so speakers can be separated."
-    public static let inPersonMismatchWarning =
-        "Recorded in in-person mode, but the system audio track carried sound. Remote participants were not separated; choose Call for remote meetings."
+    /// A track needs this much audible time before it counts as carrying a
+    /// conversation; below it, a short test recording never triggers a warning.
+    public static let meaningfulAudibleSeconds: TimeInterval = 20
+    /// A "silent" track may still contain a stray blip or a notification chime.
+    public static let silentTrackMaximumAudibleSeconds: TimeInterval = 5
+    /// In-person: the system track must carry a real share of the room's
+    /// audible time, not a video clip somebody played once.
+    public static let inPersonSystemShareThreshold = 0.2
 
-    /// A warning when the selected topology disagrees with observed track energy.
-    /// This is what catches an in-person meeting recorded in call mode on the
-    /// day, rather than weeks later when the transcript has no speakers.
+    public static let callModeMismatchWarning =
+        "Recorded in call mode, but the system audio track was silent. This looks like an in-person meeting; choose In person before recording room meetings so speakers can be separated. Both audio tracks were kept so the session can be re-analyzed."
+    public static let inPersonMismatchWarning =
+        "Recorded in in-person mode, but the system audio track carried sound. Remote participants were not separated; choose Call for remote meetings. Both audio tracks were kept so the session can be re-analyzed."
+
+    /// A warning when the selected topology disagrees with observed track
+    /// energy, measured as audible seconds per track. This is what catches an
+    /// in-person meeting recorded in call mode on the day, rather than weeks
+    /// later when the transcript has no speakers.
     public static func mismatchWarning(
         topology: CaptureTopology,
-        microphoneHasAudio: Bool,
-        systemHasAudio: Bool
+        microphoneAudibleSeconds: TimeInterval,
+        systemAudibleSeconds: TimeInterval
     ) -> String? {
         switch topology {
         case .remoteCall:
-            return !systemHasAudio && microphoneHasAudio ? callModeMismatchWarning : nil
+            let systemSilent = systemAudibleSeconds <= silentTrackMaximumAudibleSeconds
+            let microphoneCarriesMeeting = microphoneAudibleSeconds >= meaningfulAudibleSeconds
+            return systemSilent && microphoneCarriesMeeting ? callModeMismatchWarning : nil
         case .inPerson:
-            return systemHasAudio ? inPersonMismatchWarning : nil
+            let systemCarriesMeeting = systemAudibleSeconds >= meaningfulAudibleSeconds
+                && systemAudibleSeconds >= microphoneAudibleSeconds * inPersonSystemShareThreshold
+            return systemCarriesMeeting ? inPersonMismatchWarning : nil
         }
     }
 

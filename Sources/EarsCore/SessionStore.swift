@@ -547,6 +547,57 @@ public enum RecoveryAudioInspector {
         hasMeaningfulAudio(at: URL(fileURLWithPath: path))
     }
 
+    /// Seconds of a recovery track whose ~1 s blocks carry signal above the
+    /// activity floor. A notification chime or a stray blip contributes a
+    /// second or two; a conversation contributes most of its length. Missing
+    /// files are silent; unreadable non-empty files count as fully audible.
+    public static func audibleDuration(atPath path: String) -> TimeInterval {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
+        guard let file = try? AVAudioFile(forReading: url) else {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return size > 0 ? .infinity : 0
+        }
+        guard file.length > 0 else { return 0 }
+        let sampleRate = file.processingFormat.sampleRate
+        let capacity: AVAudioFrameCount = 16_384
+        guard sampleRate > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity) else {
+            return Double(file.length) / max(1, sampleRate)
+        }
+        var audible: TimeInterval = 0
+        while file.framePosition < file.length {
+            do {
+                try file.read(into: buffer, frameCount: capacity)
+            } catch {
+                return Double(file.length) / sampleRate
+            }
+            guard buffer.frameLength > 0 else { break }
+            if bufferIsAudible(buffer) {
+                audible += Double(buffer.frameLength) / sampleRate
+            }
+        }
+        return audible
+    }
+
+    private static func bufferIsAudible(_ buffer: AVAudioPCMBuffer) -> Bool {
+        let count = Int(buffer.frameLength)
+        guard count > 0 else { return false }
+        switch buffer.format.commonFormat {
+        case .pcmFormatFloat32:
+            guard let channel = buffer.floatChannelData?[0] else { return true }
+            return AudioActivityDetector.hasAudibleSignal(Array(UnsafeBufferPointer(start: channel, count: count)))
+        case .pcmFormatInt16:
+            guard let channel = buffer.int16ChannelData?[0] else { return true }
+            let scale = 1 / Float(Int16.max)
+            return AudioActivityDetector.hasAudibleSignal(
+                UnsafeBufferPointer(start: channel, count: count).map { Float($0) * scale }
+            )
+        default:
+            return bufferHasMeaningfulAudio(buffer)
+        }
+    }
+
     private static func hasMeaningfulAudio(at url: URL) -> Bool {
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
         guard let file = try? AVAudioFile(forReading: url) else {

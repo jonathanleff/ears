@@ -5,31 +5,54 @@ import Testing
 @Test func callModeWithSilentSystemTrackWarns() {
     let warning = CaptureTopologyAdvisor.mismatchWarning(
         topology: .remoteCall,
-        microphoneHasAudio: true,
-        systemHasAudio: false
+        microphoneAudibleSeconds: 75 * 60,
+        systemAudibleSeconds: 0
+    )
+    // One stray blip on the system track (the 7E215D97 retreat session) is still silence.
+    let strayBlip = CaptureTopologyAdvisor.mismatchWarning(
+        topology: .remoteCall,
+        microphoneAudibleSeconds: 84 * 60,
+        systemAudibleSeconds: 3
     )
 
     #expect(warning == CaptureTopologyAdvisor.callModeMismatchWarning)
     #expect(warning?.contains("system audio track was silent") == true)
+    #expect(strayBlip == CaptureTopologyAdvisor.callModeMismatchWarning)
+}
+
+// TSK-207: A short test recording or an empty call never counts as an in-person meeting.
+@Test func callModeIgnoresShortOrEmptyRecordings() {
+    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .remoteCall, microphoneAudibleSeconds: 10, systemAudibleSeconds: 0) == nil)
+    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .remoteCall, microphoneAudibleSeconds: 0, systemAudibleSeconds: 0) == nil)
 }
 
 // TSK-207: An in-person session whose system track carried sound had remote participants nobody separated.
 @Test func inPersonWithAudibleSystemTrackWarns() {
     let warning = CaptureTopologyAdvisor.mismatchWarning(
         topology: .inPerson,
-        microphoneHasAudio: true,
-        systemHasAudio: true
+        microphoneAudibleSeconds: 30 * 60,
+        systemAudibleSeconds: 25 * 60
+    )
+    let silentRoomMicrophone = CaptureTopologyAdvisor.mismatchWarning(
+        topology: .inPerson,
+        microphoneAudibleSeconds: 0,
+        systemAudibleSeconds: 22
     )
 
     #expect(warning == CaptureTopologyAdvisor.inPersonMismatchWarning)
+    #expect(silentRoomMicrophone == CaptureTopologyAdvisor.inPersonMismatchWarning)
+}
+
+// TSK-207: A notification chime or a short video clip during a room meeting is not a remote participant.
+@Test func inPersonIgnoresBriefSystemSounds() {
+    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .inPerson, microphoneAudibleSeconds: 30 * 60, systemAudibleSeconds: 2) == nil)
+    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .inPerson, microphoneAudibleSeconds: 30 * 60, systemAudibleSeconds: 90) == nil)
 }
 
 @Test func matchedTopologiesProduceNoWarning() {
-    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .remoteCall, microphoneHasAudio: true, systemHasAudio: true) == nil)
-    // An empty call (nothing on either track) is not evidence of an in-person meeting.
-    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .remoteCall, microphoneHasAudio: false, systemHasAudio: false) == nil)
-    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .inPerson, microphoneHasAudio: true, systemHasAudio: false) == nil)
-    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .inPerson, microphoneHasAudio: false, systemHasAudio: false) == nil)
+    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .remoteCall, microphoneAudibleSeconds: 600, systemAudibleSeconds: 500) == nil)
+    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .inPerson, microphoneAudibleSeconds: 600, systemAudibleSeconds: 0) == nil)
+    #expect(CaptureTopologyAdvisor.mismatchWarning(topology: .inPerson, microphoneAudibleSeconds: 0, systemAudibleSeconds: 0) == nil)
 }
 
 @Test func retentionKeepsOnlyTheDiarizedTrackOnWarnings() {

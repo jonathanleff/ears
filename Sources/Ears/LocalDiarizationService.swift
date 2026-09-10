@@ -4,8 +4,10 @@ import Foundation
 
 /// Per-finalization knobs forwarded to the diarizer.
 struct DiarizationOptions: Sendable, Equatable {
-    /// Exact number of speakers on the diarized track. FluidAudio's offline
-    /// clusterer only honors an exact count; `nil` leaves clustering unconstrained.
+    /// Exact number of speakers on the diarized track. In measurement, FluidAudio's
+    /// offline clusterer did not reliably respect min/max bounds and collapsed a
+    /// room into one cluster unconstrained; only an exact count separated the
+    /// speakers. `nil` leaves clustering unconstrained.
     var expectedSpeakerCount: Int? = nil
 }
 
@@ -170,11 +172,12 @@ final class FluidAudioDiarizationBackend: SpeakerDiarizationBackend, @unchecked 
         guard allowDownload || Self.hasInstalledModels(in: modelRoot) else {
             throw FluidAudioBackendError.modelsNotInstalled
         }
-        // The embedding/segmentation assets are shared with the Sortformer beta
-        // and checked by `hasInstalledModels`; keep them managed here.
-        _ = try await DiarizerModels.downloadIfNeeded(to: modelDirectory)
         switch Self.offlineLoadingStrategy(allowDownload: allowDownload) {
         case .repairFromNetwork:
+            // The embedding/segmentation assets are shared with the Sortformer
+            // beta and checked by `hasInstalledModels`; setup keeps them current.
+            // Runtime preparation never loads them: only the offline set is used.
+            _ = try await DiarizerModels.downloadIfNeeded(to: modelDirectory)
             try await OfflineDiarizerManager().prepareModels(directory: modelDirectory)
         case .preserveLocalAssets:
             // OfflineDiarizerManager.prepareModels deletes the local repo when

@@ -1040,7 +1040,7 @@ final class AppModel: ObservableObject {
                 let retention = CaptureTopologyAdvisor.retention(
                     diarizedSource: diarizedSource,
                     hasTranscriptionWarning: finalization.warning != nil,
-                    hasDiarizationFailure: diarization.warning != nil && diarizationReady,
+                    hasDiarizationFailure: !diarization.isAuthoritative && diarizationReady,
                     retainDebugAudio: retainDebugAudio,
                     microphoneCaptureComplete: recovery?.isMicrophoneCaptureComplete != false,
                     hasMismatch: mismatchWarning != nil
@@ -1633,10 +1633,18 @@ final class AppModel: ObservableObject {
                         session: existing,
                         editedText: existing.userEdits ?? TranscriptFormatter.format(existing)
                     )
+                    let retention = CaptureTopologyAdvisor.retention(
+                        diarizedSource: existing.captureTopology.diarizedSource,
+                        hasTranscriptionWarning: false,
+                        hasDiarizationFailure: false,
+                        retainDebugAudio: diarizationDebugAudioEnabled,
+                        microphoneCaptureComplete: record.isMicrophoneCaptureComplete,
+                        hasMismatch: false
+                    )
                     try await store.completeRecovery(
                         for: record.session.id,
-                        retainingSystemAudio: diarizationDebugAudioEnabled,
-                        preserveMicrophoneAudio: !record.isMicrophoneCaptureComplete
+                        retainingSystemAudio: retention.retainSystemAudio,
+                        preserveMicrophoneAudio: retention.preserveMicrophoneAudio
                     )
                     try await refreshLibrary()
                     state = .ready
@@ -1723,7 +1731,7 @@ final class AppModel: ObservableObject {
                 let retention = CaptureTopologyAdvisor.retention(
                     diarizedSource: diarizedSource,
                     hasTranscriptionWarning: false,
-                    hasDiarizationFailure: diarization.warning != nil && diarizationModelsReadyForSession,
+                    hasDiarizationFailure: !diarization.isAuthoritative && diarizationModelsReadyForSession,
                     retainDebugAudio: diarizationDebugAudioEnabled,
                     microphoneCaptureComplete: record.isMicrophoneCaptureComplete,
                     hasMismatch: mismatchWarning != nil
@@ -1896,16 +1904,16 @@ final class AppModel: ObservableObject {
         systemURL: URL?
     ) async -> String? {
         guard let microphoneURL, let systemURL else { return nil }
-        let activity = await Task.detached(priority: .utility) {
+        let audible = await Task.detached(priority: .utility) {
             (
-                microphone: RecoveryAudioInspector.hasMeaningfulAudio(atPath: microphoneURL.path),
-                system: RecoveryAudioInspector.hasMeaningfulAudio(atPath: systemURL.path)
+                microphone: RecoveryAudioInspector.audibleDuration(atPath: microphoneURL.path),
+                system: RecoveryAudioInspector.audibleDuration(atPath: systemURL.path)
             )
         }.value
         return CaptureTopologyAdvisor.mismatchWarning(
             topology: topology,
-            microphoneHasAudio: activity.microphone,
-            systemHasAudio: activity.system
+            microphoneAudibleSeconds: audible.microphone,
+            systemAudibleSeconds: audible.system
         )
     }
 

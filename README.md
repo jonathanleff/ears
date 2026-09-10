@@ -84,7 +84,7 @@ Settings can enable an opt-in diagnostic report for each session. Reports are st
 
 The separate **Retain diarized audio for debugging** developer setting is off by default. When enabled, successful finalization moves the track that speaker analysis ran on into `Sessions/`: the system-audio channel to `<session-id>.diarization.caf` for calls, or the microphone channel to `<session-id>.microphone.caf` for in-person sessions. It also writes the model's timestamped ranges, quality scores, cluster summary, authoritative/fallback state, and warning to `<session-id>.diarization.json`. The retained track can contain sensitive speech; it remains local until the saved session is deleted, which removes every retained artifact.
 
-A retained microphone track can be re-clustered with the developer tool `swift run DiarizeBackfill --num-speakers N <session-uuid>`, which writes the result beside the current directory and applies it to the library with `--apply`. Use it for in-person meetings recorded in Call mode before the mode existed, or to try a different speaker count.
+A retained microphone track can be re-clustered with the developer tool `swift run DiarizeBackfill --num-speakers N <session-uuid>`, which writes the result to the current directory (or `--output DIR`) and applies it to the library with `--apply`. Applying regenerates the transcript text and the `Speaker N` names from the new clusters, so any hand edits and speaker renames on that session are replaced. Use it for in-person meetings recorded in Call mode before the mode existed, or to try a different speaker count.
 
 ### Experimental Sortformer hybrid
 

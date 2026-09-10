@@ -49,12 +49,23 @@ private func writeAudio(samples: [Float], to url: URL) throws {
     try file.write(from: buffer)
 }
 
+private let meetingSeconds = 30
+private func audible(seconds: Int) -> [Float] { Array(repeating: 0.25, count: seconds * 16_000) }
+private func silence(seconds: Int) -> [Float] { Array(repeating: 0, count: seconds * 16_000) }
+
 /// Writes a recovery record whose microphone track is audible and whose system
 /// track is digital silence: what every in-person meeting looks like on disk.
-private func writeRoomRecovery(_ session: TranscriptSession, to store: SessionStore) async throws -> RecoveryRecord {
+private func writeRoomRecovery(
+    _ session: TranscriptSession,
+    to store: SessionStore,
+    systemAudibleSeconds: Int = 0
+) async throws -> RecoveryRecord {
     let urls = try await store.audioURLs(for: session.id)
-    try writeAudio(samples: Array(repeating: 0.25, count: 16_000), to: urls.microphone)
-    try writeAudio(samples: Array(repeating: 0, count: 16_000), to: urls.system)
+    try writeAudio(samples: audible(seconds: meetingSeconds), to: urls.microphone)
+    try writeAudio(
+        samples: audible(seconds: systemAudibleSeconds) + silence(seconds: meetingSeconds - systemAudibleSeconds),
+        to: urls.system
+    )
     let record = RecoveryRecord(
         session: session,
         microphoneAudioPath: urls.microphone.path,
@@ -150,14 +161,7 @@ private func finalize(_ model: AppModel, _ session: TranscriptSession, recovery:
     let backend = RecordingDiarizationBackend()
     let model = makeModel(store: store, backend: backend, segments: roomSegments())
     let session = TranscriptSession(status: .recording)
-    let urls = try await store.audioURLs(for: session.id)
-    try writeAudio(samples: Array(repeating: 0.25, count: 16_000), to: urls.microphone)
-    try writeAudio(samples: Array(repeating: 0.25, count: 16_000), to: urls.system)
-    let recovery = RecoveryRecord(
-        session: session, microphoneAudioPath: urls.microphone.path, systemAudioPath: urls.system.path,
-        audioActivityState: .meaningful
-    )
-    try await store.writeRecovery(recovery)
+    let recovery = try await writeRoomRecovery(session, to: store, systemAudibleSeconds: meetingSeconds)
 
     try await finalize(model, session, recovery: recovery)
 
@@ -197,18 +201,32 @@ private func finalize(_ model: AppModel, _ session: TranscriptSession, recovery:
     let backend = RecordingDiarizationBackend()
     let model = makeModel(store: store, backend: backend, segments: roomSegments())
     let session = TranscriptSession(status: .recording, captureTopology: .inPerson, expectedSpeakerCount: 2)
-    let urls = try await store.audioURLs(for: session.id)
-    try writeAudio(samples: Array(repeating: 0.25, count: 16_000), to: urls.microphone)
-    try writeAudio(samples: Array(repeating: 0.25, count: 16_000), to: urls.system)
-    let recovery = RecoveryRecord(
-        session: session, microphoneAudioPath: urls.microphone.path, systemAudioPath: urls.system.path,
-        audioActivityState: .meaningful
-    )
-    try await store.writeRecovery(recovery)
+    let recovery = try await writeRoomRecovery(session, to: store, systemAudibleSeconds: meetingSeconds)
 
     try await finalize(model, session, recovery: recovery)
 
     #expect(model.finalizationWarnings[session.id]?.contains(CaptureTopologyAdvisor.inPersonMismatchWarning) == true)
+}
+
+// TSK-207: A two-second chime on the system track during a room meeting is not a mismatch and retains nothing.
+@MainActor
+@Test func inPersonIgnoresBriefSystemSoundsAndRetainsNothing() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let backend = RecordingDiarizationBackend()
+    await backend.setResults([DiarizationRange(speakerID: "a", startOffset: 0, endOffset: 2, qualityScore: 0.9)])
+    let model = makeModel(store: store, backend: backend, segments: roomSegments())
+    let session = TranscriptSession(status: .recording, captureTopology: .inPerson, expectedSpeakerCount: 2)
+    let recovery = try await writeRoomRecovery(session, to: store, systemAudibleSeconds: 2)
+
+    try await finalize(model, session, recovery: recovery)
+
+    #expect(model.finalizationWarnings[session.id] == nil)
+    let retainedMicrophone = await store.retainedMicrophoneAudioURL(for: session.id)
+    let retainedSystem = await store.retainedSystemAudioURL(for: session.id)
+    #expect(!FileManager.default.fileExists(atPath: retainedMicrophone.path))
+    #expect(!FileManager.default.fileExists(atPath: retainedSystem.path))
 }
 
 // TSK-207: Coaching hard-codes the microphone as "Me", so it stays off for rooms rather than being wrong.
@@ -242,7 +260,7 @@ private func finalize(_ model: AppModel, _ session: TranscriptSession, recovery:
 }
 
 @MainActor
-@Test func inPersonStartUsesTheSelectedTopologyAndSpeakerCount() {
+@Test func diarizedAudioURLFollowsTopologyAndSpeakerCountIsClampedOnAssignment() {
     let model = AppModel(
         automaticallyBootstrap: false,
         coachingProviderFactory: { _ in InPersonNoOpCoachingProvider() }
