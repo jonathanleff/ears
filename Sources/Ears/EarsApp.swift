@@ -530,7 +530,7 @@ private struct MainWindow: View {
                     in: AppModel.speakerCountRange
                 )
                 .disabled(!model.canStart)
-                .help("How many people are in the room; the speaker analysis separates exactly this many voices")
+                .help("How many people are in the room; Sortformer separates at most this many voices, Standard VBx exactly this many")
             }
             Button("Context…") {
                 model.setContextEditorPresented(true)
@@ -594,12 +594,13 @@ private struct MainWindow: View {
                                 ))
                                 .toggleStyle(.switch)
                                 .disabled(!model.canToggleDiarization)
-                                if model.currentSession?.diarizationEngine == .experimentalSortformerHybrid {
-                                    Text("Beta")
+                                if let engine = model.currentSession?.diarizationEngine {
+                                    Text(engine.displayName)
                                         .font(.caption2.weight(.semibold))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
-                                        .background(.orange.opacity(0.16), in: Capsule())
+                                        .background(.secondary.opacity(0.16), in: Capsule())
+                                        .help("Speaker analysis engine that produced these labels")
                                 }
                                 if model.isInPersonSession {
                                     Text("In person")
@@ -1805,7 +1806,7 @@ private struct SettingsView: View {
         Form {
             Section("Local model") {
                 Text(LocalTranscriptionService.modelName).font(.body.monospaced())
-                Text("FluidAudio speaker diarization 0.15.5 (approximately 129 MB)")
+                Text("FluidAudio speaker diarization 0.15.5 (approximately 129 MB) and NVIDIA Sortformer high-context speaker model (approximately 252 MB)")
                     .font(.caption)
                 if let progress = model.modelProgress {
                     ProgressView(value: progress) { Text("Downloading…") }
@@ -1813,6 +1814,18 @@ private struct SettingsView: View {
                     Button("Download and Verify Model") { model.downloadModel() }
                 }
                 Text("Once installed, transcription and speaker analysis run offline. Audio is never uploaded.")
+                    .foregroundStyle(.secondary)
+                Picker("Speaker analysis engine", selection: $model.preferredDiarizationEngine) {
+                    ForEach(DiarizationEngine.allCases, id: \.self) { engine in
+                        Text(engine.displayName).tag(engine)
+                    }
+                }
+                .disabled(model.modelProgress != nil)
+                Text("Sortformer hybrid (default) uses Sortformer speech boundaries with WeSpeaker clustering and treats the in-person speaker count as an upper limit. Standard VBx is FluidAudio's offline clusterer and separates exactly that count. If Sortformer is unavailable, fails, or finds no speech, Ears uses Standard VBx automatically. The choice applies to the next recording.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("Speaker labels can be shown or hidden for each finished transcript without rerunning inference. Transcript body edits are preserved.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Section("Claude coaching") {
@@ -1844,28 +1857,6 @@ private struct SettingsView: View {
                 Button("Request Required Permissions") { model.requestPermissions() }
                 Text("System Audio Recording permission is checked by macOS when capture starts.")
                     .font(.caption).foregroundStyle(.secondary)
-            }
-            Section("Experimental speaker diarization") {
-                Toggle("Use Sortformer hybrid for future recordings", isOn: $model.experimentalSortformerEnabled)
-                    .disabled(!model.experimentalSortformerModelInstalled || !model.canManageExperimentalDiarization)
-                if model.experimentalSortformerModelProgress != nil {
-                    ProgressView("Downloading and compiling beta model…")
-                } else {
-                    Button(
-                        model.experimentalSortformerModelInstalled
-                            ? "Verify or Reinstall Beta Model"
-                            : "Install Beta Model"
-                    ) {
-                        model.downloadExperimentalSortformerModel()
-                    }
-                    .disabled(!model.canManageExperimentalDiarization)
-                }
-                Text("Optional approximately 252 MB high-context Sortformer model. It supplies speech boundaries, while the installed WeSpeaker model clusters identities beyond Sortformer's four slots. Processing remains offline and may add finalization time.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("Speaker labels can be shown or hidden for each finished transcript without rerunning inference. Transcript body edits are preserved.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             Section("Synced transcript folder") {
                 if let path = model.transcriptSyncFolderPath {

@@ -18,15 +18,32 @@ enum CallContextMutationError: LocalizedError {
     }
 }
 
+/// Factories for the two speaker-analysis engines, so tests can substitute either one.
+struct DiarizationBackendFactories: Sendable {
+    var vbx: @Sendable () -> any SpeakerDiarizationBackend
+    var sortformer: @Sendable () -> any SpeakerDiarizationBackend
+}
+
+/// Which engine produced a session's speaker labels, and whether Sortformer had to
+/// hand off to the standard engine.
+struct DiarizationOutcome {
+    var finalization: DiarizationFinalization
+    var engine: DiarizationEngine
+    /// Sortformer was prepared for the session but failed, so VBx ran instead. The
+    /// diarized track is kept in that case so the session can be re-run later.
+    var sortformerFellBack: Bool
+}
+
 /// Mutable inference state belongs to one recording until its finalization has finished.
 private final class RecordingResources {
     let transcriber: LocalTranscriptionService
-    let diarizer: LocalDiarizationService
-    let experimentalDiarizer = LocalDiarizationService(backend: ExperimentalSortformerDiarizationBackend())
+    let vbxDiarizer: LocalDiarizationService
+    let sortformerDiarizer: LocalDiarizationService
 
-    init(modelRoot: URL, makeDiarizationBackend: @Sendable () -> any SpeakerDiarizationBackend) {
+    init(modelRoot: URL, backends: DiarizationBackendFactories) {
         transcriber = LocalTranscriptionService(modelDirectory: modelRoot)
-        diarizer = LocalDiarizationService(backend: makeDiarizationBackend())
+        vbxDiarizer = LocalDiarizationService(backend: backends.vbx())
+        sortformerDiarizer = LocalDiarizationService(backend: backends.sortformer())
     }
 }
 
@@ -67,9 +84,13 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(diarizationDebugAudioEnabled, forKey: "EarsDiarizationDebugAudioEnabled")
         }
     }
-    @Published var experimentalSortformerEnabled = UserDefaults.standard.bool(forKey: "EarsExperimentalSortformerEnabled") {
+    /// Speaker-analysis engine for the next recording; each session keeps the engine it
+    /// was prepared with. Standard VBx always remains the automatic fallback.
+    @Published var preferredDiarizationEngine = DiarizationEngine(
+        rawValue: UserDefaults.standard.string(forKey: "EarsPreferredDiarizationEngine") ?? ""
+    ) ?? .defaultPreference {
         didSet {
-            UserDefaults.standard.set(experimentalSortformerEnabled, forKey: "EarsExperimentalSortformerEnabled")
+            UserDefaults.standard.set(preferredDiarizationEngine.rawValue, forKey: "EarsPreferredDiarizationEngine")
         }
     }
     /// Applies to the next recording; each session keeps the topology it started with.
@@ -92,8 +113,7 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(clamped, forKey: "EarsInPersonSpeakerCount")
         }
     }
-    @Published private(set) var experimentalSortformerModelInstalled = false
-    @Published private(set) var experimentalSortformerModelProgress: Double?
+    @Published private(set) var sortformerModelInstalled = false
     @Published private(set) var recoveryOperations = RecoveryOperationRegistry()
     @Published private(set) var isRenamingSpeaker = false
     @Published private(set) var isUpdatingDiarization = false
@@ -127,8 +147,8 @@ final class AppModel: ObservableObject {
     private let postProcessor: any TranscriptPostProcessor = NoOpTranscriptPostProcessor()
     private var recordingResources: RecordingResources
     private var transcriber: LocalTranscriptionService { recordingResources.transcriber }
-    private var diarizer: LocalDiarizationService { recordingResources.diarizer }
-    private var experimentalDiarizer: LocalDiarizationService { recordingResources.experimentalDiarizer }
+    private var vbxDiarizer: LocalDiarizationService { recordingResources.vbxDiarizer }
+    private var sortformerDiarizer: LocalDiarizationService { recordingResources.sortformerDiarizer }
     private let finalizeTranscript: @MainActor (LocalTranscriptionService, URL?, URL?) async throws -> TranscriptionFinalization
     private var captureSessionID: UUID?
     private var recordingResourceGeneration = 0
@@ -159,9 +179,10 @@ final class AppModel: ObservableObject {
     private var activeRecovery: RecoveryRecord?
     private var captureDiagnosticEvents: [AudioCaptureDiagnosticEvent] = []
     private var pendingCaptureFailure: String?
-    private var experimentalDiarizationReadyForSession = false
+    /// The engine actually prepared for the running or recovering session.
+    private var sessionDiarizationEngine: DiarizationEngine = .fluidAudioVBx
     private var diarizationModelsReadyForSession = false
-    private let makeDiarizationBackend: @Sendable () -> any SpeakerDiarizationBackend
+    private let diarizationBackends: DiarizationBackendFactories
     private let transcriptExporter: any TranscriptExporting = DefaultTranscriptExporter()
     private let transcriptFolderSync = TranscriptFolderSync()
     private let sessionSearcher: any SessionSearching = LocalSessionSearcher()
@@ -188,7 +209,6 @@ final class AppModel: ObservableObject {
             && !isFlushingEdits
             && recoveringSessionID == nil
             && modelProgress == nil
-            && experimentalSortformerModelProgress == nil
             && !isContextMutationInProgress
             && !isContextEditorPresented
             && !isClearingCoaching
@@ -229,13 +249,6 @@ final class AppModel: ObservableObject {
     }
     var canRenameSpeakers: Bool {
         state == .ready && !isRenamingSpeaker && !isUpdatingDiarization
-    }
-    var canManageExperimentalDiarization: Bool {
-        state != .recording
-            && state != .preparing
-            && state != .finalizing
-            && finalizingSessions.isEmpty
-            && experimentalSortformerModelProgress == nil
     }
     var recoveringSessionID: UUID? { recoveryOperations.recoveringSessionID }
     var nextCallContextSummary: String {
@@ -334,18 +347,38 @@ final class AppModel: ObservableObject {
         isReady && hasText && !isRenamingSpeaker
     }
 
-    nonisolated static func shouldUseExperimentalDiarization(
-        isEnabled: Bool,
-        modelsInstalled: Bool
-    ) -> Bool {
-        isEnabled && modelsInstalled
+    /// Sortformer runs only when it is the preference and its models loaded for the
+    /// session; every other combination uses Standard VBx.
+    nonisolated static func sessionDiarizationEngine(
+        preference: DiarizationEngine,
+        sortformerPrepared: Bool
+    ) -> DiarizationEngine {
+        preference == .sortformerHybrid && sortformerPrepared ? .sortformerHybrid : .fluidAudioVBx
     }
 
-    nonisolated static func experimentalDiarizationResultIsUsable(
+    nonisolated static func sortformerResultIsUsable(
         isAuthoritative: Bool,
         hasRanges: Bool
     ) -> Bool {
         isAuthoritative && hasRanges
+    }
+
+    enum ModelInstallState: Equatable {
+        case ready
+        case missingAll
+        /// Whisper and VBx assets from an earlier setup are present, but the Sortformer
+        /// model that speaker analysis now needs is not.
+        case missingSortformer
+    }
+
+    nonisolated static func modelInstallState(
+        whisperFolderExists: Bool,
+        diarizationInstalledFlag: Bool,
+        vbxInstalled: Bool,
+        sortformerInstalled: Bool
+    ) -> ModelInstallState {
+        guard whisperFolderExists, diarizationInstalledFlag, vbxInstalled else { return .missingAll }
+        return sortformerInstalled ? .ready : .missingSortformer
     }
 
     nonisolated static let speakerCountRange = 2...12
@@ -355,8 +388,8 @@ final class AppModel: ObservableObject {
         min(speakerCountRange.upperBound, max(speakerCountRange.lowerBound, count))
     }
 
-    /// The exact speaker count reaches FluidAudio only for in-person sessions;
-    /// remote calls keep unconstrained clustering.
+    /// The speaker count reaches the engine only for in-person sessions; remote calls
+    /// keep unconstrained clustering. Sortformer treats it as an upper bound, VBx as exact.
     nonisolated static func diarizationOptions(for session: TranscriptSession) -> DiarizationOptions {
         DiarizationOptions(
             expectedSpeakerCount: session.captureTopology == .inPerson ? session.expectedSpeakerCount : nil
@@ -450,7 +483,8 @@ final class AppModel: ObservableObject {
         persistTranscriptEdits: (@Sendable (UUID, String) async throws -> TranscriptSession)? = nil,
         coachingProviderFactory: ((URL) -> any CoachingProviding)? = nil,
         finalizeTranscript: (@MainActor (LocalTranscriptionService, URL?, URL?) async throws -> TranscriptionFinalization)? = nil,
-        diarizationBackend: (@Sendable () -> any SpeakerDiarizationBackend)? = nil
+        diarizationBackend: (@Sendable () -> any SpeakerDiarizationBackend)? = nil,
+        sortformerDiarizationBackend: (@Sendable () -> any SpeakerDiarizationBackend)? = nil
     ) {
         store = sessionStore
         self.persistTranscriptEdits = persistTranscriptEdits ?? { id, text in
@@ -473,9 +507,14 @@ final class AppModel: ObservableObject {
         }
         modelRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Ears/Models", isDirectory: true)
-        let makeDiarizationBackend = diarizationBackend ?? { FluidAudioDiarizationBackend() }
-        self.makeDiarizationBackend = makeDiarizationBackend
-        recordingResources = RecordingResources(modelRoot: modelRoot, makeDiarizationBackend: makeDiarizationBackend)
+        let backends = DiarizationBackendFactories(
+            vbx: diarizationBackend ?? { FluidAudioDiarizationBackend() },
+            sortformer: sortformerDiarizationBackend ?? { ExperimentalSortformerDiarizationBackend() }
+        )
+        diarizationBackends = backends
+        recordingResources = RecordingResources(modelRoot: modelRoot, backends: backends)
+        // The beta opt-in is gone; Sortformer is the default and VBx is a Settings choice.
+        UserDefaults.standard.removeObject(forKey: "EarsExperimentalSortformerEnabled")
         self.finalizeTranscript = finalizeTranscript ?? { transcriber, microphoneURL, systemURL in
             try await transcriber.finalize(microphoneAudioURL: microphoneURL, systemAudioURL: systemURL)
         }
@@ -526,16 +565,26 @@ final class AppModel: ObservableObject {
         do {
             try await refreshLibrary()
             let contextWarning = await loadContextTemplatesForBootstrap()
-            experimentalSortformerModelInstalled = ExperimentalSortformerDiarizationBackend.hasInstalledModels(
+            sortformerModelInstalled = ExperimentalSortformerDiarizationBackend.hasInstalledModels(
                 in: modelRoot.appendingPathComponent("SortformerAB", isDirectory: true)
             )
-            if let path = UserDefaults.standard.string(forKey: "EarsModelFolder"),
-               FileManager.default.fileExists(atPath: path),
-               UserDefaults.standard.bool(forKey: "EarsDiarizationModelInstalled"),
-               LocalDiarizationService.modelsAreInstalled(in: modelRoot) {
-                modelFolder = URL(fileURLWithPath: path)
+            let modelPath = UserDefaults.standard.string(forKey: "EarsModelFolder")
+            let installState = Self.modelInstallState(
+                whisperFolderExists: modelPath.map { FileManager.default.fileExists(atPath: $0) } ?? false,
+                diarizationInstalledFlag: UserDefaults.standard.bool(forKey: "EarsDiarizationModelInstalled"),
+                vbxInstalled: LocalDiarizationService.modelsAreInstalled(in: modelRoot),
+                sortformerInstalled: sortformerModelInstalled
+            )
+            switch installState {
+            case .ready:
+                modelFolder = modelPath.map { URL(fileURLWithPath: $0) }
                 statusMessage = contextWarning ?? "Local model installed"
-            } else {
+            case .missingSortformer:
+                state = .modelUnavailable(
+                    "Speaker analysis now includes the Sortformer model. Choose Download and Verify Model in Settings to install it (approximately 252 MB)."
+                )
+                if let contextWarning { statusMessage = contextWarning }
+            case .missingAll:
                 state = .modelUnavailable("Download and verify the local model to begin.")
                 if let contextWarning { statusMessage = contextWarning }
             }
@@ -557,8 +606,12 @@ final class AppModel: ObservableObject {
                 try await transcriber.load(modelFolder: folder)
                 await transcriber.reset()
                 statusMessage = "Installing local speaker model…"
-                try await diarizer.prepareModels(allowDownload: true)
-                await diarizer.reset()
+                try await vbxDiarizer.prepareModels(allowDownload: true)
+                await vbxDiarizer.reset()
+                statusMessage = "Installing Sortformer speaker model…"
+                try await sortformerDiarizer.prepareModels(allowDownload: true)
+                await sortformerDiarizer.reset()
+                sortformerModelInstalled = true
                 modelFolder = folder
                 UserDefaults.standard.set(folder.path, forKey: "EarsModelFolder")
                 UserDefaults.standard.set(true, forKey: "EarsDiarizationModelInstalled")
@@ -573,24 +626,28 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func downloadExperimentalSortformerModel() {
-        guard canManageExperimentalDiarization else { return }
-        recordingResourceGeneration &+= 1
-        experimentalSortformerModelProgress = 0
-        statusMessage = "Downloading optional Sortformer beta model…"
-        Task {
-            do {
-                try await experimentalDiarizer.prepareModels(allowDownload: true)
-                await experimentalDiarizer.reset()
-                experimentalSortformerModelInstalled = true
-                experimentalSortformerModelProgress = nil
-                statusMessage = "Sortformer beta model installed"
-            } catch {
-                experimentalSortformerModelProgress = nil
-                experimentalSortformerEnabled = false
-                statusMessage = "Sortformer beta model download failed: \(error.localizedDescription)"
+    /// Prepares the engine chosen in Settings for the session that is starting or
+    /// recovering. Standard VBx is always prepared as the fallback. Returns a warning
+    /// when the preferred engine is unavailable, or when the engine that will run has
+    /// no models.
+    func prepareDiarizersForSession() async -> String? {
+        await vbxDiarizer.reset()
+        let vbxWarning = await vbxDiarizer.prepareModelsWithFallback()
+        var sortformerPrepared = false
+        var sortformerWarning: String?
+        if preferredDiarizationEngine == .sortformerHybrid {
+            await sortformerDiarizer.reset()
+            sortformerPrepared = await sortformerDiarizer.prepareModelsWithFallback() == nil
+            if !sortformerPrepared {
+                sortformerWarning = "Sortformer speaker analysis is unavailable; standard VBx analysis will be used."
             }
         }
+        sessionDiarizationEngine = Self.sessionDiarizationEngine(
+            preference: preferredDiarizationEngine,
+            sortformerPrepared: sortformerPrepared
+        )
+        diarizationModelsReadyForSession = vbxWarning == nil || sortformerPrepared
+        return sortformerWarning ?? (sessionDiarizationEngine == .fluidAudioVBx ? vbxWarning : nil)
     }
 
     func requestPermissions() {
@@ -837,22 +894,7 @@ final class AppModel: ObservableObject {
                 try await transcriber.load(modelFolder: modelFolder)
                 await transcriber.reset(context: appliedContext?.context)
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
-                await diarizer.reset()
-                let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
-                diarizationModelsReadyForSession = diarizationPreparationWarning == nil
-                experimentalDiarizationReadyForSession = false
-                var experimentalPreparationWarning: String?
-                if topology == .remoteCall, Self.shouldUseExperimentalDiarization(
-                    isEnabled: experimentalSortformerEnabled,
-                    modelsInstalled: experimentalSortformerModelInstalled
-                ) {
-                    await experimentalDiarizer.reset()
-                    let preparationFailure = await experimentalDiarizer.prepareModelsWithFallback()
-                    experimentalDiarizationReadyForSession = preparationFailure == nil
-                    if preparationFailure != nil {
-                        experimentalPreparationWarning = "Sortformer beta unavailable; standard speaker analysis will be used."
-                    }
-                }
+                let diarizationPreparationWarning = await prepareDiarizersForSession()
                 let urls = try await store.audioURLs(for: session.id)
                 audioURLs = urls
                 let recovery = RecoveryRecord(
@@ -878,9 +920,7 @@ final class AppModel: ObservableObject {
                 }
                 state = .recording
                 completeCallContextStart(contextReservation, succeeded: true)
-                statusMessage = experimentalPreparationWarning
-                    ?? diarizationPreparationWarning
-                    ?? "Recording system audio and microphone"
+                statusMessage = diarizationPreparationWarning ?? "Recording system audio and microphone"
                 startTimer()
             } catch {
                 let startError = error
@@ -949,14 +989,14 @@ final class AppModel: ObservableObject {
         let captureEvents = captureDiagnosticEvents
         let diagnosticsEnabled = diagnosticsEnabled
         let retainDebugAudio = diarizationDebugAudioEnabled
-        let useExperimental = experimentalDiarizationReadyForSession
+        let engine = sessionDiarizationEngine
         let diarizationReady = diarizationModelsReadyForSession
         if let coordinator = coachingCoordinator {
             coordinator.prepareForFinalization()
             retainedCoachingCoordinators[stoppedSession.id] = coordinator
             retainedCoachingSessions[stoppedSession.id] = stoppedSession
         }
-        let nextResources = RecordingResources(modelRoot: modelRoot, makeDiarizationBackend: makeDiarizationBackend)
+        let nextResources = RecordingResources(modelRoot: modelRoot, backends: diarizationBackends)
         recordingResources = nextResources
         finalizingSessions.append(stoppedSession)
         backgroundFinalizationErrors[stoppedSession.id] = nil
@@ -974,11 +1014,11 @@ final class AppModel: ObservableObject {
                     ),
                     options: Self.diarizationOptions(for: stoppedSession),
                     diarizedSource: diarizedSource,
-                    diarizer: resources.diarizer,
-                    experimentalDiarizer: resources.experimentalDiarizer,
-                    useExperimental: useExperimental
+                    engine: engine,
+                    vbxDiarizer: resources.vbxDiarizer,
+                    sortformerDiarizer: resources.sortformerDiarizer
                 )
-                let diarization = diarizationResult.0
+                let diarization = diarizationResult.finalization
                 var segments = SpeakerAttributor.align(
                     transcribedSegments,
                     to: diarization.ranges,
@@ -991,7 +1031,7 @@ final class AppModel: ObservableObject {
                 var session = stoppedSession
                 session.status = .ready
                 session.segments = segments
-                session.diarizationEngine = diarizationResult.1
+                session.diarizationEngine = diarizationResult.engine
                 populateDefaultSpeakerNames(in: &session)
                 let formatted = TranscriptFormatter.format(session)
                 let processed = try await postProcessor.process(formatted)
@@ -1040,7 +1080,8 @@ final class AppModel: ObservableObject {
                 let retention = CaptureTopologyAdvisor.retention(
                     diarizedSource: diarizedSource,
                     hasTranscriptionWarning: finalization.warning != nil,
-                    hasDiarizationFailure: !diarization.isAuthoritative && diarizationReady,
+                    hasDiarizationFailure: (!diarization.isAuthoritative && diarizationReady)
+                        || diarizationResult.sortformerFellBack,
                     retainDebugAudio: retainDebugAudio,
                     microphoneCaptureComplete: recovery?.isMicrophoneCaptureComplete != false,
                     hasMismatch: mismatchWarning != nil
@@ -1658,22 +1699,7 @@ final class AppModel: ObservableObject {
                 try await transcriber.load(modelFolder: modelFolder)
                 await transcriber.reset(context: record.session.appliedCallContext?.context)
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
-                await diarizer.reset()
-                let diarizationPreparationWarning = await diarizer.prepareModelsWithFallback()
-                diarizationModelsReadyForSession = diarizationPreparationWarning == nil
-                experimentalDiarizationReadyForSession = false
-                var experimentalPreparationWarning: String?
-                if record.session.captureTopology == .remoteCall, Self.shouldUseExperimentalDiarization(
-                    isEnabled: experimentalSortformerEnabled,
-                    modelsInstalled: experimentalSortformerModelInstalled
-                ) {
-                    await experimentalDiarizer.reset()
-                    let preparationFailure = await experimentalDiarizer.prepareModelsWithFallback()
-                    experimentalDiarizationReadyForSession = preparationFailure == nil
-                    if preparationFailure != nil {
-                        experimentalPreparationWarning = "Sortformer beta unavailable; standard speaker analysis will be used."
-                    }
-                }
+                let diarizationPreparationWarning = await prepareDiarizersForSession()
                 let microphoneURL = URL(fileURLWithPath: record.microphoneAudioPath)
                 let systemURL = URL(fileURLWithPath: record.systemAudioPath)
                 let transcribedSegments = try await transcriber.recover(
@@ -1690,7 +1716,7 @@ final class AppModel: ObservableObject {
                     options: Self.diarizationOptions(for: record.session),
                     diarizedSource: diarizedSource
                 )
-                let diarization = diarizationResult.0
+                let diarization = diarizationResult.finalization
                 var segments = SpeakerAttributor.align(
                     transcribedSegments,
                     to: diarization.ranges,
@@ -1704,7 +1730,7 @@ final class AppModel: ObservableObject {
                 session.endedAt = record.updatedAt
                 session.status = .ready
                 session.segments = segments
-                session.diarizationEngine = diarizationResult.1
+                session.diarizationEngine = diarizationResult.engine
                 populateDefaultSpeakerNames(in: &session)
                 session.userEdits = TranscriptFormatter.format(session)
                 session.title = generatedTitle(for: session)
@@ -1731,7 +1757,8 @@ final class AppModel: ObservableObject {
                 let retention = CaptureTopologyAdvisor.retention(
                     diarizedSource: diarizedSource,
                     hasTranscriptionWarning: false,
-                    hasDiarizationFailure: !diarization.isAuthoritative && diarizationModelsReadyForSession,
+                    hasDiarizationFailure: (!diarization.isAuthoritative && diarizationModelsReadyForSession)
+                        || diarizationResult.sortformerFellBack,
                     retainDebugAudio: diarizationDebugAudioEnabled,
                     microphoneCaptureComplete: record.isMicrophoneCaptureComplete,
                     hasMismatch: mismatchWarning != nil
@@ -1748,7 +1775,6 @@ final class AppModel: ObservableObject {
                 state = .ready
                 statusMessage = [
                     diarizationPreparationWarning,
-                    experimentalPreparationWarning,
                     diarization.warning,
                     diagnosticsWarning,
                     captureDiagnosticsWarning,
@@ -1917,57 +1943,62 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// Diarizes the track selected by the session's capture topology. The
-    /// Sortformer beta only applies to remote calls; in-person rooms always use
-    /// the FluidAudio offline pass, which is the one that honors a speaker count.
+    /// Diarizes the track selected by the session's capture topology with the engine
+    /// prepared for that session. Sortformer honors an in-person speaker count as an
+    /// upper bound; VBx as an exact count. When Sortformer fails or finds no speech,
+    /// VBx runs instead and the session records `.fluidAudioVBx`.
     private func finalizeDiarization(
         audioURL: URL?,
         options: DiarizationOptions,
         diarizedSource: AudioSource,
-        diarizer: LocalDiarizationService? = nil,
-        experimentalDiarizer: LocalDiarizationService? = nil,
-        useExperimental: Bool? = nil
-    ) async -> (DiarizationFinalization, DiarizationEngine) {
+        engine: DiarizationEngine? = nil,
+        vbxDiarizer: LocalDiarizationService? = nil,
+        sortformerDiarizer: LocalDiarizationService? = nil
+    ) async -> DiarizationOutcome {
         guard let audioURL else {
             let track = diarizedSource == .me ? "microphone" : "system-audio"
-            return (
-                DiarizationFinalization(
+            return DiarizationOutcome(
+                finalization: DiarizationFinalization(
                     ranges: [],
                     isAuthoritative: false,
                     warning: "Whole-call speaker analysis could not find the \(track) file."
                 ),
-                .fluidAudioVBx
+                engine: .fluidAudioVBx,
+                sortformerFellBack: false
             )
         }
-        let diarizer = diarizer ?? self.diarizer
-        let experimentalDiarizer = experimentalDiarizer ?? self.experimentalDiarizer
-        guard diarizedSource == .others, useExperimental ?? experimentalDiarizationReadyForSession else {
-            return (
-                await diarizer.finalizeWithFallback(audioURL: audioURL, options: options),
-                .fluidAudioVBx
+        let vbxDiarizer = vbxDiarizer ?? self.vbxDiarizer
+        let sortformerDiarizer = sortformerDiarizer ?? self.sortformerDiarizer
+        guard (engine ?? sessionDiarizationEngine) == .sortformerHybrid else {
+            return DiarizationOutcome(
+                finalization: await vbxDiarizer.finalizeWithFallback(audioURL: audioURL, options: options),
+                engine: .fluidAudioVBx,
+                sortformerFellBack: false
             )
         }
-        let experimental = await experimentalDiarizer.finalizeWithFallback(audioURL: audioURL, options: options)
-        if Self.experimentalDiarizationResultIsUsable(
-            isAuthoritative: experimental.isAuthoritative,
-            hasRanges: !experimental.ranges.isEmpty
+        let sortformer = await sortformerDiarizer.finalizeWithFallback(audioURL: audioURL, options: options)
+        if Self.sortformerResultIsUsable(
+            isAuthoritative: sortformer.isAuthoritative,
+            hasRanges: !sortformer.ranges.isEmpty
         ) {
-            return (experimental, .experimentalSortformerHybrid)
+            return DiarizationOutcome(finalization: sortformer, engine: .sortformerHybrid, sortformerFellBack: false)
         }
-        let fallback = await diarizer.finalizeWithFallback(audioURL: audioURL, options: options)
-        let warning = [
-            "Sortformer beta analysis failed; standard speaker analysis was used.",
-            fallback.warning,
-        ]
+        let fallback = await vbxDiarizer.finalizeWithFallback(audioURL: audioURL, options: options)
+        let reason = sortformer.isAuthoritative
+            ? "Sortformer speaker analysis found no speech; standard VBx analysis was used."
+            : "Sortformer speaker analysis failed; standard VBx analysis was used."
+        let warning = [reason, sortformer.warning, fallback.warning]
             .compactMap { $0 }
             .joined(separator: " ")
-        return (
-            DiarizationFinalization(
+        return DiarizationOutcome(
+            finalization: DiarizationFinalization(
                 ranges: fallback.ranges,
                 isAuthoritative: fallback.isAuthoritative,
-                warning: warning
+                warning: warning,
+                timings: fallback.timings
             ),
-            .fluidAudioVBx
+            engine: .fluidAudioVBx,
+            sortformerFellBack: !sortformer.isAuthoritative
         )
     }
 
@@ -2052,7 +2083,8 @@ final class AppModel: ObservableObject {
         let report = DiarizationDiagnosticReport(
             isAuthoritative: finalization.isAuthoritative,
             warning: finalization.warning,
-            ranges: finalization.ranges
+            ranges: finalization.ranges,
+            timings: finalization.timings
         )
         do {
             try await store.saveDiarizationDiagnostics(report, for: sessionID)

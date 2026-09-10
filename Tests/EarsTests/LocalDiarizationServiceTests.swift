@@ -14,6 +14,8 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
     var fileDiarizationCount = 0
     var failFileDiarization = false
     var failPreparation = false
+    var thrownError: Error?
+    var timings: DiarizationTimingReport?
     var resetCount = 0
 
     func prepareModels(allowDownload: Bool) async throws {
@@ -25,12 +27,25 @@ private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
         fileDiarizationCount += 1
         processedFile = fileURL
         processedOptions = options
+        if let thrownError { throw thrownError }
         if failFileDiarization { throw Failure.requested }
         return fileResults
     }
 
+    func lastTimings() async -> DiarizationTimingReport? {
+        timings
+    }
+
     func setFileResults(_ results: [DiarizationRange]) {
         fileResults = results
+    }
+
+    func setThrownError(_ error: Error?) {
+        thrownError = error
+    }
+
+    func setTimings(_ report: DiarizationTimingReport?) {
+        timings = report
     }
 
     func setFailFileDiarization(_ shouldFail: Bool) {
@@ -78,7 +93,7 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     func resetSession() async {}
 }
 
-// TS-B4: The beta clusterer is not capped at Sortformer's four output slots.
+// TS-B4: The hybrid clusterer is not capped at Sortformer's four output slots.
 @Test func experimentalClustererSupportsMoreThanFourSpeakers() {
     let embeddings: [[Float]] = [
         [1, 0, 0, 0, 0],
@@ -110,7 +125,58 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(assignments[2] != assignments[0])
 }
 
-// TS-B5: A partial Sortformer cache is never offered as an installed beta model.
+// TSK-71: Workloads past the safe bounds are refused with a specific, user-readable reason.
+@Test func sortformerBackendRejectsWorkloadsBeyondSafeBound() async {
+    let audioLimit = ExperimentalSortformerDiarizationBackend.maximumAudioDuration
+    let windowLimit = ExperimentalSortformerDiarizationBackend.maximumEmbeddingWindowCount
+    #expect(throws: ExperimentalSortformerError.audioTooLong(duration: 4 * 3600, limit: audioLimit)) {
+        try ExperimentalSortformerDiarizationBackend.validateWorkload(audioDuration: 4 * 3600)
+    }
+    #expect(throws: Never.self) {
+        try ExperimentalSortformerDiarizationBackend.validateWorkload(audioDuration: 3600)
+    }
+    #expect(throws: ExperimentalSortformerError.tooManyEmbeddingWindows(count: windowLimit + 1, limit: windowLimit)) {
+        try ExperimentalSortformerDiarizationBackend.validateWorkload(windowCount: windowLimit + 1)
+    }
+    #expect(throws: Never.self) {
+        try ExperimentalSortformerDiarizationBackend.validateWorkload(windowCount: windowLimit)
+    }
+
+    let backend = FakeDiarizationBackend()
+    await backend.setThrownError(ExperimentalSortformerError.tooManyEmbeddingWindows(count: 6412, limit: 6000))
+    let service = LocalDiarizationService(backend: backend)
+    let finalization = await service.finalizeWithFallback(audioURL: URL(fileURLWithPath: "/tmp/system.caf"))
+
+    #expect(!finalization.isAuthoritative)
+    #expect(finalization.ranges.isEmpty)
+    #expect(finalization.warning == "Sortformer speaker analysis was skipped: 6,412 speaker windows exceed the 6,000-window safe bound.")
+}
+
+// TSK-71: Backend stage timings ride along with a successful finalization.
+@Test func diarizationFinalizationCarriesBackendTimings() async {
+    let backend = FakeDiarizationBackend()
+    let timings = DiarizationTimingReport(
+        audioDuration: 60,
+        inference: 3,
+        embeddingWindowCount: 12,
+        embeddingExtraction: 2,
+        clustering: 0.1,
+        clusterCount: 2,
+        total: 5.1
+    )
+    await backend.setTimings(timings)
+    await backend.setFileResults([
+        DiarizationRange(speakerID: "hybrid-0", startOffset: 0, endOffset: 1, qualityScore: 1),
+    ])
+    let service = LocalDiarizationService(backend: backend)
+    let finalization = await service.finalizeWithFallback(audioURL: URL(fileURLWithPath: "/tmp/system.caf"))
+
+    #expect(finalization.isAuthoritative)
+    #expect(finalization.timings == timings)
+    #expect(abs((finalization.timings?.realTimeFactor ?? 0) - 0.085) < 0.0001)
+}
+
+// TS-B5: A partial Sortformer cache is never treated as an installed model.
 @Test func experimentalSortformerVerificationRejectsPartialInstallation() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -408,16 +474,36 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(!AppModel.allowsTranscriptExport(isReady: true, hasText: true, isRenamingSpeaker: true))
 }
 
-// TS-B6: The beta engine is selected only after explicit enablement and verified installation.
-@Test @MainActor func experimentalDiarizationSelectionRequiresOptInAndModels() {
-    #expect(AppModel.shouldUseExperimentalDiarization(isEnabled: true, modelsInstalled: true))
-    #expect(!AppModel.shouldUseExperimentalDiarization(isEnabled: false, modelsInstalled: true))
-    #expect(!AppModel.shouldUseExperimentalDiarization(isEnabled: true, modelsInstalled: false))
+// TS-B6: Sortformer runs only when it is preferred and its models loaded; Standard VBx otherwise.
+@Test @MainActor func sessionDiarizationEngineFollowsPreferenceAndPreparation() {
+    #expect(AppModel.sessionDiarizationEngine(preference: .sortformerHybrid, sortformerPrepared: true) == .sortformerHybrid)
+    #expect(AppModel.sessionDiarizationEngine(preference: .sortformerHybrid, sortformerPrepared: false) == .fluidAudioVBx)
+    #expect(AppModel.sessionDiarizationEngine(preference: .fluidAudioVBx, sortformerPrepared: true) == .fluidAudioVBx)
+    #expect(AppModel.sessionDiarizationEngine(preference: .fluidAudioVBx, sortformerPrepared: false) == .fluidAudioVBx)
 }
 
 // TS-B7: An empty high-context result falls back instead of erasing standard assignments.
-@Test @MainActor func experimentalDiarizationRejectsEmptyAuthoritativeResults() {
-    #expect(AppModel.experimentalDiarizationResultIsUsable(isAuthoritative: true, hasRanges: true))
-    #expect(!AppModel.experimentalDiarizationResultIsUsable(isAuthoritative: true, hasRanges: false))
-    #expect(!AppModel.experimentalDiarizationResultIsUsable(isAuthoritative: false, hasRanges: true))
+@Test @MainActor func sortformerDiarizationRejectsEmptyAuthoritativeResults() {
+    #expect(AppModel.sortformerResultIsUsable(isAuthoritative: true, hasRanges: true))
+    #expect(!AppModel.sortformerResultIsUsable(isAuthoritative: true, hasRanges: false))
+    #expect(!AppModel.sortformerResultIsUsable(isAuthoritative: false, hasRanges: true))
+}
+
+// TS-B9: Setup readiness needs the Whisper folder, the VBx assets, and the Sortformer model.
+@Test @MainActor func modelInstallStateRequiresBothSpeakerModelSets() {
+    #expect(AppModel.modelInstallState(
+        whisperFolderExists: true, diarizationInstalledFlag: true, vbxInstalled: true, sortformerInstalled: true
+    ) == .ready)
+    #expect(AppModel.modelInstallState(
+        whisperFolderExists: true, diarizationInstalledFlag: true, vbxInstalled: true, sortformerInstalled: false
+    ) == .missingSortformer)
+    #expect(AppModel.modelInstallState(
+        whisperFolderExists: false, diarizationInstalledFlag: true, vbxInstalled: true, sortformerInstalled: true
+    ) == .missingAll)
+    #expect(AppModel.modelInstallState(
+        whisperFolderExists: true, diarizationInstalledFlag: false, vbxInstalled: true, sortformerInstalled: true
+    ) == .missingAll)
+    #expect(AppModel.modelInstallState(
+        whisperFolderExists: true, diarizationInstalledFlag: true, vbxInstalled: false, sortformerInstalled: true
+    ) == .missingAll)
 }

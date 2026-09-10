@@ -42,9 +42,20 @@ public enum SessionStatus: String, Codable, Sendable {
     case failed
 }
 
-public enum DiarizationEngine: String, Codable, Hashable, Sendable {
+public enum DiarizationEngine: String, Codable, Hashable, Sendable, CaseIterable {
+    /// Raw value pinned to the name used while the engine was a beta, so existing
+    /// session files keep decoding.
+    case sortformerHybrid = "experimentalSortformerHybrid"
     case fluidAudioVBx
-    case experimentalSortformerHybrid
+
+    public static let defaultPreference: DiarizationEngine = .sortformerHybrid
+
+    public var displayName: String {
+        switch self {
+        case .sortformerHybrid: "Sortformer hybrid"
+        case .fluidAudioVBx: "Standard VBx"
+        }
+    }
 }
 
 public struct TranscriptWord: Codable, Hashable, Sendable {

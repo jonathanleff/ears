@@ -1,93 +1,7 @@
 import EarsCore
 import FluidAudio
 import Foundation
-
-struct ExperimentalSortformerEmbeddingSpan: Sendable {
-    var sourceSpeakerID: String
-    var startOffset: TimeInterval
-    var endOffset: TimeInterval
-    var embedding: [Float]
-
-    var duration: TimeInterval { endOffset - startOffset }
-}
-
-enum ExperimentalSortformerClustering {
-    private struct Cluster {
-        var members: [Int]
-        var centroid: [Float]
-        var weight: TimeInterval
-    }
-
-    static func assignments(
-        embeddings: [[Float]],
-        durations: [TimeInterval],
-        threshold: Float,
-        minimumClusterDuration: TimeInterval
-    ) -> [Int] {
-        guard !embeddings.isEmpty, embeddings.count == durations.count else { return [] }
-        var clusters = embeddings.indices.map { index in
-            Cluster(members: [index], centroid: normalized(embeddings[index]), weight: durations[index])
-        }
-        while clusters.count > 1, let closest = closestPair(in: clusters), closest.distance <= threshold {
-            merge(source: closest.right, into: closest.left, clusters: &clusters)
-        }
-        while clusters.count > 1,
-              let source = clusters.indices.min(by: { clusters[$0].weight < clusters[$1].weight }),
-              clusters[source].weight < minimumClusterDuration {
-            let destination = clusters.indices
-                .filter { $0 != source }
-                .min {
-                    cosineDistance(clusters[source].centroid, clusters[$0].centroid)
-                        < cosineDistance(clusters[source].centroid, clusters[$1].centroid)
-                }!
-            merge(source: source, into: destination, clusters: &clusters)
-        }
-        var result = [Int](repeating: -1, count: embeddings.count)
-        for (clusterIndex, cluster) in clusters.enumerated() {
-            for member in cluster.members { result[member] = clusterIndex }
-        }
-        return result
-    }
-
-    private static func closestPair(in clusters: [Cluster]) -> (left: Int, right: Int, distance: Float)? {
-        var best: (left: Int, right: Int, distance: Float)?
-        for left in clusters.indices {
-            for right in clusters.indices where right > left {
-                let distance = cosineDistance(clusters[left].centroid, clusters[right].centroid)
-                if best == nil || distance < best!.distance { best = (left, right, distance) }
-            }
-        }
-        return best
-    }
-
-    private static func merge(source: Int, into destination: Int, clusters: inout [Cluster]) {
-        let sourceCluster = clusters[source]
-        let destinationCluster = clusters[destination]
-        let totalWeight = sourceCluster.weight + destinationCluster.weight
-        let centroid = normalized(zip(sourceCluster.centroid, destinationCluster.centroid).map { pair in
-            Float(
-                (Double(pair.0) * sourceCluster.weight + Double(pair.1) * destinationCluster.weight)
-                    / totalWeight
-            )
-        })
-        clusters[destination] = Cluster(
-            members: destinationCluster.members + sourceCluster.members,
-            centroid: centroid,
-            weight: totalWeight
-        )
-        clusters.remove(at: source)
-    }
-
-    private static func normalized(_ vector: [Float]) -> [Float] {
-        let magnitude = sqrt(vector.reduce(Float.zero) { $0 + $1 * $1 })
-        guard magnitude > 0 else { return vector }
-        return vector.map { $0 / magnitude }
-    }
-
-    private static func cosineDistance(_ lhs: [Float], _ rhs: [Float]) -> Float {
-        1 - zip(lhs, rhs).reduce(Float.zero) { $0 + $1.0 * $1.1 }
-    }
-}
+import os
 
 final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
     static let clusteringThreshold: Float = 0.55
@@ -95,11 +9,22 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
     static let minimumEmbeddingDuration: TimeInterval = 0.8
     static let maximumEmbeddingDuration: TimeInterval = 8
 
+    /// TSK-71 safe bounds. Ears validates 30–60 minute recordings; anything past three hours
+    /// is refused before inference rather than explored blind. Windows are disjoint and at
+    /// least 0.8 s, so a 60-minute call yields at most 4,500 and typically 500–2,000; 6,000
+    /// needs more than 80 minutes of clean speech and bounds the distance matrix at 144 MB.
+    /// See Docs/DiarizationValidation.md for the measured clustering times behind the value.
+    static let maximumAudioDuration: TimeInterval = 3 * 3600
+    static let maximumEmbeddingWindowCount = 6000
+
+    private static let logger = Logger(subsystem: "com.jonathan.ears", category: "diarization")
+
     private let sortformerDirectory: URL
     private let embeddingModelDirectory: URL
     private let sortformer = SortformerDiarizer(config: .highContextV2_1)
     private let embeddingManager = DiarizerManager()
     private var prepared = false
+    private var lastTimingReport: DiarizationTimingReport?
 
     init(modelRoot: URL? = nil) {
         let root = modelRoot
@@ -142,16 +67,18 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
         prepared = true
     }
 
-    func diarize(samples: [Float]) async throws -> [DiarizationRange] {
+    func diarize(samples: [Float], maximumClusterCount: Int? = nil) async throws -> [DiarizationRange] {
         guard prepared else { throw ExperimentalSortformerError.modelsNotPrepared }
-        return try performDiarization(samples: samples)
+        return try performDiarization(samples: samples, maximumClusterCount: maximumClusterCount)
     }
 
-    /// The Sortformer hybrid has no speaker-count constraint; `options` is ignored.
+    /// `expectedSpeakerCount` is an upper bound here: clustering never yields more identities
+    /// than the count, but it may yield fewer. The rare no-clean-speech path returns raw
+    /// Sortformer slots (at most four) and cannot apply the cap.
     func diarize(fileURL: URL, options: DiarizationOptions) async throws -> [DiarizationRange] {
         guard prepared else { throw ExperimentalSortformerError.modelsNotPrepared }
         let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(fileURL)
-        return try performDiarization(samples: samples)
+        return try performDiarization(samples: samples, maximumClusterCount: options.expectedSpeakerCount)
     }
 
     func resetSession() async {
@@ -159,8 +86,42 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
         embeddingManager.speakerManager.reset()
     }
 
-    private func performDiarization(samples: [Float]) throws -> [DiarizationRange] {
+    func lastTimings() async -> DiarizationTimingReport? {
+        lastTimingReport
+    }
+
+    static func validateWorkload(audioDuration: TimeInterval) throws {
+        guard audioDuration <= maximumAudioDuration else {
+            throw ExperimentalSortformerError.audioTooLong(duration: audioDuration, limit: maximumAudioDuration)
+        }
+    }
+
+    static func validateWorkload(windowCount: Int) throws {
+        guard windowCount <= maximumEmbeddingWindowCount else {
+            throw ExperimentalSortformerError.tooManyEmbeddingWindows(
+                count: windowCount,
+                limit: maximumEmbeddingWindowCount
+            )
+        }
+    }
+
+    static func planWindows(from ranges: [DiarizationRange]) -> [DiarizationRange] {
+        SortformerSpanPlanner.singleSpeakerSpans(from: ranges).flatMap { span in
+            SortformerSpanPlanner.embeddingWindows(
+                for: span,
+                minimum: minimumEmbeddingDuration,
+                maximum: maximumEmbeddingDuration
+            )
+        }
+    }
+
+    private func performDiarization(samples: [Float], maximumClusterCount: Int?) throws -> [DiarizationRange] {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let audioDuration = Double(samples.count) / 16_000
+        try Self.validateWorkload(audioDuration: audioDuration)
+
         let timeline = try sortformer.processComplete(samples, sourceSampleRate: 16_000)
+        let inferenceFinishedAt = ProcessInfo.processInfo.systemUptime
         let sortformerRanges = timeline.speakers.flatMap { speakerIndex, speaker in
             speaker.finalizedSegments.map { segment in
                 DiarizationRange(
@@ -175,17 +136,38 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
             if lhs.startOffset == rhs.startOffset { return lhs.speakerID < rhs.speakerID }
             return lhs.startOffset < rhs.startOffset
         }
-        let spans = try embeddingSpans(from: sortformerRanges, samples: samples)
-        guard !spans.isEmpty else { return sortformerRanges }
+
+        let windows = Self.planWindows(from: sortformerRanges)
+        try Self.validateWorkload(windowCount: windows.count)
+        let spans = try extractEmbeddings(for: windows, samples: samples)
+        let embeddingFinishedAt = ProcessInfo.processInfo.systemUptime
+
+        var timings = DiarizationTimingReport(
+            audioDuration: audioDuration,
+            inference: inferenceFinishedAt - startedAt,
+            embeddingWindowCount: spans.count,
+            embeddingExtraction: embeddingFinishedAt - inferenceFinishedAt,
+            clustering: 0,
+            clusterCount: 0,
+            total: embeddingFinishedAt - startedAt
+        )
+        guard !spans.isEmpty else {
+            timings.clusterCount = Set(sortformerRanges.map(\.speakerID)).count
+            record(timings)
+            return sortformerRanges
+        }
+
         let assignments = ExperimentalSortformerClustering.assignments(
             embeddings: spans.map(\.embedding),
             durations: spans.map(\.duration),
             threshold: Self.clusteringThreshold,
-            minimumClusterDuration: Self.minimumClusterDuration
+            minimumClusterDuration: Self.minimumClusterDuration,
+            maximumClusterCount: maximumClusterCount
         )
-        return sortformerRanges.map { range in
-            let index = bestEmbeddingIndex(for: range, candidates: spans)
-            let cluster = index.map { assignments[$0] } ?? -1
+        let clusteringFinishedAt = ProcessInfo.processInfo.systemUptime
+        let index = EmbeddingSpanIndex(candidates: spans)
+        let ranges = sortformerRanges.map { range in
+            let cluster = index.bestIndex(for: range).map { assignments[$0] } ?? -1
             return DiarizationRange(
                 speakerID: "hybrid-\(cluster)",
                 startOffset: range.startOffset,
@@ -193,100 +175,72 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
                 qualityScore: range.qualityScore
             )
         }
+        timings.clustering = clusteringFinishedAt - embeddingFinishedAt
+        timings.clusterCount = Set(assignments).count
+        timings.total = ProcessInfo.processInfo.systemUptime - startedAt
+        record(timings)
+        return ranges
     }
 
-    private func embeddingSpans(
-        from ranges: [DiarizationRange],
+    private func extractEmbeddings(
+        for windows: [DiarizationRange],
         samples: [Float]
     ) throws -> [ExperimentalSortformerEmbeddingSpan] {
-        try singleSpeakerSpans(from: ranges).flatMap { span in
-            try embeddingWindows(for: span).map { window in
-                let lower = max(0, Int((window.startOffset * 16_000).rounded(.down)))
-                let upper = min(samples.count, Int((window.endOffset * 16_000).rounded(.up)))
-                return ExperimentalSortformerEmbeddingSpan(
-                    sourceSpeakerID: window.speakerID,
-                    startOffset: window.startOffset,
-                    endOffset: window.endOffset,
-                    embedding: try embeddingManager.extractSpeakerEmbedding(from: Array(samples[lower..<upper]))
-                )
-            }
-        }
-    }
-
-    private func singleSpeakerSpans(from ranges: [DiarizationRange]) -> [DiarizationRange] {
-        let boundaries = Set(ranges.flatMap { [$0.startOffset, $0.endOffset] }).sorted()
-        return zip(boundaries, boundaries.dropFirst()).compactMap { start, end in
-            guard end - start >= 0.5 else { return nil }
-            let midpoint = (start + end) / 2
-            let active = ranges.filter { $0.startOffset < midpoint && $0.endOffset > midpoint }
-            guard active.count == 1, let source = active.first else { return nil }
-            return DiarizationRange(
-                speakerID: source.speakerID,
-                startOffset: start,
-                endOffset: end,
-                qualityScore: source.qualityScore
+        try windows.map { window in
+            let lower = max(0, Int((window.startOffset * 16_000).rounded(.down)))
+            let upper = min(samples.count, Int((window.endOffset * 16_000).rounded(.up)))
+            return ExperimentalSortformerEmbeddingSpan(
+                sourceSpeakerID: window.speakerID,
+                startOffset: window.startOffset,
+                endOffset: window.endOffset,
+                embedding: try embeddingManager.extractSpeakerEmbedding(from: Array(samples[lower..<upper]))
             )
         }
     }
 
-    private func embeddingWindows(for span: DiarizationRange) -> [DiarizationRange] {
-        guard span.endOffset - span.startOffset >= Self.minimumEmbeddingDuration else { return [] }
-        var windows: [DiarizationRange] = []
-        var start = span.startOffset
-        while span.endOffset - start > Self.maximumEmbeddingDuration {
-            windows.append(DiarizationRange(
-                speakerID: span.speakerID,
-                startOffset: start,
-                endOffset: start + Self.maximumEmbeddingDuration,
-                qualityScore: span.qualityScore
-            ))
-            start += Self.maximumEmbeddingDuration
-        }
-        if span.endOffset - start >= Self.minimumEmbeddingDuration {
-            windows.append(DiarizationRange(
-                speakerID: span.speakerID,
-                startOffset: start,
-                endOffset: span.endOffset,
-                qualityScore: span.qualityScore
-            ))
-        } else if !windows.isEmpty {
-            windows[windows.count - 1].endOffset = span.endOffset
-        }
-        return windows
-    }
-
-    private func bestEmbeddingIndex(
-        for range: DiarizationRange,
-        candidates: [ExperimentalSortformerEmbeddingSpan]
-    ) -> Int? {
-        let sameSlot = candidates.indices.filter { candidates[$0].sourceSpeakerID == range.speakerID }
-        let pool = sameSlot.isEmpty ? Array(candidates.indices) : sameSlot
-        let midpoint = (range.startOffset + range.endOffset) / 2
-        return pool.min { lhs, rhs in
-            embeddingDistance(candidates[lhs], from: midpoint)
-                < embeddingDistance(candidates[rhs], from: midpoint)
-        }
-    }
-
-    private func embeddingDistance(
-        _ span: ExperimentalSortformerEmbeddingSpan,
-        from time: TimeInterval
-    ) -> TimeInterval {
-        if span.startOffset <= time, span.endOffset >= time { return 0 }
-        return min(abs(time - span.startOffset), abs(time - span.endOffset))
+    private func record(_ timings: DiarizationTimingReport) {
+        lastTimingReport = timings
+        let line = String(
+            format: "SORTFORMER_DIARIZATION_METRICS audio_s=%.1f inference_s=%.2f windows=%d embedding_s=%.2f clustering_s=%.3f clusters=%d total_s=%.2f rtf=%.3f",
+            timings.audioDuration,
+            timings.inference,
+            timings.embeddingWindowCount,
+            timings.embeddingExtraction,
+            timings.clustering,
+            timings.clusterCount,
+            timings.total,
+            timings.realTimeFactor
+        )
+        print(line)
+        Self.logger.info("\(line, privacy: .public)")
     }
 }
 
-private enum ExperimentalSortformerError: LocalizedError {
+enum ExperimentalSortformerError: LocalizedError, Equatable {
     case modelsNotInstalled
     case modelsNotPrepared
+    case audioTooLong(duration: TimeInterval, limit: TimeInterval)
+    case tooManyEmbeddingWindows(count: Int, limit: Int)
+
+    /// The TSK-71 safe-bound refusals, which are reported to the user verbatim so a fallback
+    /// to the standard engine is never silent.
+    var isWorkloadBound: Bool {
+        switch self {
+        case .audioTooLong, .tooManyEmbeddingWindows: true
+        case .modelsNotInstalled, .modelsNotPrepared: false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
         case .modelsNotInstalled:
-            "The optional Sortformer beta model is not installed."
+            "The Sortformer speaker model is not installed. Choose Download and Verify Model in Settings."
         case .modelsNotPrepared:
-            "The optional Sortformer beta model could not be loaded."
+            "The Sortformer speaker model could not be loaded."
+        case let .audioTooLong(duration, limit):
+            "Sortformer speaker analysis was skipped: \(Int(duration / 60)) minutes of audio exceed the \(Int(limit / 60))-minute safe bound."
+        case let .tooManyEmbeddingWindows(count, limit):
+            "Sortformer speaker analysis was skipped: \(count.formatted()) speaker windows exceed the \(limit.formatted())-window safe bound."
         }
     }
 }
