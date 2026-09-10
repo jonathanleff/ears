@@ -490,6 +490,42 @@ public enum RecoveryAudioInspector {
         return Float(sqrt(sumOfSquares / Double(sampleCount)))
     }
 
+    /// Runs the adaptive gate over an entire recovery file so whole-file
+    /// transcription can reject candidates that fall on silence.
+    public static func activityTimeline(at url: URL) -> AudioActivityTimeline? {
+        guard let file = try? AVAudioFile(forReading: url) else { return nil }
+        let sampleRate = file.processingFormat.sampleRate
+        guard sampleRate > 0, file.length > 0 else { return nil }
+        let chunkFrames = AVAudioFrameCount(max(1, Int(AudioActivityTimeline.chunkDuration * sampleRate)))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunkFrames) else { return nil }
+        var gate = AdaptiveAudioGate(sampleRate: Int(sampleRate))
+        var timeline = AudioActivityTimeline()
+        file.framePosition = 0
+        while file.framePosition < file.length {
+            let chunkStart = file.framePosition
+            do {
+                try file.read(into: buffer, frameCount: chunkFrames)
+            } catch {
+                return nil
+            }
+            guard buffer.frameLength > 0, let channels = buffer.floatChannelData else { break }
+            let frameCount = Int(buffer.frameLength)
+            let channelCount = Int(buffer.format.channelCount)
+            var samples = [Float](repeating: 0, count: frameCount)
+            for channelIndex in 0..<channelCount {
+                let channel = UnsafeBufferPointer(start: channels[channelIndex], count: frameCount)
+                for index in 0..<frameCount { samples[index] += channel[index] / Float(channelCount) }
+            }
+            let analysis = gate.analyze(samples)
+            timeline.record(
+                active: analysis.hasActivity,
+                start: Double(chunkStart) / sampleRate,
+                end: Double(chunkStart + AVAudioFramePosition(frameCount)) / sampleRate
+            )
+        }
+        return timeline
+    }
+
     public static func hasMeaningfulAudio(_ record: RecoveryRecord) -> Bool {
         [record.microphoneAudioPath, record.systemAudioPath]
             .contains { hasMeaningfulAudio(at: URL(fileURLWithPath: $0)) }

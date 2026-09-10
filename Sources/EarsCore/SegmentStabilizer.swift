@@ -112,13 +112,32 @@ public struct SegmentStabilizer: Sendable {
         }
     }
 
+    private let containmentThreshold: Double = 0.7
+    private let containmentOverlapThreshold: Double = 0.6
+
     private mutating func appendIfUnique(_ candidate: TranscriptSegment) {
-        let duplicate = committed.contains {
-            $0.source == candidate.source
-                && normalized($0.text) == normalized(candidate.text)
-                && abs($0.startOffset - candidate.startOffset) < 1.5
+        let candidateTokens = normalizedTokens(candidate.text)
+        for index in committed.indices.reversed() {
+            let existing = committed[index]
+            guard existing.source == candidate.source else { continue }
+            let existingTokens = normalizedTokens(existing.text)
+            if existingTokens == candidateTokens, abs(existing.startOffset - candidate.startOffset) < 1.5 {
+                return
+            }
+            // Overlapping decode windows can re-hypothesize the tail of a
+            // phrase that is already committed ("looking for more diamonds"
+            // inside "...went looking for more diamonds"). The same audio span
+            // cannot hold both, so keep the longer wording.
+            guard temporalOverlapRatio(segment: candidate, other: existing) >= containmentOverlapThreshold else { continue }
+            let coverage = tokenCoverage(candidateTokens, within: existingTokens)
+            if candidateTokens.count <= existingTokens.count, coverage.lhs >= containmentThreshold {
+                return
+            }
+            if candidateTokens.count > existingTokens.count, coverage.rhs >= containmentThreshold {
+                committed.remove(at: index)
+            }
         }
-        if !duplicate { committed.append(candidate) }
+        committed.append(candidate)
     }
 
     private func strongestMatch(for segment: TranscriptSegment, among candidates: [TranscriptSegment]) -> MatchProfile? {
@@ -151,9 +170,13 @@ public struct SegmentStabilizer: Sendable {
     }
 
     private func normalizedSimilarity(_ lhs: String, _ rhs: String) -> Double {
-        let lhsTokens = normalizedTokens(lhs)
-        let rhsTokens = normalizedTokens(rhs)
-        guard !lhsTokens.isEmpty, !rhsTokens.isEmpty else { return 0 }
+        let coverage = tokenCoverage(normalizedTokens(lhs), within: normalizedTokens(rhs))
+        return (coverage.lhs + coverage.rhs) / 2
+    }
+
+    /// Fraction of each token list matched by the other, as a multiset.
+    private func tokenCoverage(_ lhsTokens: [String], within rhsTokens: [String]) -> (lhs: Double, rhs: Double) {
+        guard !lhsTokens.isEmpty, !rhsTokens.isEmpty else { return (0, 0) }
 
         var rhsCounts: [String: Int] = [:]
         for token in rhsTokens {
@@ -167,9 +190,10 @@ public struct SegmentStabilizer: Sendable {
             matchedTokens += 1
         }
 
-        let lhsCoverage = Double(matchedTokens) / Double(lhsTokens.count)
-        let rhsCoverage = Double(matchedTokens) / Double(rhsTokens.count)
-        return (lhsCoverage + rhsCoverage) / 2
+        return (
+            Double(matchedTokens) / Double(lhsTokens.count),
+            Double(matchedTokens) / Double(rhsTokens.count)
+        )
     }
 
     private func normalizedTokens(_ text: String) -> [String] {
@@ -186,12 +210,5 @@ public struct SegmentStabilizer: Sendable {
         return cleaned
             .split(whereSeparator: { $0.isWhitespace })
             .map(String.init)
-    }
-
-    private func normalized(_ text: String) -> String {
-        text
-            .lowercased()
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
     }
 }

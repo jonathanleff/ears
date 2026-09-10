@@ -316,3 +316,109 @@ import Testing
     let decoded = try JSONDecoder().decode(SegmentDiagnostics.self, from: JSONEncoder().encode(record))
     #expect(decoded == record)
 }
+
+// TS-52-1: A candidate whose padded span lacks enough gate activity for its words is rejected regardless of decoder confidence.
+@Test func confidencePolicyRejectsCandidatesWithoutAudioActivity() {
+    let policy = TranscriptionConfidencePolicy()
+
+    let silent = policy.classify(noSpeechProbability: 0, averageLogProbability: -0.13, secondsSinceLastActivity: 0, activeAudioDuration: 0)
+    let active = policy.classify(noSpeechProbability: 0, averageLogProbability: -0.13, secondsSinceLastActivity: 0, activeAudioDuration: 0.4)
+    let unknown = policy.classify(noSpeechProbability: 0, averageLogProbability: -0.13, secondsSinceLastActivity: 0, activeAudioDuration: nil)
+
+    let beep = policy.classify(noSpeechProbability: 0, averageLogProbability: -0.13, secondsSinceLastActivity: 0, activeAudioDuration: 0.1, wordCount: 2)
+    let shortWord = policy.classify(noSpeechProbability: 0, averageLogProbability: -0.13, secondsSinceLastActivity: 0, activeAudioDuration: 0.1, wordCount: 1)
+    let longPhrase = policy.classify(noSpeechProbability: 0, averageLogProbability: -0.13, secondsSinceLastActivity: 0, activeAudioDuration: 0.3, wordCount: 12)
+
+    #expect(silent.decision == .rejected)
+    #expect(silent.rejectionReason == .insufficientAudioActivity)
+    #expect(active.decision == .accepted)
+    #expect(unknown.decision == .accepted)
+    #expect(beep.rejectionReason == .insufficientAudioActivity)
+    #expect(shortWord.decision == .accepted)
+    #expect(longPhrase.decision == .accepted)
+    #expect(TranscriptionConfidencePolicy.requiredActiveAudioDuration(wordCount: 0) == 0.1)
+    #expect(TranscriptionConfidencePolicy.requiredActiveAudioDuration(wordCount: 30) == 0.3)
+}
+
+// TS-52-2: The activity timeline marks speech, not digital silence, and reports silence gaps.
+@Test func activityTimelineTracksSpeechAndSilence() {
+    let samples = AudioFixtures.silence(seconds: 2)
+        + AudioFixtures.sustainedSpeech(seconds: 1, amplitude: 0.02)
+        + AudioFixtures.silence(seconds: 5)
+    let timeline = AudioActivityTimeline.analyze(samples, sampleRate: AudioFixtures.sampleRate)
+
+    #expect(timeline.activeDuration(from: 0, to: 1.9) == 0)
+    #expect(timeline.activeDuration(from: 2, to: 3) > 0.7)
+    #expect(timeline.activeDuration(from: 4, to: 8) == 0)
+    #expect(timeline.secondsOfSilence(before: 1.5) == 1.5)
+    #expect(timeline.secondsOfSilence(before: 2.5) == 0)
+    #expect(abs(timeline.secondsOfSilence(before: 7) - 4) < 0.2)
+}
+
+// TS-52-3: Live chunk recording merges adjacent activity and trims bounded history.
+@Test func activityTimelineMergesAdjacentChunksAndTrims() {
+    var timeline = AudioActivityTimeline()
+    timeline.record(active: false, start: 0, end: 0.1)
+    timeline.record(active: true, start: 0.1, end: 0.2)
+    timeline.record(active: true, start: 0.2, end: 0.3)
+    timeline.record(active: false, start: 0.3, end: 1)
+    timeline.record(active: true, start: 5, end: 5.1)
+
+    #expect(timeline.activeRanges.count == 2)
+    #expect(abs(timeline.activeDuration(from: 0, to: 1) - 0.2) < 0.001)
+    timeline.trim(before: 2)
+    #expect(timeline.activeRanges.count == 1)
+}
+
+// TS-52-4: A zero-width word timestamp still finds activity through padding.
+@Test func activityPaddingCoversCollapsedWordTimestamps() {
+    let samples = AudioFixtures.silence(seconds: 1) + AudioFixtures.sustainedSpeech(seconds: 0.5, amplitude: 0.02)
+    let timeline = AudioActivityTimeline.analyze(samples, sampleRate: AudioFixtures.sampleRate)
+    let padding = TranscriptionConfidencePolicy.activityPadding
+
+    #expect(timeline.activeDuration(from: 0.95 - padding, to: 0.95 + padding) > 0)
+}
+
+// TS-52-5: Punctuation variants and tail re-hypotheses of a committed phrase are not duplicated.
+@Test func stabilizerDropsPunctuationVariantsAndContainedRehypotheses() {
+    var stabilizer = SegmentStabilizer()
+    let long = TranscriptSegment(source: .me, startOffset: 336.2, endOffset: 341.3, text: "He had lots and lots of diamonds, and every day he went looking for more and more diamonds.", isFinal: false, confidence: .high)
+    let tail = TranscriptSegment(source: .me, startOffset: 340.0, endOffset: 341.3, text: "I've been looking for more and more diamonds.", isFinal: false, confidence: .high)
+    let story = TranscriptSegment(source: .me, startOffset: 276.4, endOffset: 277.9, text: "I have a story I want to tell you", isFinal: false, confidence: .high)
+    let storyPunctuated = TranscriptSegment(source: .me, startOffset: 276.6, endOffset: 277.9, text: "I have a story I want to tell you.", isFinal: false, confidence: .high)
+    let later = TranscriptSegment(source: .me, startOffset: 345.5, endOffset: 348.0, text: "And then one day he found the biggest diamond in them all.", isFinal: false, confidence: .high)
+
+    _ = stabilizer.update(source: .me, candidates: [story, storyPunctuated], latestAudioTime: 280)
+    _ = stabilizer.update(source: .me, candidates: [long, tail], latestAudioTime: 342)
+    _ = stabilizer.update(source: .me, candidates: [later], latestAudioTime: 360, forceFinal: true)
+
+    #expect(stabilizer.finalSegments.map(\.text) == [
+        "I have a story I want to tell you",
+        "He had lots and lots of diamonds, and every day he went looking for more and more diamonds.",
+        "And then one day he found the biggest diamond in them all.",
+    ])
+}
+
+// TS-52-6: A genuinely repeated phrase at a different time is kept.
+@Test func stabilizerKeepsRepeatedPhrasesAtDistinctTimes() {
+    var stabilizer = SegmentStabilizer()
+    let first = TranscriptSegment(source: .others, startOffset: 1, endOffset: 2, text: "Yes, exactly.", isFinal: false, confidence: .high)
+    let second = TranscriptSegment(source: .others, startOffset: 6, endOffset: 7, text: "Yes exactly", isFinal: false, confidence: .high)
+
+    _ = stabilizer.update(source: .others, candidates: [first], latestAudioTime: 5)
+    _ = stabilizer.update(source: .others, candidates: [second], latestAudioTime: 10, forceFinal: true)
+
+    #expect(stabilizer.finalSegments.count == 2)
+}
+
+// TS-52-7: A longer wording over the same span replaces a shorter committed fragment.
+@Test func stabilizerReplacesShorterCommittedFragmentWithLongerWording() {
+    var stabilizer = SegmentStabilizer()
+    let short = TranscriptSegment(source: .me, startOffset: 1, endOffset: 2, text: "looking for more", isFinal: false, confidence: .high)
+    let long = TranscriptSegment(source: .me, startOffset: 0.5, endOffset: 2.2, text: "went looking for more diamonds", isFinal: false, confidence: .high)
+
+    _ = stabilizer.update(source: .me, candidates: [short], latestAudioTime: 5)
+    _ = stabilizer.update(source: .me, candidates: [long], latestAudioTime: 10, forceFinal: true)
+
+    #expect(stabilizer.finalSegments.map(\.text) == ["went looking for more diamonds"])
+}
