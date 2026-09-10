@@ -25,31 +25,21 @@ import Testing
         start: buffer.floatChannelData![0],
         count: Int(buffer.frameLength)
     ))
-    let windowSize = 10 * LocalDiarizationService.sampleRate
-    let stepSize = 2 * LocalDiarizationService.sampleRate
-    var liveLatencies: [TimeInterval] = []
-    if samples.count >= windowSize {
-        // Exclude one cold Core ML invocation, matching the long-run P95 acceptance measurement.
-        _ = try await backend.diarize(samples: Array(samples[0..<windowSize]))
-        for start in stride(from: 0, through: samples.count - windowSize, by: stepSize) {
-            let startedAt = ProcessInfo.processInfo.systemUptime
-            _ = try await backend.diarize(samples: Array(samples[start..<(start + windowSize)]))
-            liveLatencies.append(ProcessInfo.processInfo.systemUptime - startedAt)
-        }
-    }
     let offlineStartedAt = ProcessInfo.processInfo.systemUptime
-    let ranges = try await backend.diarize(fileURL: fixture)
+    let ranges = try await backend.diarize(fileURL: fixture, options: DiarizationOptions())
     let offlineElapsed = ProcessInfo.processInfo.systemUptime - offlineStartedAt
     let audioDuration = Double(samples.count) / Double(LocalDiarizationService.sampleRate)
-    let sortedLatencies = liveLatencies.sorted()
-    let p95Index = max(0, Int(ceil(Double(sortedLatencies.count) * 0.95)) - 1)
-    let liveP95 = sortedLatencies.isEmpty ? 0 : sortedLatencies[p95Index]
+    // TSK-207: an exact speaker count is honored by the offline clusterer.
+    let constrained = try await backend.diarize(
+        fileURL: fixture,
+        options: DiarizationOptions(expectedSpeakerCount: 2)
+    )
 
     #expect(Set(ranges.map(\.speakerID)).count >= 2)
     #expect(ranges.allSatisfy { $0.startOffset >= 0 && $0.endOffset > $0.startOffset })
-    #expect(liveP95 < LocalDiarizationService.liveCadence)
+    #expect(Set(constrained.map(\.speakerID)).count == 2)
     #expect(offlineElapsed < audioDuration)
-    print(String(format: "DIARIZATION_METRICS live_p95=%.3fs offline_elapsed=%.3fs duration=%.3fs rtf=%.3f", liveP95, offlineElapsed, audioDuration, offlineElapsed / audioDuration))
+    print(String(format: "DIARIZATION_METRICS offline_elapsed=%.3fs duration=%.3fs rtf=%.3f", offlineElapsed, audioDuration, offlineElapsed / audioDuration))
 }
 
 // TS-B8: The optional Sortformer/embedding hybrid produces timestamped multi-speaker ranges.

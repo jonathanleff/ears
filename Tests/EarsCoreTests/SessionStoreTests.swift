@@ -770,3 +770,52 @@ private func writeAudio(samples: [Float], to url: URL) throws {
 
     #expect(abs(rms - 0.25) < 0.001)
 }
+
+// TSK-207: Per-track activity scans distinguish a silent system track from an audible microphone.
+@Test func recoveryAudioInspectorScansIndividualTracks() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let silent = root.appendingPathComponent("system.caf")
+    let audible = root.appendingPathComponent("microphone.caf")
+    try writeAudio(samples: Array(repeating: 0, count: 16_000), to: silent)
+    try writeAudio(samples: Array(repeating: 0.25, count: 16_000), to: audible)
+
+    let mixed = root.appendingPathComponent("mixed.caf")
+    try writeAudio(samples: Array(repeating: 0, count: 3 * 16_384) + Array(repeating: 0.25, count: 2 * 16_384), to: mixed)
+
+    #expect(!RecoveryAudioInspector.hasMeaningfulAudio(atPath: silent.path))
+    #expect(RecoveryAudioInspector.hasMeaningfulAudio(atPath: audible.path))
+    #expect(!RecoveryAudioInspector.hasMeaningfulAudio(atPath: root.appendingPathComponent("missing.caf").path))
+    #expect(RecoveryAudioInspector.audibleDuration(atPath: silent.path) == 0)
+    #expect(RecoveryAudioInspector.audibleDuration(atPath: audible.path) == 1)
+    let expectedMixedSeconds: TimeInterval = 2 * 16_384 / 16_000
+    #expect(RecoveryAudioInspector.audibleDuration(atPath: mixed.path) == expectedMixedSeconds)
+    #expect(RecoveryAudioInspector.audibleDuration(atPath: root.appendingPathComponent("missing.caf").path) == 0)
+}
+
+// TSK-207: Renaming an in-person speaker rewrites the microphone-sourced prefixes.
+@Test func sessionStoreRenamesInPersonSpeakers() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .me, startOffset: 0, endOffset: 1, text: "Room", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+        ],
+        speakerNames: ["remote-1": "Speaker 1"],
+        captureTopology: .inPerson,
+        expectedSpeakerCount: 2
+    )
+    try await store.save(session)
+
+    let renamed = try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "Priya")
+
+    #expect(renamed.speakerNames["remote-1"] == "Priya")
+    #expect(renamed.userEdits == "[00:00] Priya: Room")
+    #expect(renamed.captureTopology == .inPerson)
+}

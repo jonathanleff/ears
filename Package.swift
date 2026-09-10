@@ -25,6 +25,13 @@ let package = Package(
             ],
             swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]
         ),
+        .executableTarget(
+            name: "DiarizeBackfill",
+            dependencies: [
+                "EarsCore",
+                .product(name: "FluidAudio", package: "FluidAudio"),
+            ]
+        ),
         .testTarget(name: "EarsTests", dependencies: ["Ears"], exclude: ["Fixtures"]),
         .testTarget(name: "EarsCoreTests", dependencies: ["EarsCore"]),
         .testTarget(name: "EarsAppTests", dependencies: ["Ears"]),
