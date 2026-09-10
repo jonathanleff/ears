@@ -2080,7 +2080,7 @@ final class AppModel: ObservableObject {
     private func generatedTitle(for session: TranscriptSession) -> String {
         SessionTitleGenerator.generate(
             for: session,
-            dateText: session.startedAt.formatted(date: .abbreviated, time: .shortened)
+            dateText: TranscriptFilename.isoMinute(session.startedAt)
         )
     }
 

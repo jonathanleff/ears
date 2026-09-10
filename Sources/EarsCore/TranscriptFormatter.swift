@@ -175,7 +175,7 @@ public enum SessionTitleGenerator {
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
 
-        guard !openingText.isEmpty else { return "Session — \(dateText)" }
+        guard !openingText.isEmpty else { return "\(dateText) — Session" }
         return "\(dateText) — \(truncated(openingText))"
     }
 

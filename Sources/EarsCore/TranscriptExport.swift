@@ -245,16 +245,31 @@ public enum TranscriptFilename {
     /// Date-prefixed, filesystem-safe stem for a session's synced Markdown copy.
     public static func syncStem(for session: TranscriptSession) -> String {
         let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return prefixed(
-            ExportFilenameSanitizer.sanitize(title.isEmpty ? "Session" : title),
-            date: session.startedAt
-        )
+        let stem = ExportFilenameSanitizer.sanitize(title.isEmpty ? "Session" : title)
+        // Generated titles already open with the session date; don't repeat it.
+        guard !stem.hasPrefix(isoDay(session.startedAt)) else { return stem }
+        return prefixed(stem, date: session.startedAt)
     }
 
     /// Id-keyed names written before synced copies followed the transcript title.
     public static func legacySyncFilenames(for session: TranscriptSession) -> [String] {
         let stem = "Transcript [\(session.id.uuidString.lowercased())]"
         return [prefixed(stem, date: session.startedAt) + ".md", stem + ".md"]
+    }
+
+    /// `YYYY-MM-DD HH:mm` in local time. The 24-hour clock keeps names from the same
+    /// day in chronological order when sorted alphabetically.
+    public static func isoMinute(_ date: Date) -> String {
+        date.formatted(
+            Date.VerbatimFormatStyle(
+                format: """
+                \(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \
+                \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)
+                """,
+                timeZone: .current,
+                calendar: .current
+            )
+        )
     }
 
     public static func isoDay(_ date: Date) -> String {
