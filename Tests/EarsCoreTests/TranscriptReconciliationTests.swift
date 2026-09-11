@@ -289,7 +289,7 @@ import Testing
     #expect(merged.count == 2)
 }
 
-@Test func reconcilerPrefersStableWhenAuthoritativeOverlapIsWeak() {
+@Test func reconcilerPrefersAuthoritativeWordingOverCoveredSpan() {
     let reconciler = TranscriptReconciler()
     let stable = [TranscriptSegment(
         source: .others,
@@ -311,7 +311,7 @@ import Testing
     let merged = reconciler.reconcile(stabilized: stable, authoritative: authoritative)
 
     #expect(merged.count == 1)
-    #expect(merged.first?.text == "the meeting starts now")
+    #expect(merged.first?.text == "the meeting start now")
 }
 
 @Test func reconcilerDoesNotBlendChannels() {
