@@ -12,6 +12,17 @@ Surviving candidates are classified using both `noSpeechProbability` and `averag
 
 At finalization, the live stabilizer also discards a hypothesis whose words are a punctuation-only variant of, or at least 70 % contained in, an already committed phrase over the same audio span. Overlapping decode windows otherwise re-emit the tail of a phrase as a second line.
 
+## Stitching the live and whole-file passes
+
+Finalization runs a second, whole-file ("authoritative") decode over the retained audio and stitches it together with the segments the live stabilizer committed during the call. The rule is replacement, never merging:
+
+- Wherever the authoritative pass produced text, that text is the transcript for the span. Live words whose timing falls inside an authoritative segment are dropped, even when the two passes chose different wording. Word-by-word alignment of the two passes was the previous behavior, and it interleaved both wordings whenever they disagreed (TSK-209: "Overlapping hypotheses interleaved the same words.").
+- Authoritative spans are widened by `TranscriptReconciler.coverageTolerance` (0.35 s) on each side before live words are tested, because Whisper's segment boundaries drift by a few hundred milliseconds between the streaming and whole-file decodes.
+- Live text survives only for audio the authoritative pass did not cover: pauses between its segments, and candidates it rejected. A live segment that straddles the edge of coverage keeps just its uncovered words as a separate fragment with its own decoder word timings; legacy segments without word timings use evenly spaced estimates bounded to the segment.
+- Authoritative segments pass through unchanged, so their word timings, confidence, and diagnostics are exactly what the whole-file decoder reported.
+
+`Tests/EarsCoreTests/TranscriptStitchingTests.swift` replays the accepted candidates of a retained session (`StitchingFixture`) through the reconciler and speaker attribution, and fails if any authoritative span is altered, any live text survives on covered audio, or a speaker turn splits at a stitching seam.
+
 Rejected candidates are omitted from the transcript. When local diagnostics are enabled, they remain visible in the session's metadata-only diagnostic report with their rejection reason.
 
 ## Short smoke test
@@ -50,6 +61,8 @@ EARS_EVAL_MICROPHONE_AUDIO="$HOME/Library/Application Support/Ears/Sessions/<ses
 EARS_EVAL_SYSTEM_AUDIO="$HOME/Library/Application Support/Ears/Sessions/<session-id>.diarization.caf" \
 swift test --filter sessionAudioEvaluation
 ```
+
+Add `EARS_EVAL_STREAM_LIVE=1` to first stream the retained audio through the live decoder in one-second chunks, exactly as capture would, before finalizing. That exercises the stitching rule above against real overlapping live and whole-file candidates, and the test then fails if any repeated word pair appears in the stitched output that the whole-file pass did not itself produce.
 
 Pass when silence and steady noise produce no finalized text, quiet speech remains understandable, both meters respond independently, no isolated phrase appears after trailing silence, and successful-session recovery audio is absent while debug retention is disabled.
 
