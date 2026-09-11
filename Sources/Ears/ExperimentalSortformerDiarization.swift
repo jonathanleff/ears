@@ -5,9 +5,14 @@ import os
 
 final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
     static let clusteringThreshold: Float = 0.55
-    static let minimumClusterDuration: TimeInterval = 10
+    /// Clusters lighter than this are absorbed into their nearest neighbour. Ten seconds
+    /// erased any participant who mostly listened; three keeps a couple of clean replies.
+    static let minimumClusterDuration: TimeInterval = 3
     static let minimumEmbeddingDuration: TimeInterval = 0.8
     static let maximumEmbeddingDuration: TimeInterval = 8
+    /// Windows shorter than this do not vote in clustering; see `SortformerVotingPlan`.
+    static let minimumVotingDuration: TimeInterval = 2
+    static let sortformerConfig = SortformerConfig.highContextV2_1
 
     /// TSK-71 safe bounds. Ears validates 30–60 minute recordings; anything past three hours
     /// is refused before inference rather than explored blind. Windows are disjoint and at
@@ -21,7 +26,7 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
 
     private let sortformerDirectory: URL
     private let embeddingModelDirectory: URL
-    private let sortformer = SortformerDiarizer(config: .highContextV2_1)
+    private let sortformer = SortformerDiarizer(config: sortformerConfig)
     private let embeddingManager = DiarizerManager()
     private var prepared = false
     private var lastTimingReport: DiarizationTimingReport?
@@ -58,7 +63,7 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
             throw ExperimentalSortformerError.modelsNotInstalled
         }
         let sortformerModels = try await SortformerModels.loadFromHuggingFace(
-            config: .highContextV2_1,
+            config: Self.sortformerConfig,
             cacheDirectory: sortformerDirectory
         )
         sortformer.initialize(models: sortformerModels)
@@ -105,6 +110,28 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
         }
     }
 
+    /// FluidAudio's high-context loader emits a chunk only when a full right context follows
+    /// it, so without padding the final chunk of every recording (up to 27.2 s plus 3.2 s
+    /// with this preset) is silently dropped and its speech ends up unattributed. Silence is
+    /// appended to the next chunk boundary plus the right context and a one-second margin
+    /// for mel framing; the resulting ranges are clipped back to the real duration.
+    static func paddedSampleCount(for sampleCount: Int, config: SortformerConfig = sortformerConfig) -> Int {
+        let frameSamples = config.subsamplingFactor * config.melStride
+        let chunkSamples = config.chunkLen * frameSamples
+        let rightContextSamples = config.chunkRightContext * frameSamples
+        let chunks = max(1, (sampleCount + chunkSamples - 1) / chunkSamples)
+        return chunks * chunkSamples + rightContextSamples + config.sampleRate
+    }
+
+    static func clipped(_ ranges: [DiarizationRange], to duration: TimeInterval) -> [DiarizationRange] {
+        ranges.compactMap { range in
+            guard range.startOffset < duration else { return nil }
+            var clipped = range
+            clipped.endOffset = min(range.endOffset, duration)
+            return clipped
+        }
+    }
+
     static func planWindows(from ranges: [DiarizationRange]) -> [DiarizationRange] {
         SortformerSpanPlanner.singleSpeakerSpans(from: ranges).flatMap { span in
             SortformerSpanPlanner.embeddingWindows(
@@ -120,18 +147,24 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
         let audioDuration = Double(samples.count) / 16_000
         try Self.validateWorkload(audioDuration: audioDuration)
 
-        let timeline = try sortformer.processComplete(samples, sourceSampleRate: 16_000)
+        var padded = samples
+        padded.append(contentsOf: repeatElement(0, count: Self.paddedSampleCount(for: samples.count) - samples.count))
+        let timeline = try sortformer.processComplete(padded, sourceSampleRate: 16_000)
+        padded = []
         let inferenceFinishedAt = ProcessInfo.processInfo.systemUptime
-        let sortformerRanges = timeline.speakers.flatMap { speakerIndex, speaker in
-            speaker.finalizedSegments.map { segment in
-                DiarizationRange(
-                    speakerID: "sortformer-\(speakerIndex)",
-                    startOffset: TimeInterval(segment.startTime),
-                    endOffset: TimeInterval(segment.endTime),
-                    qualityScore: segment.activity
-                )
-            }
-        }
+        let sortformerRanges = Self.clipped(
+            timeline.speakers.flatMap { speakerIndex, speaker in
+                speaker.finalizedSegments.map { segment in
+                    DiarizationRange(
+                        speakerID: "sortformer-\(speakerIndex)",
+                        startOffset: TimeInterval(segment.startTime),
+                        endOffset: TimeInterval(segment.endTime),
+                        qualityScore: segment.activity
+                    )
+                }
+            },
+            to: audioDuration
+        )
         .sorted { lhs, rhs in
             if lhs.startOffset == rhs.startOffset { return lhs.speakerID < rhs.speakerID }
             return lhs.startOffset < rhs.startOffset
@@ -157,13 +190,15 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
             return sortformerRanges
         }
 
-        let assignments = ExperimentalSortformerClustering.assignments(
-            embeddings: spans.map(\.embedding),
-            durations: spans.map(\.duration),
+        let plan = SortformerVotingPlan.make(spans: spans, minimumVotingDuration: Self.minimumVotingDuration)
+        let itemAssignments = ExperimentalSortformerClustering.assignments(
+            embeddings: plan.items.map(\.embedding),
+            durations: plan.items.map(\.duration),
             threshold: Self.clusteringThreshold,
             minimumClusterDuration: Self.minimumClusterDuration,
             maximumClusterCount: maximumClusterCount
         )
+        let assignments = plan.windowItems.map { itemAssignments[$0] }
         let clusteringFinishedAt = ProcessInfo.processInfo.systemUptime
         let index = EmbeddingSpanIndex(candidates: spans)
         let ranges = sortformerRanges.map { range in
@@ -179,7 +214,47 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
         timings.clusterCount = Set(assignments).count
         timings.total = ProcessInfo.processInfo.systemUptime - startedAt
         record(timings)
+        Self.writeDebugDumpIfRequested(sortformerRanges: sortformerRanges, spans: spans, assignments: assignments)
         return ranges
+    }
+
+    /// Developer aid: with `EARS_SORTFORMER_DEBUG_DUMP=<file.json>` set, writes the raw
+    /// Sortformer slot ranges, every embedding window with its vector, and the cluster
+    /// assignments, so thresholds and caps can be explored offline without rerunning models.
+    private static func writeDebugDumpIfRequested(
+        sortformerRanges: [DiarizationRange],
+        spans: [ExperimentalSortformerEmbeddingSpan],
+        assignments: [Int]
+    ) {
+        guard let path = ProcessInfo.processInfo.environment["EARS_SORTFORMER_DEBUG_DUMP"], !path.isEmpty else { return }
+        struct Window: Encodable {
+            var slot: String
+            var start: TimeInterval
+            var end: TimeInterval
+            var cluster: Int
+            var embedding: [Float]
+        }
+        struct Dump: Encodable {
+            var sortformerRanges: [DiarizationRange]
+            var windows: [Window]
+        }
+        let dump = Dump(
+            sortformerRanges: sortformerRanges,
+            windows: spans.enumerated().map { index, span in
+                Window(
+                    slot: span.sourceSpeakerID,
+                    start: span.startOffset,
+                    end: span.endOffset,
+                    cluster: assignments[index],
+                    embedding: span.embedding
+                )
+            }
+        )
+        do {
+            try JSONEncoder().encode(dump).write(to: URL(fileURLWithPath: path))
+        } catch {
+            logger.error("Sortformer debug dump failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func extractEmbeddings(

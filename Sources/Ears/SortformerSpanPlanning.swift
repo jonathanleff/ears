@@ -87,6 +87,73 @@ enum SortformerSpanPlanner {
     }
 }
 
+/// Which embedding windows get a vote in clustering.
+///
+/// WeSpeaker embeddings from windows under about two seconds are unreliable: on a real
+/// in-person session an adult's 1–2 s replies sat at cosine distance 0.89 from each other
+/// and pulled every window into one identity, even though Sortformer had separated the
+/// speakers into different slots. Windows of at least `minimumVotingDuration` cluster on
+/// their own embedding. Shorter windows inherit the identity of the nearest voting window
+/// from the same Sortformer slot, and a slot with no voting window pools its short windows
+/// into one duration-weighted item so a quiet participant still has a voice.
+struct SortformerVotingPlan {
+    struct Item: Equatable {
+        var embedding: [Float]
+        var duration: TimeInterval
+    }
+
+    var items: [Item]
+    /// Item index for each window, in the original span order.
+    var windowItems: [Int]
+
+    static func make(
+        spans: [ExperimentalSortformerEmbeddingSpan],
+        minimumVotingDuration: TimeInterval
+    ) -> SortformerVotingPlan {
+        var items: [Item] = []
+        var windowItems = [Int](repeating: -1, count: spans.count)
+        var votersBySlot: [String: [Int]] = [:]
+        for (index, span) in spans.enumerated() where span.duration >= minimumVotingDuration {
+            windowItems[index] = items.count
+            items.append(Item(embedding: span.embedding, duration: span.duration))
+            votersBySlot[span.sourceSpeakerID, default: []].append(index)
+        }
+
+        var pooledBySlot: [String: Int] = [:]
+        for (index, span) in spans.enumerated() where windowItems[index] < 0 {
+            if let voters = votersBySlot[span.sourceSpeakerID] {
+                let midpoint = (span.startOffset + span.endOffset) / 2
+                let nearest = voters.min { lhs, rhs in
+                    abs(spans[lhs].midpoint - midpoint) < abs(spans[rhs].midpoint - midpoint)
+                }!
+                windowItems[index] = windowItems[nearest]
+            } else {
+                let itemIndex: Int
+                if let existing = pooledBySlot[span.sourceSpeakerID] {
+                    itemIndex = existing
+                } else {
+                    itemIndex = items.count
+                    items.append(Item(embedding: [Float](repeating: 0, count: span.embedding.count), duration: 0))
+                    pooledBySlot[span.sourceSpeakerID] = itemIndex
+                }
+                // The clusterer normalizes on ingest, so a weighted sum is a weighted mean.
+                let unit = ExperimentalSortformerClustering.normalized(span.embedding)
+                let weight = Float(span.duration)
+                for k in unit.indices where k < items[itemIndex].embedding.count {
+                    items[itemIndex].embedding[k] += unit[k] * weight
+                }
+                items[itemIndex].duration += span.duration
+                windowItems[index] = itemIndex
+            }
+        }
+        return SortformerVotingPlan(items: items, windowItems: windowItems)
+    }
+}
+
+private extension ExperimentalSortformerEmbeddingSpan {
+    var midpoint: TimeInterval { (startOffset + endOffset) / 2 }
+}
+
 /// Looks up the embedding window closest to a range's midpoint, preferring windows cut
 /// from the same Sortformer slot.
 ///
