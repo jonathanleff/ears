@@ -1,6 +1,6 @@
 # Diarization validation
 
-TSK-55 added local speaker diarization for the system-audio channel with the microphone fixed as `Me`. TSK-207 made the diarized track follow the session's capture topology: **Call** diarizes system audio and keeps the microphone as `Me`; **In person** diarizes the microphone with an exact, user-set speaker count (`numSpeakers`) and never labels anyone `Me`. In measurement, FluidAudio's offline clusterer did not reliably respect `minSpeakers`/`maxSpeakers` (a 15-minute room session returned 2 speakers under `min=3`), and left unconstrained it collapsed a room into one cluster, so an exact count is required for in-person sessions.
+TSK-55 added local speaker diarization for the system-audio channel with the microphone fixed as `Me`. TSK-207 made the diarized track follow the session's capture topology: **Call** diarizes system audio and keeps the microphone as `Me`; **In person** diarizes the microphone with an exact, user-set speaker count (`numSpeakers`) and never labels anyone `Me`. In measurement, FluidAudio's offline clusterer did not reliably respect `minSpeakers`/`maxSpeakers` (a 15-minute room session returned 2 speakers under `min=3`), and left unconstrained it collapsed a room into one cluster, so an exact count is required for in-person sessions under VBx. TSK-71 made the Sortformer hybrid the default engine for both topologies; it treats the in-person count as an upper bound on identities, and Standard VBx stays selectable in Settings and is the automatic fallback.
 
 There is no live speaker pass during recording: rows on the diarized track remain labeled `Others` (calls) or `Speaker` (in person), and finalization applies the authoritative whole-call speaker assignments before the session is saved. The "Live P95" column in the validation record below is historical from the TSK-55 candidate.
 
@@ -12,21 +12,56 @@ Generate a 16 kHz mono fixture from two installed macOS system voices. It includ
 swift Scripts/generate-diarization-fixture.swift
 EARS_RUN_DIARIZATION_INTEGRATION=1 swift test --filter realModelDiarizationDetectsTwoFixtureSpeakers
 EARS_RUN_SORTFORMER_INTEGRATION=1 swift test --filter realExperimentalSortformerHybridDetectsTwoFixtureSpeakers
+EARS_RUN_CLUSTERING_BENCHMARK=1 swift test -c release -Xswiftc -enable-testing --filter BenchmarkScales
+EARS_RUN_SORTFORMER_LONG_BENCHMARK=1 /usr/bin/time -l swift test -c release -Xswiftc -enable-testing --filter realExperimentalSortformerLongRecordingStaysUnderRealTime
 ```
 
 The generated WAV is intentionally ignored by source control. The integration test passes when the real offline model returns timestamped ranges for at least two speakers.
 
-The experimental gate repeats the short fixture to exceed high-context Sortformer's approximately 30-second context window, then verifies that the Sortformer-boundary/WeSpeaker-clustering hybrid emits at least two timestamped speakers. Its optional fp16 model occupies approximately 252 MB locally.
+The Sortformer gate repeats the short fixture to exceed high-context Sortformer's approximately 30-second context window, then verifies that the Sortformer-boundary/WeSpeaker-clustering hybrid emits at least two timestamped speakers. Its fp16 model occupies approximately 252 MB locally and is installed by the standard Download and Verify Model flow.
 
-## Experimental hybrid configuration
+The long-recording gate tiles the fixture to `EARS_LONG_FIXTURE_MINUTES` (default 45) or, with `EARS_LONG_FIXTURE_AUDIO=<path>.caf`, diarizes a retained real track, prints `SORTFORMER_LONG_METRICS`, and requires a real-time factor below 1.0.
 
-- Sortformer preset: `highContextV2_1`, fp16, complete-buffer streaming-state processing.
+## Sortformer hybrid configuration
+
+- Sortformer preset: `highContextV2_1`, fp16, complete-buffer streaming-state processing. Audio is padded with silence to the next 27.2 s chunk boundary plus the 3.2 s right context before inference, because FluidAudio's loader drops a final chunk that lacks its right context; ranges are clipped back to the real duration. Before this, up to 30 s at the end of every recording had no speaker.
 - Embedding windows: non-overlapping single-speaker spans, 0.8–8 seconds each.
-- Clustering: duration-weighted centroid agglomeration, cosine-distance threshold 0.55.
-- Cleanup: clusters with under 10 seconds of clean speech merge into their nearest centroid.
-- UI: inference is selected before recording, while the saved session's labels can be hidden or restored afterward without inference or audio retention.
+- Voting: only windows of at least 2 seconds cluster on their own embedding. Shorter windows inherit the identity of the nearest voting window from the same Sortformer slot; a slot with no voting window pools its short windows into one duration-weighted item. Measured on a real in-person session, an adult's 1–2 s replies had embeddings at cosine distance 0.89 from each other and pulled every window into one identity, while the adult's one 2 s window sat at distance about 1.0 from every child window.
+- Clustering: duration-weighted centroid agglomeration, cosine-distance threshold 0.55, over a cached distance matrix with per-cluster nearest-neighbour tracking (TSK-71).
+- Cleanup: clusters with under 3 seconds of clean speech merge into their nearest centroid. The earlier 10 s rule erased any participant who mostly listened.
+- Speaker cap: an in-person `expectedSpeakerCount` is applied after cleanup as a maximum cluster count; the closest clusters keep merging until at most that many remain.
+- Safe bounds: audio over three hours or more than 6,000 embedding windows is refused before the expensive stage, and finalization falls back to Standard VBx with the refusal reason in the warning. The diarized track is retained whenever Sortformer fell back so the session can be re-run.
+- Timings: every Sortformer finalization logs `SORTFORMER_DIARIZATION_METRICS` (inference, window count, embedding extraction, clustering, total, real-time factor) and records the same fields under `timings` in `<session-id>.diarization.json` when debug retention is on.
+- UI: the engine is selected in Settings before recording, while the saved session's labels can be hidden or restored afterward without inference or audio retention.
 
-The retained first and second benchmark experiments scored 96.48% and 89.96% respectively on monotonically matched remote-word attribution proxies. second benchmark still split one real participant into two substantial identities; this is why the engine remains explicitly beta and why each finished transcript exposes a speaker-label switch.
+The retained first and second benchmark experiments scored 96.48% and 89.96% respectively on monotonically matched remote-word attribution proxies. second benchmark still split one real participant into two substantial identities; this is why Standard VBx remains selectable, why in-person sessions can pass a speaker cap, and why each finished transcript exposes a speaker-label switch.
+
+## TSK-71 scaling record
+
+Clustering used to recompute every pairwise centroid distance after each merge (cubic in the window count). The rewrite is bit-identical in output (verified against a verbatim copy of the old implementation in `Tests/EarsTests/SortformerClusteringTests.swift`) and scales quadratically. Machine: Apple M4 Max / 128 GB, macOS 26.6.2 (25G83), Xcode 26.6, `swift test -c release`, 256-dimensional synthetic embeddings with four speakers.
+
+| Date | n windows | Clustering old (ms) | Clustering new (ms) | Notes |
+|---|---:|---:|---:|---|
+| 2026-09-10 | 250 | 331.9 | 5.5 | |
+| 2026-09-10 | 500 | 2,620.3 | 19.6 | old ≈ 8× per doubling (cubic) |
+| 2026-09-10 | 1,000 | 20,912.1 | 78.0 | new ≈ 4× per doubling (quadratic) |
+| 2026-09-10 | 2,000 | not run (projected ≈ 167 s) | 307.3 | |
+| 2026-09-10 | 4,000 | not run (projected ≈ 1,340 s) | 1,246.4 | 64 MB distance matrix |
+
+Span planning (`singleSpeakerSpans` sweep and indexed `bestEmbeddingIndex`) at 16,000 Sortformer segments: 140.2 ms → 2.3 ms and 13.4 ms → 0.8 ms.
+
+The 6,000-window bound projects to roughly 2.8 s of clustering and a 144 MB matrix, well inside real time for the 80-plus minutes of clean speech such a count implies.
+
+End-to-end Sortformer finalization (inference, embedding extraction, clustering) through `realExperimentalSortformerLongRecordingStaysUnderRealTime`, `swift test -c release` under `/usr/bin/time -l`. The RSS delta subtracts the 119,685,120-byte baseline test process; the tiled run also holds 173 MB of samples in memory, and the real-track run is measured on a retained in-person microphone track.
+
+| Date | Input | Audio | Inference | Windows | Embedding | Clustering | Total post-call | RTF | Peak RSS delta | Result |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 2026-09-10 | Two-voice fixture tiled to 45 min | 2,709.3 s | 13.36 s | 608 | 8.17 s | 28.7 ms | 21.56 s | 0.008 | ≈1,467,908,096 bytes (1.37 GiB) | Pass, 2 speakers |
+| 2026-09-10 | Retained in-person microphone track, 84 min | 5,043.4 s | 24.34 s | 1,195 | 12.46 s | 114.8 ms | 37.02 s | 0.007 | ≈3,090,923,520 bytes (2.88 GiB) | Pass, 9 identities unconstrained |
+
+Follow-up on a 111 s in-person session (three people, one adult and two children, quiet room): before tail padding and voting, Sortformer output stopped at 84.8 s and every window merged into one identity. After: coverage to 110.98 s, the adult's five windows form their own identity, and the two children remain one identity because Sortformer assigned both to the same slot and their embeddings do not separate. Standard VBx forced to three speakers did no better on the same track (81 s in one identity, the adult split across the other two). Re-measured with the changes: tiled 45 min RTF 0.007 with 611 windows and 2 identities; the 84-minute track RTF 0.007 with 1,197 windows and 8 identities, both now covered to the final sample.
+
+Acceptance for TSK-71: clustering time grows no faster than quadratically with window count, total post-call diarization stays below real time for 30–60 minute recordings, and a workload past the safe bound falls back visibly while the transcript and the diarized track are preserved.
 
 ## Validation record
 
@@ -53,7 +88,9 @@ Before reproducing a clustering problem, enable **Settings → Diagnostics → R
 - `<session-id>.microphone.caf` — the 16 kHz microphone channel used for an In person session (also kept when a mode mismatch warning fires, or when capture was interrupted).
 - `<session-id>.diarization.json` — raw timestamped speaker ranges and quality scores, per-cluster summaries, whether the pass was authoritative, and any fallback warning.
 
-Only the diarized track is retained. Ears never silently substitutes one track for the other; instead finalization warns when the selected mode disagrees with observed track energy ("Recorded in call mode, but the system audio track was silent…" or "Recorded in in-person mode, but the system audio track carried sound…") and keeps both tracks. Energy is measured in audible seconds per track: a call needs at least 20 audible seconds on the microphone with at most 5 on system audio to be flagged, and an in-person session is flagged only when system audio carries at least 20 audible seconds and at least a fifth of the microphone's, so a notification chime or a short clip never trips it. Re-cluster a retained microphone track with `swift run DiarizeBackfill --num-speakers N <session-uuid>` (add `--apply` to write the result into the library), or rerun a retained CAF through the gated integration harness, then compare raw cluster IDs and ranges with the saved report before changing clustering thresholds. Delete the saved session when investigation is complete; session deletion removes every retained file.
+To see what Sortformer and the embedding stage produced for a track, run the gated long-recording test with `EARS_SORTFORMER_DEBUG_DUMP=<file.json>` and `EARS_LONG_FIXTURE_AUDIO=<path>.caf`: the dump holds the raw per-slot Sortformer ranges, every embedding window with its vector and cluster, and lets thresholds, voting rules, and caps be explored offline without rerunning the models.
+
+Only the diarized track is retained. Ears never silently substitutes one track for the other; instead finalization warns when the selected mode disagrees with observed track energy ("Recorded in call mode, but the system audio track was silent…" or "Recorded in in-person mode, but the system audio track carried sound…") and keeps both tracks. Energy is measured in audible seconds per track: a call needs at least 20 audible seconds on the microphone with at most 5 on system audio to be flagged, and an in-person session is flagged only when system audio carries at least 20 audible seconds and at least a fifth of the microphone's, so a notification chime or a short clip never trips it. Re-diarize a retained microphone track with `swift run DiarizeBackfill --engine sortformer|vbx --num-speakers N --output DIR <session-uuid>` (add `--apply` to write the result into the library; run both engines into different output directories to compare their transcripts), or rerun a retained CAF through the gated integration harness, then compare raw cluster IDs and ranges with the saved report before changing clustering thresholds. Delete the saved session when investigation is complete; session deletion removes every retained file.
 
 ## Privacy and limitations
 

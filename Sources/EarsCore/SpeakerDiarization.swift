@@ -39,17 +39,56 @@ public struct DiarizationSpeakerSummary: Codable, Hashable, Sendable {
     }
 }
 
+/// Stage timings for one whole-call speaker analysis (TSK-71), so long-recording
+/// performance is recorded from real sessions and not only from benchmarks.
+public struct DiarizationTimingReport: Codable, Hashable, Sendable {
+    public var audioDuration: TimeInterval
+    public var inference: TimeInterval
+    public var embeddingWindowCount: Int
+    public var embeddingExtraction: TimeInterval
+    public var clustering: TimeInterval
+    public var clusterCount: Int
+    public var total: TimeInterval
+
+    public var realTimeFactor: Double { audioDuration > 0 ? total / audioDuration : 0 }
+
+    public init(
+        audioDuration: TimeInterval,
+        inference: TimeInterval,
+        embeddingWindowCount: Int,
+        embeddingExtraction: TimeInterval,
+        clustering: TimeInterval,
+        clusterCount: Int,
+        total: TimeInterval
+    ) {
+        self.audioDuration = audioDuration
+        self.inference = inference
+        self.embeddingWindowCount = embeddingWindowCount
+        self.embeddingExtraction = embeddingExtraction
+        self.clustering = clustering
+        self.clusterCount = clusterCount
+        self.total = total
+    }
+}
+
 public struct DiarizationDiagnosticReport: Codable, Hashable, Sendable {
     public var isAuthoritative: Bool
     public var warning: String?
     public var ranges: [DiarizationRange]
     public var speakers: [DiarizationSpeakerSummary]
+    public var timings: DiarizationTimingReport?
 
-    public init(isAuthoritative: Bool, warning: String?, ranges: [DiarizationRange]) {
+    public init(
+        isAuthoritative: Bool,
+        warning: String?,
+        ranges: [DiarizationRange],
+        timings: DiarizationTimingReport? = nil
+    ) {
         self.isAuthoritative = isAuthoritative
         self.warning = warning
         self.ranges = ranges
         self.speakers = Self.summarize(ranges)
+        self.timings = timings
     }
 
     private static func summarize(_ ranges: [DiarizationRange]) -> [DiarizationSpeakerSummary] {

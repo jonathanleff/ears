@@ -1,12 +1,12 @@
 # Ears
 
-Ears is a private, local-first macOS meeting transcription app. It captures system audio and the microphone as separate channels, transcribes both with WhisperKit, and uses FluidAudio to separate speakers within each session. In **Call** mode the microphone is labeled **Me** and remote speakers are identified on the system-audio track; in **In person** mode everyone in the room is identified on the microphone track.
+Ears is a private, local-first macOS meeting transcription app. It captures system audio and the microphone as separate channels, transcribes both with WhisperKit, and separates speakers within each session with a Sortformer/WeSpeaker hybrid engine (FluidAudio's Standard VBx clusterer remains selectable and is the automatic fallback). In **Call** mode the microphone is labeled **Me** and remote speakers are identified on the system-audio track; in **In person** mode everyone in the room is identified on the microphone track.
 
 ## Requirements
 
 - Apple-silicon Mac running macOS 15 or newer
 - Full Xcode 16 or newer (the standalone Command Line Tools are insufficient for a macOS 15 app)
-- Approximately 1 GB of free disk space for the 626 MB Whisper model, approximately 129 MB of FluidAudio diarization assets, and app data; the optional Sortformer beta adds approximately 252 MB
+- Approximately 1 GB of free disk space for the 626 MB Whisper model, approximately 381 MB of speaker models (129 MB of FluidAudio assets plus the 252 MB Sortformer model), and app data
 
 ## Build and run
 
@@ -44,7 +44,7 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 
 - Click the Ears Dock icon or choose **Show Transcript** from the menu bar to bring the transcript window forward.
 - Press `⌥⌘R` or choose **Start Recording** from the menu bar.
-- Choose the capture mode before starting. **Call** is for headphones-on remote meetings: you are **Me** on the microphone and speakers on the system-audio track are separated. **In person** is for a room: everyone is on the microphone, so set how many people are present with the speaker stepper. FluidAudio only separates an exact number of voices, so an accurate count matters. The last mode and count are remembered for the next recording, and each session keeps the mode it started with.
+- Choose the capture mode before starting. **Call** is for headphones-on remote meetings: you are **Me** on the microphone and speakers on the system-audio track are separated. **In person** is for a room: everyone is on the microphone, so set how many people are present with the speaker stepper. The default Sortformer engine treats the count as an upper limit, while Standard VBx separates exactly that many voices, so an accurate count matters. The last mode and count are remembered for the next recording, and each session keeps the mode it started with.
 - Optionally choose **Context…** before starting. **This session only** applies a one-call draft; **Saved template** stores reusable context locally and remains selected for future calls. Starting never requires context.
 - Keep the transcript window open to see live, timestamped hypotheses. Speech on the diarized track stays labeled `Others` (calls) or `Speaker` (in person) while recording; dim text is still unstable.
 - Open **Coaching** to optionally enable Claude Code for the current call. Ears shows a consent sheet before sending applied context or finalized transcript text through Claude Code to its configured model provider; coaching is off again for every new call. Coaching is unavailable for in-person sessions because it treats the microphone as you.
@@ -84,11 +84,11 @@ Settings can enable an opt-in diagnostic report for each session. Reports are st
 
 The separate **Retain diarized audio for debugging** developer setting is off by default. When enabled, successful finalization moves the track that speaker analysis ran on into `Sessions/`: the system-audio channel to `<session-id>.diarization.caf` for calls, or the microphone channel to `<session-id>.microphone.caf` for in-person sessions. It also writes the model's timestamped ranges, quality scores, cluster summary, authoritative/fallback state, and warning to `<session-id>.diarization.json`. The retained track can contain sensitive speech; it remains local until the saved session is deleted, which removes every retained artifact.
 
-A retained microphone track can be re-clustered with the developer tool `swift run DiarizeBackfill --num-speakers N <session-uuid>`, which writes the result to the current directory (or `--output DIR`) and applies it to the library with `--apply`. Applying regenerates the transcript text and the `Speaker N` names from the new clusters, so any hand edits and speaker renames on that session are replaced. Use it for in-person meetings recorded in Call mode before the mode existed, or to try a different speaker count.
+A retained microphone track can be re-diarized with the developer tool `swift run DiarizeBackfill --engine sortformer|vbx --num-speakers N <session-uuid>`, which writes the result to the current directory (or `--output DIR`) and applies it to the library with `--apply`. The engine defaults to `vbx`, where the count is exact; with `sortformer` it is an upper limit. Applying regenerates the transcript text and the `Speaker N` names from the new clusters, so any hand edits and speaker renames on that session are replaced. Use it for in-person meetings recorded in Call mode before the mode existed, or to try a different speaker count.
 
-### Experimental Sortformer hybrid
+### Speaker analysis engine
 
-Settings can separately install and enable the optional high-context Sortformer beta for future recordings. Sortformer supplies whole-call speech boundaries; Ears extracts WeSpeaker embeddings from clean spans and clusters them without Sortformer's four-speaker ceiling. If the beta model is unavailable, returns no speech, or fails at runtime, Ears automatically uses the standard local VBx analysis and still saves the transcript. This setting does not enable preliminary live speaker labels and does not retain audio.
+**Sortformer hybrid** is the default for calls and in-person sessions. Sortformer supplies whole-call speech boundaries; Ears extracts WeSpeaker embeddings from clean spans and clusters them without Sortformer's four-speaker ceiling. For in-person sessions the speaker count is an upper limit on identities. Settings can switch future recordings to **Standard VBx**, FluidAudio's offline clusterer, which separates exactly the chosen count. If the Sortformer model is unavailable, finds no speech, fails at runtime, or the recording exceeds the engine's safe bound (three hours of audio or 6,000 embedding windows), Ears automatically uses Standard VBx, says so in the finalization warning, keeps the diarized track so the session can be re-run, and still saves the transcript. Each finished transcript shows which engine produced its labels. Neither engine provides live speaker labels during capture.
 
 See [Transcription validation](Docs/TranscriptionValidation.md) for the confidence policy and repeatable smoke/endurance procedure.
 See [Diarization validation](Docs/DiarizationValidation.md) for the two-voice fixture, real-model integration gate, performance record, and bounded-memory procedure.
@@ -99,7 +99,7 @@ See [Diarization validation](Docs/DiarizationValidation.md) for the two-voice fi
 - [FluidInference speaker diarization Core ML models](https://huggingface.co/FluidInference/speaker-diarization-coreml) are licensed CC BY 4.0. Model attribution: FluidInference.
 - [FluidInference streaming Sortformer Core ML model](https://huggingface.co/FluidInference/diar-streaming-sortformer-coreml), derived from NVIDIA Sortformer, is licensed under the NVIDIA Open Model License. Model attribution: NVIDIA and FluidInference.
 
-FluidAudio and its model assets are downloaded only during explicit standard or beta model setup. Audio, embeddings, speaker assignments, names, and transcripts remain on the Mac.
+FluidAudio and its model assets, including the NVIDIA-licensed Sortformer model, are downloaded only during the explicit Download and Verify Model setup in Settings. Audio, embeddings, speaker assignments, names, and transcripts remain on the Mac.
 
 ## Tests
 
