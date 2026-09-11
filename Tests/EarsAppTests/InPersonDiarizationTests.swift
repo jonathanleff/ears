@@ -3,6 +3,7 @@ import EarsCore
 import Foundation
 import Testing
 @testable import Ears
+@testable import EarsDiarization
 
 private actor RecordingDiarizationBackend: SpeakerDiarizationBackend {
     enum Failure: Error { case requested }

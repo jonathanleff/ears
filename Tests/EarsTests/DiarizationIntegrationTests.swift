@@ -3,6 +3,7 @@ import EarsCore
 import Foundation
 import Testing
 @testable import Ears
+@testable import EarsDiarization
 
 private func twoSpeakerFixtureSamples() throws -> [Float] {
     let fixture = URL(fileURLWithPath: #filePath)

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Ears
+@testable import EarsDiarization
 
 // MARK: - Reference oracle
 
