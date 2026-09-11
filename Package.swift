@@ -15,10 +15,20 @@ let package = Package(
     ],
     targets: [
         .target(name: "EarsCore"),
+        // Speaker-analysis backends shared by the app and the DiarizeBackfill tool.
+        .target(
+            name: "EarsDiarization",
+            dependencies: [
+                "EarsCore",
+                .product(name: "FluidAudio", package: "FluidAudio"),
+            ],
+            swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]
+        ),
         .executableTarget(
             name: "Ears",
             dependencies: [
                 "EarsCore",
+                "EarsDiarization",
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "WhisperKit", package: "WhisperKit"),
                 .product(name: "GoogleSignIn", package: "GoogleSignIn-iOS"),
@@ -29,11 +39,12 @@ let package = Package(
             name: "DiarizeBackfill",
             dependencies: [
                 "EarsCore",
+                "EarsDiarization",
                 .product(name: "FluidAudio", package: "FluidAudio"),
             ]
         ),
-        .testTarget(name: "EarsTests", dependencies: ["Ears"], exclude: ["Fixtures"]),
+        .testTarget(name: "EarsTests", dependencies: ["Ears", "EarsDiarization"], exclude: ["Fixtures"]),
         .testTarget(name: "EarsCoreTests", dependencies: ["EarsCore"]),
-        .testTarget(name: "EarsAppTests", dependencies: ["Ears"]),
+        .testTarget(name: "EarsAppTests", dependencies: ["Ears", "EarsDiarization"]),
     ]
 )

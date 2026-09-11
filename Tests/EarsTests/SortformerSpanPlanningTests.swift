@@ -2,6 +2,7 @@ import EarsCore
 import Foundation
 import Testing
 @testable import Ears
+@testable import EarsDiarization
 
 // MARK: - Reference implementations (pre-TSK-71, verbatim; do not optimize)
 

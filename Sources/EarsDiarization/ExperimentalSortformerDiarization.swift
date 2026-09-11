@@ -3,7 +3,7 @@ import FluidAudio
 import Foundation
 import os
 
-final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
+public final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend, @unchecked Sendable {
     static let clusteringThreshold: Float = 0.55
     /// Clusters lighter than this are absorbed into their nearest neighbour. Ten seconds
     /// erased any participant who mostly listened; three keeps a couple of clean replies.
@@ -31,7 +31,7 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
     private var prepared = false
     private var lastTimingReport: DiarizationTimingReport?
 
-    init(modelRoot: URL? = nil) {
+    public init(modelRoot: URL? = nil) {
         let root = modelRoot
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("Ears/Models", isDirectory: true)
@@ -39,7 +39,7 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
         embeddingModelDirectory = root.appendingPathComponent("FluidAudio", isDirectory: true)
     }
 
-    static func hasInstalledModels(in modelRoot: URL) -> Bool {
+    public static func hasInstalledModels(in modelRoot: URL) -> Bool {
         let model = "sortformer/v3/fp16/SortformerNvidiaHigh_v2.1.mlmodelc"
         let requiredPaths = [
             "sortformer/config.json",
@@ -55,7 +55,7 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
         }
     }
 
-    func prepareModels(allowDownload: Bool) async throws {
+    public func prepareModels(allowDownload: Bool) async throws {
         prepared = false
         ModelHub.offlineMode = !allowDownload
         defer { ModelHub.offlineMode = true }
@@ -72,7 +72,7 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
         prepared = true
     }
 
-    func diarize(samples: [Float], maximumClusterCount: Int? = nil) async throws -> [DiarizationRange] {
+    public func diarize(samples: [Float], maximumClusterCount: Int? = nil) async throws -> [DiarizationRange] {
         guard prepared else { throw ExperimentalSortformerError.modelsNotPrepared }
         return try performDiarization(samples: samples, maximumClusterCount: maximumClusterCount)
     }
@@ -80,18 +80,18 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
     /// `expectedSpeakerCount` is an upper bound here: clustering never yields more identities
     /// than the count, but it may yield fewer. The rare no-clean-speech path returns raw
     /// Sortformer slots (at most four) and cannot apply the cap.
-    func diarize(fileURL: URL, options: DiarizationOptions) async throws -> [DiarizationRange] {
+    public func diarize(fileURL: URL, options: DiarizationOptions) async throws -> [DiarizationRange] {
         guard prepared else { throw ExperimentalSortformerError.modelsNotPrepared }
         let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(fileURL)
         return try performDiarization(samples: samples, maximumClusterCount: options.expectedSpeakerCount)
     }
 
-    func resetSession() async {
+    public func resetSession() async {
         sortformer.reset()
         embeddingManager.speakerManager.reset()
     }
 
-    func lastTimings() async -> DiarizationTimingReport? {
+    public func lastTimings() async -> DiarizationTimingReport? {
         lastTimingReport
     }
 
@@ -291,7 +291,7 @@ final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationBackend,
     }
 }
 
-enum ExperimentalSortformerError: LocalizedError, Equatable {
+public enum ExperimentalSortformerError: LocalizedError, Equatable {
     case modelsNotInstalled
     case modelsNotPrepared
     case audioTooLong(duration: TimeInterval, limit: TimeInterval)
@@ -299,14 +299,14 @@ enum ExperimentalSortformerError: LocalizedError, Equatable {
 
     /// The TSK-71 safe-bound refusals, which are reported to the user verbatim so a fallback
     /// to the standard engine is never silent.
-    var isWorkloadBound: Bool {
+    public var isWorkloadBound: Bool {
         switch self {
         case .audioTooLong, .tooManyEmbeddingWindows: true
         case .modelsNotInstalled, .modelsNotPrepared: false
         }
     }
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .modelsNotInstalled:
             "The Sortformer speaker model is not installed. Choose Download and Verify Model in Settings."

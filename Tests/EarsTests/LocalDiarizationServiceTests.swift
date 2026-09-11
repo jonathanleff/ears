@@ -3,6 +3,7 @@ import Foundation
 import Testing
 import WhisperKit
 @testable import Ears
+@testable import EarsDiarization
 
 private actor FakeDiarizationBackend: SpeakerDiarizationBackend {
     enum Failure: Error { case requested }

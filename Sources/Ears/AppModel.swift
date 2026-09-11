@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import EarsCore
+import EarsDiarization
 import Foundation
 import UniformTypeIdentifiers
 
