@@ -169,6 +169,126 @@ private func candidates(for timeline: [DiarizationRange]) -> [ExperimentalSortfo
     #expect(windows(0, 0.5).isEmpty)
 }
 
+// MARK: - Voting plan and tail padding
+
+private func span(_ slot: String, _ start: TimeInterval, _ end: TimeInterval, _ embedding: [Float]) -> ExperimentalSortformerEmbeddingSpan {
+    ExperimentalSortformerEmbeddingSpan(sourceSpeakerID: slot, startOffset: start, endOffset: end, embedding: embedding)
+}
+
+// TSK-71: Windows of at least two seconds vote on their own embedding, in order.
+@Test func votingPlanGivesLongWindowsTheirOwnItems() {
+    let spans = [
+        span("sortformer-0", 0, 3, [1, 0, 0]),
+        span("sortformer-1", 3, 5.5, [0, 1, 0]),
+        span("sortformer-0", 6, 8, [0, 0, 1]),
+    ]
+    let plan = SortformerVotingPlan.make(spans: spans, minimumVotingDuration: 2)
+
+    #expect(plan.items == [
+        .init(embedding: [1, 0, 0], duration: 3),
+        .init(embedding: [0, 1, 0], duration: 2.5),
+        .init(embedding: [0, 0, 1], duration: 2),
+    ])
+    #expect(plan.windowItems == [0, 1, 2])
+}
+
+// TSK-71: A short window follows the nearest voting window of its own slot, never another slot's.
+@Test func votingPlanAttachesShortWindowsToNearestVoterInSlot() {
+    let spans = [
+        span("sortformer-0", 0, 3, [1, 0]),
+        span("sortformer-1", 3, 6, [0, 1]),
+        span("sortformer-0", 6.2, 7.2, [0.7, 0.7]),
+        span("sortformer-0", 20, 23, [1, 0.1]),
+        span("sortformer-0", 21.5, 22.5, [0, 0]),
+        span("sortformer-0", 40, 41, [0.5, 0.5]),
+    ]
+    let plan = SortformerVotingPlan.make(spans: spans, minimumVotingDuration: 2)
+
+    #expect(plan.items.count == 3)
+    #expect(plan.windowItems == [0, 1, 0, 2, 2, 2])
+}
+
+// TSK-71: A slot with only short windows becomes one duration-weighted item.
+@Test func votingPlanPoolsSlotsWithoutVoters() {
+    let spans = [
+        span("sortformer-0", 0, 4, [1, 0]),
+        span("sortformer-1", 5, 6, [0, 2]),
+        span("sortformer-1", 8, 9.5, [0, 0.5]),
+        span("sortformer-2", 10, 10.9, [3, 3]),
+    ]
+    let plan = SortformerVotingPlan.make(spans: spans, minimumVotingDuration: 2)
+
+    #expect(plan.items.count == 3)
+    #expect(plan.windowItems == [0, 1, 1, 2])
+    #expect(plan.items[1].duration == 2.5)
+    #expect(plan.items[1].embedding[0] == 0)
+    #expect(abs(plan.items[1].embedding[1] - 2.5) < 1e-6)
+    #expect(abs(plan.items[2].duration - 0.9) < 1e-9)
+    #expect(abs(plan.items[2].embedding[0] - Float(0.9 / 2.0.squareRoot())) < 1e-6)
+}
+
+// TSK-71: The in-person case that motivated voting: noisy short windows no longer merge a quiet adult into the child.
+@Test func votingPlanKeepsQuietParticipantSeparate() {
+    var random = SplitMix64(seed: 3)
+    func noisy(_ base: [Float], _ scale: Double) -> [Float] {
+        base.map { $0 + Float(random.nextGaussian() * scale) }
+    }
+    let child: [Float] = [1, 0, 0, 0]
+    let adult: [Float] = [0, 0, 1, 0]
+    var spans: [ExperimentalSortformerEmbeddingSpan] = []
+    var cursor: TimeInterval = 0
+    for turn in 0..<12 {
+        let long = turn % 2 == 0
+        let length: TimeInterval = long ? 3 : 1
+        spans.append(span("sortformer-0", cursor, cursor + length, noisy(child, long ? 0.05 : 0.9)))
+        cursor += length + 0.5
+    }
+    spans.append(span("sortformer-1", cursor, cursor + 2, noisy(adult, 0.05)))
+    cursor += 3
+    spans.append(span("sortformer-2", cursor, cursor + 1.2, noisy(adult, 0.3)))
+    cursor += 2
+    spans.append(span("sortformer-0", cursor, cursor + 1, noisy(child, 0.9)))
+
+    let plan = SortformerVotingPlan.make(spans: spans, minimumVotingDuration: 2)
+    let itemAssignments = ExperimentalSortformerClustering.assignments(
+        embeddings: plan.items.map(\.embedding),
+        durations: plan.items.map(\.duration),
+        threshold: ExperimentalSortformerDiarizationBackend.clusteringThreshold,
+        minimumClusterDuration: ExperimentalSortformerDiarizationBackend.minimumClusterDuration
+    )
+    let assignments = plan.windowItems.map { itemAssignments[$0] }
+
+    let childLabels = Set(spans.indices.filter { spans[$0].sourceSpeakerID == "sortformer-0" }.map { assignments[$0] })
+    let adultLabels = Set(spans.indices.filter { spans[$0].sourceSpeakerID != "sortformer-0" }.map { assignments[$0] })
+    #expect(childLabels.count == 1)
+    #expect(adultLabels.count == 1)
+    #expect(childLabels != adultLabels)
+}
+
+// TSK-71: Padding reaches the next chunk boundary plus the right context so the tail is diarized.
+@Test func sortformerPaddingCoversTheFinalChunk() {
+    let config = ExperimentalSortformerDiarizationBackend.sortformerConfig
+    let chunk = config.chunkLen * config.subsamplingFactor * config.melStride
+    let rightContext = config.chunkRightContext * config.subsamplingFactor * config.melStride
+    #expect(chunk == 435_200 && rightContext == 51_200)
+
+    #expect(ExperimentalSortformerDiarizationBackend.paddedSampleCount(for: 111 * 16_000) == 5 * chunk + rightContext + 16_000)
+    #expect(ExperimentalSortformerDiarizationBackend.paddedSampleCount(for: chunk) == chunk + rightContext + 16_000)
+    #expect(ExperimentalSortformerDiarizationBackend.paddedSampleCount(for: 1) == chunk + rightContext + 16_000)
+    for seconds in [0.5, 27.2, 27.3, 84.79, 84.81, 111, 5043.4] {
+        let count = Int(seconds * 16_000)
+        let padded = ExperimentalSortformerDiarizationBackend.paddedSampleCount(for: count)
+        #expect(padded >= count + rightContext)
+        #expect((padded - rightContext - 16_000) % chunk == 0)
+    }
+
+    let clipped = ExperimentalSortformerDiarizationBackend.clipped([
+        DiarizationRange(speakerID: "sortformer-0", startOffset: 100, endOffset: 112, qualityScore: 1),
+        DiarizationRange(speakerID: "sortformer-1", startOffset: 111.5, endOffset: 113, qualityScore: 1),
+    ], to: 111)
+    #expect(clipped.map(\.endOffset) == [111])
+}
+
 // TSK-71: Recorded scaling of span planning against segment count (opt-in).
 @Test func spanPlanningBenchmarkScalesWithRangeCount() {
     guard ProcessInfo.processInfo.environment["EARS_RUN_CLUSTERING_BENCHMARK"] == "1" else { return }
