@@ -27,7 +27,7 @@ Rejected candidates are omitted from the transcript. When local diagnostics are 
 
 ## Short smoke test
 
-Run this test with transcription diagnostics enabled and diarization debug audio retention disabled. Use a stopwatch or call recording timeline only for reference; do not retain test audio in Ears after successful finalization.
+Run this test with transcription diagnostics enabled and **Retain all captured audio** disabled. Use a stopwatch or call recording timeline only for reference; do not retain test audio in Ears after successful finalization.
 
 1. Start Ears and confirm both meters rest near zero during digital silence.
 2. Speak normally into the microphone for one minute; confirm only **Me** responds and the text is retained.
@@ -51,7 +51,7 @@ After finalization, inspect `~/Library/Application Support/Ears/Sessions/<sessio
 | Trailing-silence hallucinations | |
 | Finalized segments on inactive audio (see below) | |
 
-To replay a session's retained audio through the real finalization pipeline offline, enable diarization debug retention for the test session, then run the opt-in evaluation test. It prints every finalized segment with its measured activity, lists rejected candidates with reasons, and fails if any finalized text lacks activity:
+To replay a session's retained audio through the real finalization pipeline offline, enable **Retain all captured audio** for the test session, then run the opt-in evaluation test. It prints every finalized segment with its measured activity, lists rejected candidates with reasons, and fails if any finalized text lacks activity:
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \

@@ -266,7 +266,7 @@ public actor SessionStore {
     public func loadRecoveries(
         now: Date = Date(),
         excluding excludedIDs: Set<UUID> = [],
-        retainingSystemAudioForCompletedSessions: Bool = false
+        retainingAllCapturedAudioForCompletedSessions: Bool = false
     ) throws -> [RecoveryRecord] {
         try prepareDirectories()
         try purgeExpiredRecoveries(now: now, excluding: excludedIDs)
@@ -281,12 +281,18 @@ public actor SessionStore {
                 guard !excludedIDs.contains(record.session.id) else { continue }
                 if let completedSession = completedSessions[record.session.id] {
                     try save(completedSession)
-                    let diarizedSource = completedSession.captureTopology.diarizedSource
+                    let retention = CaptureTopologyAdvisor.retention(
+                        diarizedSource: completedSession.captureTopology.diarizedSource,
+                        hasTranscriptionWarning: false,
+                        hasDiarizationFailure: false,
+                        retainDebugAudio: retainingAllCapturedAudioForCompletedSessions,
+                        microphoneCaptureComplete: record.isMicrophoneCaptureComplete,
+                        hasMismatch: false
+                    )
                     try completeRecovery(
                         for: record.session.id,
-                        retainingSystemAudio: retainingSystemAudioForCompletedSessions && diarizedSource == .others,
-                        preserveMicrophoneAudio: !record.isMicrophoneCaptureComplete
-                            || (retainingSystemAudioForCompletedSessions && diarizedSource == .me)
+                        retainingSystemAudio: retention.retainSystemAudio,
+                        preserveMicrophoneAudio: retention.preserveMicrophoneAudio
                     )
                     continue
                 }
@@ -547,37 +553,75 @@ public enum RecoveryAudioInspector {
         hasMeaningfulAudio(at: URL(fileURLWithPath: path))
     }
 
+    /// How much of a recovery track was audible, when its last audible moment
+    /// was, and how long the track runs. The offset is what separates a remote
+    /// feed that carried sound and then died from one that never carried any.
+    public struct AudibleProfile: Equatable, Sendable {
+        public let audibleSeconds: TimeInterval
+        public let lastAudibleOffset: TimeInterval
+        public let duration: TimeInterval
+
+        public init(audibleSeconds: TimeInterval, lastAudibleOffset: TimeInterval, duration: TimeInterval) {
+            self.audibleSeconds = audibleSeconds
+            self.lastAudibleOffset = lastAudibleOffset
+            self.duration = duration
+        }
+
+        public static let empty = AudibleProfile(audibleSeconds: 0, lastAudibleOffset: 0, duration: 0)
+
+        /// A track that cannot be inspected but holds bytes is treated as fully
+        /// audible, so an unreadable file never reads as silence.
+        public static let unreadable = AudibleProfile(
+            audibleSeconds: .infinity,
+            lastAudibleOffset: .infinity,
+            duration: .infinity
+        )
+
+        static func saturated(_ duration: TimeInterval) -> AudibleProfile {
+            AudibleProfile(audibleSeconds: duration, lastAudibleOffset: duration, duration: duration)
+        }
+    }
+
+    /// Walks a recovery track once and reports its audible profile.
+    public static func audibleProfile(atPath path: String) -> AudibleProfile {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return .empty }
+        guard let file = try? AVAudioFile(forReading: url) else {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return size > 0 ? .unreadable : .empty
+        }
+        guard file.length > 0 else { return .empty }
+        let sampleRate = file.processingFormat.sampleRate
+        let capacity: AVAudioFrameCount = 16_384
+        guard sampleRate > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity) else {
+            return .saturated(Double(file.length) / max(1, sampleRate))
+        }
+        let duration = Double(file.length) / sampleRate
+        var audible: TimeInterval = 0
+        var lastAudibleOffset: TimeInterval = 0
+        while file.framePosition < file.length {
+            let chunkStart = file.framePosition
+            do {
+                try file.read(into: buffer, frameCount: capacity)
+            } catch {
+                return .saturated(duration)
+            }
+            guard buffer.frameLength > 0 else { break }
+            if bufferIsAudible(buffer) {
+                audible += Double(buffer.frameLength) / sampleRate
+                lastAudibleOffset = Double(chunkStart + AVAudioFramePosition(buffer.frameLength)) / sampleRate
+            }
+        }
+        return AudibleProfile(audibleSeconds: audible, lastAudibleOffset: lastAudibleOffset, duration: duration)
+    }
+
     /// Seconds of a recovery track whose ~1 s blocks carry signal above the
     /// activity floor. A notification chime or a stray blip contributes a
     /// second or two; a conversation contributes most of its length. Missing
     /// files are silent; unreadable non-empty files count as fully audible.
     public static func audibleDuration(atPath path: String) -> TimeInterval {
-        let url = URL(fileURLWithPath: path)
-        guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
-        guard let file = try? AVAudioFile(forReading: url) else {
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            return size > 0 ? .infinity : 0
-        }
-        guard file.length > 0 else { return 0 }
-        let sampleRate = file.processingFormat.sampleRate
-        let capacity: AVAudioFrameCount = 16_384
-        guard sampleRate > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity) else {
-            return Double(file.length) / max(1, sampleRate)
-        }
-        var audible: TimeInterval = 0
-        while file.framePosition < file.length {
-            do {
-                try file.read(into: buffer, frameCount: capacity)
-            } catch {
-                return Double(file.length) / sampleRate
-            }
-            guard buffer.frameLength > 0 else { break }
-            if bufferIsAudible(buffer) {
-                audible += Double(buffer.frameLength) / sampleRate
-            }
-        }
-        return audible
+        audibleProfile(atPath: path).audibleSeconds
     }
 
     private static func bufferIsAudible(_ buffer: AVAudioPCMBuffer) -> Bool {

@@ -80,9 +80,11 @@ final class AppModel: ObservableObject {
             Task { await transcriber.setDiagnosticsEnabled(enabled) }
         }
     }
-    @Published var diarizationDebugAudioEnabled = UserDefaults.standard.bool(forKey: "EarsDiarizationDebugAudioEnabled") {
+    /// Keeps both captured tracks on every session. The stored key keeps its
+    /// original name so a preference set before the rename still applies.
+    @Published var retainAllCapturedAudio = UserDefaults.standard.bool(forKey: "EarsDiarizationDebugAudioEnabled") {
         didSet {
-            UserDefaults.standard.set(diarizationDebugAudioEnabled, forKey: "EarsDiarizationDebugAudioEnabled")
+            UserDefaults.standard.set(retainAllCapturedAudio, forKey: "EarsDiarizationDebugAudioEnabled")
         }
     }
     /// Speaker-analysis engine for the next recording; each session keeps the engine it
@@ -989,7 +991,7 @@ final class AppModel: ObservableObject {
         }
         let captureEvents = captureDiagnosticEvents
         let diagnosticsEnabled = diagnosticsEnabled
-        let retainDebugAudio = diarizationDebugAudioEnabled
+        let retainDebugAudio = retainAllCapturedAudio
         let engine = sessionDiarizationEngine
         let diarizationReady = diarizationModelsReadyForSession
         if let coordinator = coachingCoordinator {
@@ -1679,7 +1681,7 @@ final class AppModel: ObservableObject {
                         diarizedSource: existing.captureTopology.diarizedSource,
                         hasTranscriptionWarning: false,
                         hasDiarizationFailure: false,
-                        retainDebugAudio: diarizationDebugAudioEnabled,
+                        retainDebugAudio: retainAllCapturedAudio,
                         microphoneCaptureComplete: record.isMicrophoneCaptureComplete,
                         hasMismatch: false
                     )
@@ -1760,7 +1762,7 @@ final class AppModel: ObservableObject {
                     hasTranscriptionWarning: false,
                     hasDiarizationFailure: (!diarization.isAuthoritative && diarizationModelsReadyForSession)
                         || diarizationResult.sortformerFellBack,
-                    retainDebugAudio: diarizationDebugAudioEnabled,
+                    retainDebugAudio: retainAllCapturedAudio,
                     microphoneCaptureComplete: record.isMicrophoneCaptureComplete,
                     hasMismatch: mismatchWarning != nil
                 )
@@ -1931,16 +1933,23 @@ final class AppModel: ObservableObject {
         systemURL: URL?
     ) async -> String? {
         guard let microphoneURL, let systemURL else { return nil }
-        let audible = await Task.detached(priority: .utility) {
+        let profiles = await Task.detached(priority: .utility) {
             (
-                microphone: RecoveryAudioInspector.audibleDuration(atPath: microphoneURL.path),
-                system: RecoveryAudioInspector.audibleDuration(atPath: systemURL.path)
+                microphone: RecoveryAudioInspector.audibleProfile(atPath: microphoneURL.path),
+                system: RecoveryAudioInspector.audibleProfile(atPath: systemURL.path)
             )
         }.value
+        // The longest track that could actually be measured stands in for the
+        // capture length: an unreadable track reports infinity and must drop out
+        // rather than disable the early-stop rule, and a truncated system file
+        // must not shrink the window it is compared against.
+        let measuredDurations = [profiles.microphone.duration, profiles.system.duration].filter(\.isFinite)
         return CaptureTopologyAdvisor.mismatchWarning(
             topology: topology,
-            microphoneAudibleSeconds: audible.microphone,
-            systemAudibleSeconds: audible.system
+            microphoneAudibleSeconds: profiles.microphone.audibleSeconds,
+            systemAudibleSeconds: profiles.system.audibleSeconds,
+            systemLastAudibleOffset: profiles.system.lastAudibleOffset,
+            captureDurationSeconds: measuredDurations.max() ?? .infinity
         )
     }
 
@@ -2080,7 +2089,7 @@ final class AppModel: ObservableObject {
         for sessionID: UUID,
         enabled: Bool? = nil
     ) async -> String? {
-        guard enabled ?? diarizationDebugAudioEnabled else { return nil }
+        guard enabled ?? retainAllCapturedAudio else { return nil }
         let report = DiarizationDiagnosticReport(
             isAuthoritative: finalization.isAuthoritative,
             warning: finalization.warning,
@@ -2203,7 +2212,7 @@ final class AppModel: ObservableObject {
             .union(activeRecovery.map { Set([$0.session.id]) } ?? [])
         recoveries = try await store.loadRecoveries(
             excluding: excludedIDs,
-            retainingSystemAudioForCompletedSessions: diarizationDebugAudioEnabled
+            retainingAllCapturedAudioForCompletedSessions: retainAllCapturedAudio
         )
     }
 
