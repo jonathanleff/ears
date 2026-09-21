@@ -72,18 +72,85 @@ import Testing
         microphoneCaptureComplete: true,
         hasMismatch: false
     )
-    let debugRoom = CaptureTopologyAdvisor.retention(
-        diarizedSource: .me,
-        hasTranscriptionWarning: false,
-        hasDiarizationFailure: false,
-        retainDebugAudio: true,
-        microphoneCaptureComplete: true,
-        hasMismatch: false
-    )
-
     #expect(call == .init(retainSystemAudio: true, preserveMicrophoneAudio: false))
     #expect(room == .init(retainSystemAudio: false, preserveMicrophoneAudio: true))
-    #expect(debugRoom == .init(retainSystemAudio: false, preserveMicrophoneAudio: true))
+}
+
+// Keeping only the diarized track is what made the 2026-09-21 room meetings
+// unrecoverable: that track already had labels, and the other one was deleted.
+@Test func retainingAllCapturedAudioKeepsBothTracks() {
+    for source in AudioSource.allCases {
+        let decision = CaptureTopologyAdvisor.retention(
+            diarizedSource: source,
+            hasTranscriptionWarning: false,
+            hasDiarizationFailure: false,
+            retainDebugAudio: true,
+            microphoneCaptureComplete: true,
+            hasMismatch: false
+        )
+        #expect(decision == .init(retainSystemAudio: true, preserveMicrophoneAudio: true))
+    }
+}
+
+// The Ways of Working session: 56 audible system seconds, all inside the first
+// two minutes of a 28-minute call, clears the silence bar but separated nobody.
+@Test func callModeWithSystemTrackThatStopsEarlyWarns() {
+    let warning = CaptureTopologyAdvisor.mismatchWarning(
+        topology: .remoteCall,
+        microphoneAudibleSeconds: 28 * 60,
+        systemAudibleSeconds: 56,
+        systemLastAudibleOffset: 120,
+        captureDurationSeconds: 1694
+    )
+
+    #expect(warning == CaptureTopologyAdvisor.callModeEarlyStopWarning)
+}
+
+// The ELT session: a hybrid call whose remote side carried sound throughout.
+@Test func callModeWithSystemTrackSpanningTheCallDoesNotWarn() {
+    #expect(CaptureTopologyAdvisor.mismatchWarning(
+        topology: .remoteCall,
+        microphoneAudibleSeconds: 59 * 60,
+        systemAudibleSeconds: 1099,
+        systemLastAudibleOffset: 3500,
+        captureDurationSeconds: 3556
+    ) == nil)
+}
+
+@Test func callModeEarlyStopNeedsDistributionAndALongCapture() {
+    // Totals alone cannot tell an early stop from a healthy call.
+    #expect(CaptureTopologyAdvisor.mismatchWarning(
+        topology: .remoteCall,
+        microphoneAudibleSeconds: 28 * 60,
+        systemAudibleSeconds: 56
+    ) == nil)
+    // A short call legitimately ends soon after the remote side speaks.
+    #expect(CaptureTopologyAdvisor.mismatchWarning(
+        topology: .remoteCall,
+        microphoneAudibleSeconds: 60,
+        systemAudibleSeconds: 20,
+        systemLastAudibleOffset: 10,
+        captureDurationSeconds: 120
+    ) == nil)
+    // An unreadable track reports infinity and must not trip the rule.
+    #expect(CaptureTopologyAdvisor.mismatchWarning(
+        topology: .remoteCall,
+        microphoneAudibleSeconds: .infinity,
+        systemAudibleSeconds: 56,
+        systemLastAudibleOffset: 120,
+        captureDurationSeconds: .infinity
+    ) == nil)
+}
+
+// A fully silent system track is the in-person case, not a dead remote feed.
+@Test func callModeSilentSystemTrackOutranksEarlyStop() {
+    #expect(CaptureTopologyAdvisor.mismatchWarning(
+        topology: .remoteCall,
+        microphoneAudibleSeconds: 18 * 60,
+        systemAudibleSeconds: 2,
+        systemLastAudibleOffset: 5,
+        captureDurationSeconds: 1068
+    ) == CaptureTopologyAdvisor.callModeMismatchWarning)
 }
 
 @Test func retentionKeepsBothTracksOnMismatch() {

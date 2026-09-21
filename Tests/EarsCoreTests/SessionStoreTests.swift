@@ -159,7 +159,7 @@ import Testing
     completed.status = .ready
     try await store.save(completed)
 
-    let recoveries = try await store.loadRecoveries(retainingSystemAudioForCompletedSessions: false)
+    let recoveries = try await store.loadRecoveries(retainingAllCapturedAudioForCompletedSessions: false)
 
     #expect(recoveries.isEmpty)
     #expect(try Data(contentsOf: await store.retainedMicrophoneAudioURL(for: interrupted.id)) == Data("microphone".utf8))
@@ -185,10 +185,12 @@ import Testing
     completed.status = .ready
     try await store.save(completed)
 
-    let recoveries = try await store.loadRecoveries(retainingSystemAudioForCompletedSessions: true)
+    let recoveries = try await store.loadRecoveries(retainingAllCapturedAudioForCompletedSessions: true)
 
     #expect(recoveries.isEmpty)
     #expect(try Data(contentsOf: await store.retainedSystemAudioURL(for: completed.id)) == Data("system".utf8))
+    // Both tracks are kept, so a session recorded in the wrong mode stays recoverable.
+    #expect(try Data(contentsOf: await store.retainedMicrophoneAudioURL(for: completed.id)) == Data("microphone".utf8))
     #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
 }
 
@@ -214,7 +216,7 @@ import Testing
     completed.status = .ready
     try await store.save(completed)
 
-    let recoveries = try await store.loadRecoveries(retainingSystemAudioForCompletedSessions: true)
+    let recoveries = try await store.loadRecoveries(retainingAllCapturedAudioForCompletedSessions: true)
 
     #expect(recoveries.isEmpty)
     #expect(try Data(contentsOf: await store.retainedSystemAudioURL(for: completed.id)) == Data("system".utf8))
@@ -792,6 +794,82 @@ private func writeAudio(samples: [Float], to url: URL) throws {
     let expectedMixedSeconds: TimeInterval = 2 * 16_384 / 16_000
     #expect(RecoveryAudioInspector.audibleDuration(atPath: mixed.path) == expectedMixedSeconds)
     #expect(RecoveryAudioInspector.audibleDuration(atPath: root.appendingPathComponent("missing.caf").path) == 0)
+}
+
+// The early-stop rule reads WHEN a track last carried sound, not just how much,
+// so the offset and duration it depends on need asserting directly.
+@Test func audibleProfileReportsWhenATrackLastCarriedSound() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let chunk: TimeInterval = 16_384 / 16_000
+    let tolerance: TimeInterval = 0.0001
+
+    // One audible chunk, then four silent ones: a remote feed that died early.
+    let earlyStop = root.appendingPathComponent("early.caf")
+    try writeAudio(
+        samples: Array(repeating: 0.25, count: 16_384) + Array(repeating: 0, count: 4 * 16_384),
+        to: earlyStop
+    )
+    let early = RecoveryAudioInspector.audibleProfile(atPath: earlyStop.path)
+
+    #expect(abs(early.audibleSeconds - chunk) < tolerance)
+    #expect(abs(early.lastAudibleOffset - chunk) < tolerance)
+    #expect(abs(early.duration - 5 * chunk) < tolerance)
+    #expect(early.lastAudibleOffset < early.duration * CaptureTopologyAdvisor.systemEarlyStopFraction)
+
+    // Sound all the way through must never read as an early stop.
+    let throughout = root.appendingPathComponent("throughout.caf")
+    try writeAudio(samples: Array(repeating: 0.25, count: 5 * 16_384), to: throughout)
+    let full = RecoveryAudioInspector.audibleProfile(atPath: throughout.path)
+
+    #expect(abs(full.lastAudibleOffset - full.duration) < tolerance)
+    #expect(full.lastAudibleOffset >= full.duration * CaptureTopologyAdvisor.systemEarlyStopFraction)
+
+    // A silent track has no last audible moment but still has a length.
+    let silent = root.appendingPathComponent("silent.caf")
+    try writeAudio(samples: Array(repeating: 0, count: 2 * 16_384), to: silent)
+    let quiet = RecoveryAudioInspector.audibleProfile(atPath: silent.path)
+
+    #expect(quiet.audibleSeconds == 0)
+    #expect(quiet.lastAudibleOffset == 0)
+    #expect(abs(quiet.duration - 2 * chunk) < tolerance)
+
+    // Sentinels: a missing track is silent, an unreadable non-empty one is fully
+    // audible, so an unreadable file can never be mistaken for silence.
+    #expect(RecoveryAudioInspector.audibleProfile(atPath: root.appendingPathComponent("missing.caf").path) == .empty)
+    let unreadable = root.appendingPathComponent("unreadable.caf")
+    try Data("not audio at all".utf8).write(to: unreadable)
+    #expect(RecoveryAudioInspector.audibleProfile(atPath: unreadable.path) == .unreadable)
+    #expect(RecoveryAudioInspector.audibleDuration(atPath: unreadable.path) == .infinity)
+}
+
+// The rerouted cleanup in loadRecoveries must keep both tracks for an in-person
+// session too, not just the call-mode case covered above.
+@Test func completedRecoveryCleanupKeepsBothTracksForInPersonSessions() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let interrupted = TranscriptSession(status: .interrupted, captureTopology: .inPerson)
+    let urls = try await store.audioURLs(for: interrupted.id)
+    try Data("microphone".utf8).write(to: urls.microphone)
+    try Data("system".utf8).write(to: urls.system)
+    try await store.writeRecovery(RecoveryRecord(
+        session: interrupted,
+        microphoneAudioPath: urls.microphone.path,
+        systemAudioPath: urls.system.path,
+        audioActivityState: .meaningful
+    ))
+    var completed = interrupted
+    completed.status = .ready
+    try await store.save(completed)
+
+    let recoveries = try await store.loadRecoveries(retainingAllCapturedAudioForCompletedSessions: true)
+
+    #expect(recoveries.isEmpty)
+    #expect(try Data(contentsOf: await store.retainedMicrophoneAudioURL(for: completed.id)) == Data("microphone".utf8))
+    #expect(try Data(contentsOf: await store.retainedSystemAudioURL(for: completed.id)) == Data("system".utf8))
+    #expect(!FileManager.default.fileExists(atPath: urls.microphone.deletingLastPathComponent().path))
 }
 
 // TSK-207: Renaming an in-person speaker rewrites the microphone-sourced prefixes.
