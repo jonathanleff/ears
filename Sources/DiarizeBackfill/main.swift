@@ -101,7 +101,46 @@ final class ProgressTracker: @unchecked Sendable {
     }
 }
 
-var vbxManager: OfflineDiarizerManager?
+/// Caches the loaded VBx models and builds a manager per track. The manager is
+/// not Sendable, so it has to stay local to the call that uses it; this mirrors
+/// `FluidAudioDiarizationBackend` in the app, which builds one per finalization.
+final class VBxEngine: @unchecked Sendable {
+    private let config: OfflineDiarizerConfig
+    private let models: OfflineDiarizerModels
+
+    private init(config: OfflineDiarizerConfig, models: OfflineDiarizerModels) {
+        self.config = config
+        self.models = models
+    }
+
+    /// Loads the models off the main actor so they never become main-actor
+    /// isolated state that cannot be handed to the concurrent diarizer.
+    static func load(config: OfflineDiarizerConfig, modelDirectory: URL) async throws -> VBxEngine {
+        VBxEngine(config: config, models: try await OfflineDiarizerModels.load(from: modelDirectory))
+    }
+
+    func diarize(_ url: URL) async throws -> [DiarizationRange] {
+        let progress = ProgressTracker()
+        let manager = OfflineDiarizerManager(config: config)
+        manager.initialize(models: models)
+        let result = try await manager.process(url) { done, total in
+            let percent = Int(Double(done) / Double(max(1, total)) * 100)
+            if let milestone = progress.advance(to: percent) {
+                log("    \(milestone)% (\(done)/\(total) chunks)")
+            }
+        }
+        return result.segments.map { segment in
+            DiarizationRange(
+                speakerID: segment.speakerId,
+                startOffset: TimeInterval(segment.startTimeSeconds),
+                endOffset: TimeInterval(segment.endTimeSeconds),
+                qualityScore: segment.qualityScore
+            )
+        }
+    }
+}
+
+var vbxEngine: VBxEngine?
 var sortformerBackend: ExperimentalSortformerDiarizationBackend?
 ModelHub.offlineMode = true
 switch engine {
@@ -112,11 +151,8 @@ case .fluidAudioVBx:
     config.clustering.maxSpeakers = maxSpeakers
     config.clustering.numSpeakers = numSpeakers
     log("Engine: Standard VBx. Clustering: threshold=\(config.clustering.threshold) min=\(minSpeakers.map(String.init) ?? "-") max=\(maxSpeakers.map(String.init) ?? "-") num=\(numSpeakers.map(String.init) ?? "-")")
-    let manager = OfflineDiarizerManager(config: config)
     log("Loading offline diarization models from \(modelDirectory.path)…")
-    let models = try await OfflineDiarizerModels.load(from: modelDirectory)
-    manager.initialize(models: models)
-    vbxManager = manager
+    vbxEngine = try await VBxEngine.load(config: config, modelDirectory: modelDirectory)
 case .sortformerHybrid:
     if clusteringThreshold != nil || minSpeakers != nil || maxSpeakers != nil {
         log("Note: --threshold, --min-speakers, and --max-speakers only apply to --engine vbx.")
@@ -138,22 +174,8 @@ encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
 /// Diarizes one retained track with the engine chosen on the command line.
 @MainActor
 func diarize(_ url: URL, speakerCount: Int?) async throws -> (ranges: [DiarizationRange], timings: DiarizationTimingReport?) {
-    if let vbxManager {
-        let progress = ProgressTracker()
-        let result = try await vbxManager.process(url) { done, total in
-            let percent = Int(Double(done) / Double(max(1, total)) * 100)
-            if let milestone = progress.advance(to: percent) {
-                log("    \(milestone)% (\(done)/\(total) chunks)")
-            }
-        }
-        return (result.segments.map { segment in
-            DiarizationRange(
-                speakerID: segment.speakerId,
-                startOffset: TimeInterval(segment.startTimeSeconds),
-                endOffset: TimeInterval(segment.endTimeSeconds),
-                qualityScore: segment.qualityScore
-            )
-        }, nil)
+    if let vbxEngine {
+        return (try await vbxEngine.diarize(url), nil)
     } else if let sortformerBackend {
         await sortformerBackend.resetSession()
         let ranges = try await sortformerBackend.diarize(
@@ -207,9 +229,11 @@ for identifier in identifiers {
         } else {
             log("    Speaker echo: none detected.")
         }
-        var tracks: [AudioSource: TrackDiarization] = [:]
+        // Qualified: FluidAudio also exports an `AudioSource`, and this file
+        // imports both modules.
+        var tracks: [EarsCore.AudioSource: TrackDiarization] = [:]
         var timings: [DiarizationTimingReport] = []
-        for (source, url) in [(AudioSource.others, systemURL), (.me, microphoneURL)] {
+        for (source, url) in [(EarsCore.AudioSource.others, systemURL), (.me, microphoneURL)] {
             guard echo.segments.contains(where: { $0.source == source }) else {
                 log("    \(url.lastPathComponent): no transcribed speech, skipped.")
                 continue
