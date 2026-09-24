@@ -11,7 +11,7 @@ Ears is a private, local-first macOS meeting transcription app. It captures syst
 ## Build and run
 
 1. Install Xcode from the Mac App Store, launch it once, and accept its license.
-2. Select it: `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`.
+2. Select it: `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`. The build script finds Xcode on its own, but selecting it also lets `swift build` and `swift test` run directly.
 3. From this directory, run `./Scripts/build-app.sh`.
 4. Open `dist/Ears.app`.
 5. In Settings, download the local model and grant Microphone, System Audio Recording, and Accessibility permissions.

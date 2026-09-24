@@ -11,6 +11,32 @@ app_identifier_prefix="${APP_IDENTIFIER_PREFIX:-$apple_team_id}"
 output_root="$repo_root/dist"
 app="$output_root/Ears.app"
 
+# The app target uses SwiftUI macros, whose compiler plugins ship only with
+# Xcode. Under the Command Line Tools toolchain the build fails with "external
+# macro implementation type 'SwiftUIMacros.StateMacro' could not be found", so
+# resolve a real Xcode toolchain here instead of leaving it to the caller. A
+# Developer directory belongs to Xcode, rather than the Command Line Tools,
+# when it contains a Platforms directory.
+if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+    for candidate in "$(xcode-select --print-path 2>/dev/null || true)" /Applications/Xcode.app/Contents/Developer; do
+        if [[ -n "$candidate" && -d "$candidate/Platforms/MacOSX.platform" ]]; then
+            export DEVELOPER_DIR="$candidate"
+            break
+        fi
+    done
+fi
+
+if [[ -z "${DEVELOPER_DIR:-}" || ! -d "$DEVELOPER_DIR/Platforms/MacOSX.platform" ]]; then
+    echo "Ears needs a full Xcode toolchain: the Command Line Tools do not ship the SwiftUI macro plugins the app target uses." >&2
+    if [[ -n "${DEVELOPER_DIR:-}" ]]; then
+        echo "DEVELOPER_DIR is set to $DEVELOPER_DIR, which is not an Xcode Developer directory." >&2
+    fi
+    echo "Install Xcode, then run 'sudo xcode-select -s /Applications/Xcode.app/Contents/Developer', or set DEVELOPER_DIR to its Developer directory." >&2
+    exit 1
+fi
+
+echo "Xcode toolchain: $DEVELOPER_DIR"
+
 if [[ -n "$google_client_id" || -n "$google_reversed_client_id" ]]; then
     if [[ -z "$google_client_id" || -z "$google_reversed_client_id" ]]; then
         echo "Google Docs packaging requires both GOOGLE_CLIENT_ID and GOOGLE_REVERSED_CLIENT_ID." >&2
