@@ -122,18 +122,31 @@ public struct DiarizationDiagnosticReport: Codable, Hashable, Sendable {
 }
 
 public struct SpeakerIDRegistry: Sendable {
+    /// The single speaker an automatic session finds on the microphone: the
+    /// person wearing the headset or sitting at the laptop.
+    public static let meSpeakerID = "me"
+    /// System-audio speakers, and every speaker of a legacy single-track session.
+    public static let remotePrefix = "remote"
+    /// Microphone speakers of an automatic session.
+    public static let roomPrefix = "room"
+
     private var canonicalIDs: [String: String] = [:]
+    private var nextNumber = 1
 
     public init() {}
 
-    public mutating func canonicalID(for modelID: String) -> String {
-        if let existing = canonicalIDs[modelID] { return existing }
-        let canonical = "remote-\(canonicalIDs.count + 1)"
-        canonicalIDs[modelID] = canonical
+    /// Numbers are shared across prefixes, so `remote-1` and `room-2` never both
+    /// render as "Speaker 1".
+    public mutating func canonicalID(for modelID: String, prefix: String = remotePrefix) -> String {
+        let key = "\(prefix)\u{1F}\(modelID)"
+        if let existing = canonicalIDs[key] { return existing }
+        let canonical = "\(prefix)-\(nextNumber)"
+        nextNumber += 1
+        canonicalIDs[key] = canonical
         return canonical
     }
 
-    public mutating func canonicalize(_ ranges: [DiarizationRange]) -> [DiarizationRange] {
+    public mutating func canonicalize(_ ranges: [DiarizationRange], prefix: String = remotePrefix) -> [DiarizationRange] {
         ranges
             .sorted { lhs, rhs in
                 if lhs.startOffset == rhs.startOffset { return lhs.speakerID < rhs.speakerID }
@@ -141,12 +154,118 @@ public struct SpeakerIDRegistry: Sendable {
             }
             .map { range in
                 DiarizationRange(
-                    speakerID: canonicalID(for: range.speakerID),
+                    speakerID: canonicalID(for: range.speakerID, prefix: prefix),
                     startOffset: range.startOffset,
                     endOffset: range.endOffset,
                     qualityScore: range.qualityScore
                 )
             }
+    }
+
+    /// Canonicalizes every diarized track with one numbering, in order of first
+    /// appearance across the whole session. Each track's model IDs stay
+    /// distinct even when both engines returned the same raw label. With
+    /// `soleMicrophoneSpeakerIsMe`, a microphone that carried exactly one voice
+    /// is `me` and takes no number.
+    public static func canonicalizeTracks(
+        _ tracks: [AudioSource: [DiarizationRange]],
+        microphonePrefix: String = remotePrefix,
+        soleMicrophoneSpeakerIsMe: Bool = false
+    ) -> [AudioSource: [DiarizationRange]] {
+        let microphoneIsMe = soleMicrophoneSpeakerIsMe
+            && Set((tracks[.me] ?? []).map(\.speakerID)).count == 1
+        let ordered = tracks
+            .flatMap { source, ranges in ranges.map { (source: source, range: $0) } }
+            .sorted { lhs, rhs in
+                if lhs.range.startOffset != rhs.range.startOffset { return lhs.range.startOffset < rhs.range.startOffset }
+                if lhs.source != rhs.source { return lhs.source.rawValue < rhs.source.rawValue }
+                return lhs.range.speakerID < rhs.range.speakerID
+            }
+        var registry = SpeakerIDRegistry()
+        var result = tracks.mapValues { _ in [DiarizationRange]() }
+        for (source, range) in ordered {
+            var canonical = range
+            if source == .me, microphoneIsMe {
+                canonical.speakerID = meSpeakerID
+            } else {
+                canonical.speakerID = registry.canonicalID(
+                    for: range.speakerID,
+                    prefix: source == .me ? microphonePrefix : remotePrefix
+                )
+            }
+            result[source, default: []].append(canonical)
+        }
+        return result
+    }
+}
+
+/// One track's whole-call speaker analysis, as handed to `SessionSpeakerAttribution`.
+public struct TrackDiarization: Sendable, Equatable {
+    public var ranges: [DiarizationRange]
+    public var isAuthoritative: Bool
+
+    public init(ranges: [DiarizationRange], isAuthoritative: Bool) {
+        self.ranges = ranges
+        self.isAuthoritative = isAuthoritative
+    }
+}
+
+/// Turns per-track diarization into labeled transcript segments for a session.
+/// Automatic sessions diarize both tracks; microphone speakers that turn out to
+/// be remote participants heard through the speakers are dropped before
+/// numbering, and a microphone that carried one voice is labeled `Me`.
+public enum SessionSpeakerAttribution {
+    public struct Outcome: Sendable, Equatable {
+        public var segments: [TranscriptSegment]
+        /// Canonical ranges of every diarized track, echo speakers excluded.
+        public var ranges: [DiarizationRange]
+        public var echoSpeakerCount: Int
+    }
+
+    /// - Parameters:
+    ///   - segments: transcript segments, already passed through `RemoteEchoFilter`
+    ///     when `echo` is supplied.
+    ///   - tracks: the diarization of each track that was analysed. A track that
+    ///     was not analysed passes through unlabeled.
+    public static func attribute(
+        _ segments: [TranscriptSegment],
+        tracks: [AudioSource: TrackDiarization],
+        topology: CaptureTopology,
+        echo: RemoteEchoFilter.Result? = nil
+    ) -> Outcome {
+        var segments = segments
+        var rangesBySource = tracks.mapValues(\.ranges)
+        var echoSpeakerCount = 0
+        if let echo, let offset = echo.trackOffset, let microphoneRanges = rangesBySource[.me] {
+            let echoIDs = RemoteEchoFilter.echoSpeakerIDs(in: microphoneRanges, echoIntervals: echo.echoIntervals)
+            if !echoIDs.isEmpty {
+                let echoRanges = microphoneRanges.filter { echoIDs.contains($0.speakerID) }
+                let keptRanges = microphoneRanges.filter { !echoIDs.contains($0.speakerID) }
+                segments = RemoteEchoFilter.removingEchoSpeakerSpeech(
+                    from: segments,
+                    echoRanges: echoRanges,
+                    keptRanges: keptRanges,
+                    trackOffset: offset
+                )
+                rangesBySource[.me] = keptRanges
+                echoSpeakerCount = echoIDs.count
+            }
+        }
+        let canonical = SpeakerIDRegistry.canonicalizeTracks(
+            rangesBySource,
+            microphonePrefix: topology == .automatic ? SpeakerIDRegistry.roomPrefix : SpeakerIDRegistry.remotePrefix,
+            soleMicrophoneSpeakerIsMe: topology == .automatic
+        )
+        let tentativeSources = Set(tracks.compactMap { source, track in track.isAuthoritative ? nil : source })
+        var aligned = SpeakerAttributor.align(segments, tracks: canonical, tentativeSources: tentativeSources)
+        if !tentativeSources.isEmpty {
+            aligned = SpeakerAttributor.markAssignmentsLowConfidence(aligned, sources: tentativeSources)
+        }
+        let ranges = canonical.values.flatMap { $0 }.sorted { lhs, rhs in
+            if lhs.startOffset == rhs.startOffset { return lhs.speakerID < rhs.speakerID }
+            return lhs.startOffset < rhs.startOffset
+        }
+        return Outcome(segments: aligned, ranges: ranges, echoSpeakerCount: echoSpeakerCount)
     }
 }
 
@@ -165,21 +284,36 @@ public enum SpeakerAttributor {
         tentative: Bool,
         diarizedSource: AudioSource = .others
     ) -> [TranscriptSegment] {
+        align(segments, tracks: [diarizedSource: ranges], tentativeSources: tentative ? [diarizedSource] : [])
+    }
+
+    /// Attributes each segment to the ranges diarized on its own track. A
+    /// source absent from `tracks` passes through untouched.
+    public static func align(
+        _ segments: [TranscriptSegment],
+        tracks: [AudioSource: [DiarizationRange]],
+        tentativeSources: Set<AudioSource> = []
+    ) -> [TranscriptSegment] {
+        let diarizedSources = Set(tracks.keys)
         var aligned = segments.flatMap { segment in
-            guard segment.source == diarizedSource else { return [segment] }
-            return alignSegment(segment, to: ranges, tentative: tentative)
+            guard let ranges = tracks[segment.source] else { return [segment] }
+            return alignSegment(segment, to: ranges, tentative: tentativeSources.contains(segment.source))
         }
         .sorted { lhs, rhs in
             if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
             return lhs.startOffset < rhs.startOffset
         }
-        bridgeUncoveredSegments(&aligned, tentative: tentative, diarizedSource: diarizedSource)
-        return coalesceAdjacentAssignments(aligned, diarizedSource: diarizedSource)
+        bridgeUncoveredSegments(&aligned, tentativeSources: tentativeSources, diarizedSources: diarizedSources)
+        return coalesceAdjacentAssignments(aligned, diarizedSources: diarizedSources)
     }
 
-    public static func markAssignmentsLowConfidence(_ segments: [TranscriptSegment]) -> [TranscriptSegment] {
+    public static func markAssignmentsLowConfidence(
+        _ segments: [TranscriptSegment],
+        sources: Set<AudioSource>? = nil
+    ) -> [TranscriptSegment] {
         segments.map { segment in
-            guard var assignment = segment.speakerAssignment else { return segment }
+            guard sources?.contains(segment.source) ?? true,
+                  var assignment = segment.speakerAssignment else { return segment }
             var updated = segment
             assignment.confidence = .low
             updated.speakerAssignment = assignment
@@ -267,15 +401,16 @@ public enum SpeakerAttributor {
 
     private static func bridgeUncoveredSegments(
         _ segments: inout [TranscriptSegment],
-        tentative: Bool,
-        diarizedSource: AudioSource
+        tentativeSources: Set<AudioSource>,
+        diarizedSources: Set<AudioSource>
     ) {
         guard segments.count >= 3 else { return }
         for index in 1..<(segments.count - 1) {
-            guard segments[index].source == diarizedSource,
+            let source = segments[index].source
+            guard diarizedSources.contains(source),
                   segments[index].speakerAssignment?.speakerID == nil,
-                  segments[index - 1].source == diarizedSource,
-                  segments[index + 1].source == diarizedSource,
+                  segments[index - 1].source == source,
+                  segments[index + 1].source == source,
                   let speakerID = segments[index - 1].speakerAssignment?.speakerID,
                   segments[index + 1].speakerAssignment?.speakerID == speakerID,
                   segments[index].endOffset - segments[index].startOffset <= bridgeGap,
@@ -284,20 +419,20 @@ public enum SpeakerAttributor {
             segments[index].speakerAssignment = SpeakerAssignment(
                 speakerID: speakerID,
                 confidence: .low,
-                isTentative: tentative
+                isTentative: tentativeSources.contains(source)
             )
         }
     }
 
     private static func coalesceAdjacentAssignments(
         _ segments: [TranscriptSegment],
-        diarizedSource: AudioSource
+        diarizedSources: Set<AudioSource>
     ) -> [TranscriptSegment] {
         var coalesced: [TranscriptSegment] = []
         for segment in segments {
             guard var previous = coalesced.last,
-                  previous.source == diarizedSource,
-                  segment.source == diarizedSource,
+                  diarizedSources.contains(segment.source),
+                  previous.source == segment.source,
                   let previousAssignment = previous.speakerAssignment,
                   let assignment = segment.speakerAssignment,
                   previousAssignment.speakerID == assignment.speakerID,

@@ -513,25 +513,6 @@ private struct MainWindow: View {
                     .lineLimit(1)
                     .frame(maxWidth: 190, alignment: .trailing)
             }
-            Picker("Capture mode", selection: $model.captureTopology) {
-                ForEach([CaptureTopology.remoteCall, .inPerson], id: \.self) { topology in
-                    Text(topology.displayName).tag(topology)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 150)
-            .disabled(!model.canStart)
-            .help("Call separates speakers on the system-audio track; In person separates everyone on the microphone")
-            if model.captureTopology == .inPerson {
-                Stepper(
-                    "\(model.inPersonSpeakerCount) speakers",
-                    value: $model.inPersonSpeakerCount,
-                    in: AppModel.speakerCountRange
-                )
-                .disabled(!model.canStart)
-                .help("How many people are in the room; Sortformer separates at most this many voices, Standard VBx exactly this many")
-            }
             Button("Context…") {
                 model.setContextEditorPresented(true)
                 isContextEditorPresented = true
@@ -672,7 +653,7 @@ private struct MainWindow: View {
                                     .monospacedDigit()
                                 Text(TranscriptFormatter.displayName(
                                     for: segment,
-                                    diarizedSource: model.currentSession?.captureTopology.diarizedSource ?? .others
+                                    diarizedSources: model.currentSession?.captureTopology.diarizedSources ?? [.others]
                                 ))
                                     .fontWeight(.semibold)
                                     .foregroundStyle(segment.speakerAssignment?.isTentative == true ? .secondary : .primary)
@@ -702,9 +683,9 @@ private struct MainWindow: View {
 
     private var speakerIDs: [String] {
         let named = Set(model.currentSession?.speakerNames.keys ?? Dictionary<String, String>().keys)
-        let diarizedSource = model.currentSession?.captureTopology.diarizedSource ?? .others
+        let topology = model.currentSession?.captureTopology ?? .remoteCall
         let assigned = Set(model.currentSession?.segments.compactMap {
-            $0.source == diarizedSource ? $0.speakerAssignment?.speakerID : nil
+            topology.diarizes($0.source) ? $0.speakerAssignment?.speakerID : nil
         } ?? [])
         return Array(named.union(assigned))
             .sorted { lhs, rhs in
@@ -1294,7 +1275,7 @@ private struct RenameSpeakerSheet: View {
     }
 
     private var hasReservedName: Bool {
-        SessionStore.isReservedSpeakerName(cleanedName)
+        SessionStore.isReservedSpeakerName(cleanedName, for: request.speakerID)
     }
 
     private func save() {

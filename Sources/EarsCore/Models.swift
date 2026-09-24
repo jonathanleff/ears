@@ -12,23 +12,34 @@ public enum AudioSource: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Which capture track carries the people being diarized. A headphones-on
-/// remote call puts you on the microphone and everyone else on system audio;
-/// an in-person meeting puts the whole room on the microphone while system
-/// audio stays silent.
+/// Which capture tracks carry the people being diarized. New recordings are
+/// `automatic`: both tracks are diarized, so remote participants on system
+/// audio and everyone in the room on the microphone are separated in one
+/// session. `remoteCall` and `inPerson` are the earlier single-track modes,
+/// kept so sessions recorded with them decode and re-render unchanged. A
+/// headphones-on remote call puts you on the microphone and everyone else on
+/// system audio; an in-person meeting puts the whole room on the microphone.
 public enum CaptureTopology: String, Codable, Sendable {
+    case automatic
     case remoteCall
     case inPerson
 
-    public var diarizedSource: AudioSource {
+    /// The tracks whose segments receive speaker assignments.
+    public var diarizedSources: Set<AudioSource> {
         switch self {
-        case .remoteCall: .others
-        case .inPerson: .me
+        case .automatic: [.me, .others]
+        case .remoteCall: [.others]
+        case .inPerson: [.me]
         }
+    }
+
+    public func diarizes(_ source: AudioSource) -> Bool {
+        diarizedSources.contains(source)
     }
 
     public var displayName: String {
         switch self {
+        case .automatic: "Automatic"
         case .remoteCall: "Call"
         case .inPerson: "In person"
         }
@@ -192,9 +203,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
     public var diarizationEnabled: Bool
     public var diarizationEngine: DiarizationEngine?
     public var captureTopology: CaptureTopology
-    /// Number of people in the room for in-person sessions. FluidAudio's offline
-    /// clusterer only honors an exact count, so this is required for usable
-    /// in-person separation and ignored for remote calls.
+    /// Number of people in the room for legacy in-person sessions. FluidAudio's
+    /// offline clusterer only honors an exact count; ignored for other topologies.
     public var expectedSpeakerCount: Int?
     public let appliedCallContext: AppliedCallContext?
     public var coaching: CoachingRecord?
@@ -260,9 +270,9 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         speakerNames = try container.decodeIfPresent([String: String].self, forKey: .speakerNames) ?? [:]
         captureTopology = try container.decodeIfPresent(CaptureTopology.self, forKey: .captureTopology) ?? .remoteCall
         expectedSpeakerCount = try container.decodeIfPresent(Int.self, forKey: .expectedSpeakerCount)
-        let diarizedSource = captureTopology.diarizedSource
+        let topology = captureTopology
         diarizationEnabled = try container.decodeIfPresent(Bool.self, forKey: .diarizationEnabled)
-            ?? segments.contains { $0.source == diarizedSource && $0.speakerAssignment?.speakerID != nil }
+            ?? segments.contains { topology.diarizes($0.source) && $0.speakerAssignment?.speakerID != nil }
         diarizationEngine = try container.decodeIfPresent(DiarizationEngine.self, forKey: .diarizationEngine)
         appliedCallContext = try container.decodeIfPresent(AppliedCallContext.self, forKey: .appliedCallContext)
         coaching = try container.decodeIfPresent(CoachingRecord.self, forKey: .coaching)

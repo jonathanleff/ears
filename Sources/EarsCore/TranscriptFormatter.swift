@@ -54,6 +54,14 @@ public enum TranscriptFormatter {
         speakerNames: [String: String] = [:],
         diarizedSource: AudioSource = .others
     ) -> String {
+        format(segments, speakerNames: speakerNames, diarizedSources: [diarizedSource])
+    }
+
+    public static func format(
+        _ segments: [TranscriptSegment],
+        speakerNames: [String: String] = [:],
+        diarizedSources: Set<AudioSource>
+    ) -> String {
         segments
             .sorted { lhs, rhs in
                 if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
@@ -62,7 +70,12 @@ public enum TranscriptFormatter {
             .compactMap { segment in
                 let text = TranscriptSanitizer.clean(segment.text)
                 guard !text.isEmpty else { return nil }
-                let name = displayName(for: segment, speakerNames: speakerNames, diarizedSource: diarizedSource)
+                let name = displayName(
+                    for: segment,
+                    speakerNames: speakerNames,
+                    diarizationEnabled: true,
+                    diarizedSources: diarizedSources
+                )
                 return "[\(timestamp(segment.startOffset))] \(name): \(text)"
             }
             .joined(separator: "\n")
@@ -81,7 +94,7 @@ public enum TranscriptFormatter {
                     for: segment,
                     speakerNames: session.speakerNames,
                     diarizationEnabled: session.diarizationEnabled,
-                    diarizedSource: session.captureTopology.diarizedSource
+                    diarizedSources: session.captureTopology.diarizedSources
                 )
                 return "[\(timestamp(segment.startOffset))] \(name): \(text)"
             }
@@ -93,14 +106,26 @@ public enum TranscriptFormatter {
         speakerNames: [String: String] = [:],
         diarizedSource: AudioSource = .others
     ) -> String {
-        displayName(for: segment, speakerNames: speakerNames, diarizationEnabled: true, diarizedSource: diarizedSource)
+        displayName(for: segment, speakerNames: speakerNames, diarizationEnabled: true, diarizedSources: [diarizedSource])
+    }
+
+    public static func displayName(
+        for segment: TranscriptSegment,
+        speakerNames: [String: String] = [:],
+        diarizedSources: Set<AudioSource>
+    ) -> String {
+        displayName(for: segment, speakerNames: speakerNames, diarizationEnabled: true, diarizedSources: diarizedSources)
     }
 
     /// Label shown for a segment that carries no usable speaker assignment.
-    /// A microphone segment is "Me" only when the microphone is not the track
-    /// being diarized; in an in-person room it is an anonymous "Speaker".
+    /// A microphone segment is "Me" unless the microphone is the only track
+    /// being diarized; in a legacy in-person room it is an anonymous "Speaker".
     public static func undiarizedLabel(for source: AudioSource, diarizedSource: AudioSource) -> String {
-        source == .me && diarizedSource == .me ? "Speaker" : source.displayName
+        undiarizedLabel(for: source, diarizedSources: [diarizedSource])
+    }
+
+    public static func undiarizedLabel(for source: AudioSource, diarizedSources: Set<AudioSource>) -> String {
+        source == .me && diarizedSources == [.me] ? "Speaker" : source.displayName
     }
 
     public static func displayName(
@@ -109,9 +134,24 @@ public enum TranscriptFormatter {
         diarizationEnabled: Bool,
         diarizedSource: AudioSource = .others
     ) -> String {
-        let baseLabel = undiarizedLabel(for: segment.source, diarizedSource: diarizedSource)
-        if segment.source == diarizedSource, !diarizationEnabled { return baseLabel }
-        guard segment.source == diarizedSource, let assignment = segment.speakerAssignment else {
+        displayName(
+            for: segment,
+            speakerNames: speakerNames,
+            diarizationEnabled: diarizationEnabled,
+            diarizedSources: [diarizedSource]
+        )
+    }
+
+    public static func displayName(
+        for segment: TranscriptSegment,
+        speakerNames: [String: String] = [:],
+        diarizationEnabled: Bool,
+        diarizedSources: Set<AudioSource>
+    ) -> String {
+        let baseLabel = undiarizedLabel(for: segment.source, diarizedSources: diarizedSources)
+        let isDiarized = diarizedSources.contains(segment.source)
+        if isDiarized, !diarizationEnabled { return baseLabel }
+        guard isDiarized, let assignment = segment.speakerAssignment else {
             return baseLabel
         }
         let baseName = assignment.speakerID.map { speakerNames[$0] ?? defaultSpeakerName(for: $0) }
@@ -120,8 +160,11 @@ public enum TranscriptFormatter {
     }
 
     public static func defaultSpeakerName(for speakerID: String) -> String {
-        if speakerID.hasPrefix("remote-"), let number = Int(speakerID.dropFirst("remote-".count)) {
-            return "Speaker \(number)"
+        if speakerID == SpeakerIDRegistry.meSpeakerID { return AudioSource.me.displayName }
+        for prefix in [SpeakerIDRegistry.remotePrefix, SpeakerIDRegistry.roomPrefix] {
+            if speakerID.hasPrefix("\(prefix)-"), let number = Int(speakerID.dropFirst(prefix.count + 1)) {
+                return "Speaker \(number)"
+            }
         }
         return "Speaker"
     }
@@ -149,22 +192,22 @@ public enum TranscriptFormatter {
             if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
             return lhs.startOffset < rhs.startOffset
         }
-        let diarizedSource = session.captureTopology.diarizedSource
+        let diarizedSources = session.captureTopology.diarizedSources
         var lines = transcript.components(separatedBy: "\n")
         var searchIndex = 0
-        for segment in segments where segment.source == diarizedSource {
+        for segment in segments where diarizedSources.contains(segment.source) {
             let timestampPrefix = "[\(timestamp(segment.startOffset))] "
             let currentName = displayName(
                 for: segment,
                 speakerNames: session.speakerNames,
                 diarizationEnabled: session.diarizationEnabled,
-                diarizedSource: diarizedSource
+                diarizedSources: diarizedSources
             )
             let replacementName = displayName(
                 for: segment,
                 speakerNames: session.speakerNames,
                 diarizationEnabled: enabled,
-                diarizedSource: diarizedSource
+                diarizedSources: diarizedSources
             )
             let currentPrefix = "\(timestampPrefix)\(currentName):"
             guard searchIndex < lines.count,

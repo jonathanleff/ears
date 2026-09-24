@@ -28,11 +28,13 @@ struct CoachingTranscriptMoment: Codable, Hashable, Sendable {
             }
             .enumerated()
             .map { index, segment in
+                // Automatic sessions also diarize the microphone, so an assigned
+                // speaker wins over the track's fixed label on either source.
                 let speakerName: String
-                if segment.source == .me {
-                    speakerName = "Me"
-                } else if let speakerID = segment.speakerAssignment?.speakerID {
+                if let speakerID = segment.speakerAssignment?.speakerID {
                     speakerName = speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
+                } else if segment.source == .me {
+                    speakerName = "Me"
                 } else {
                     speakerName = "Others"
                 }

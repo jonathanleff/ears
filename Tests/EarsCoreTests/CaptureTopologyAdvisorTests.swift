@@ -193,7 +193,40 @@ import Testing
     }
 }
 
-@Test func topologyMapsToTheDiarizedTrack() {
-    #expect(CaptureTopology.remoteCall.diarizedSource == .others)
-    #expect(CaptureTopology.inPerson.diarizedSource == .me)
+@Test func topologyMapsToTheDiarizedTracks() {
+    #expect(CaptureTopology.remoteCall.diarizedSources == [.others])
+    #expect(CaptureTopology.inPerson.diarizedSources == [.me])
+    #expect(CaptureTopology.automatic.diarizedSources == [.me, .others])
+    #expect(CaptureTopology.automatic.diarizes(.me))
+    #expect(!CaptureTopology.remoteCall.diarizes(.me))
+}
+
+// Automatic sessions diarize both tracks, so no track can be the wrong one.
+@Test func automaticTopologyNeverReportsAMismatch() {
+    #expect(CaptureTopologyAdvisor.mismatchWarning(
+        topology: .automatic, microphoneAudibleSeconds: 30 * 60, systemAudibleSeconds: 0
+    ) == nil)
+    #expect(CaptureTopologyAdvisor.mismatchWarning(
+        topology: .automatic, microphoneAudibleSeconds: 0, systemAudibleSeconds: 30 * 60
+    ) == nil)
+    #expect(CaptureTopologyAdvisor.mismatchWarning(
+        topology: .automatic,
+        microphoneAudibleSeconds: 28 * 60,
+        systemAudibleSeconds: 56,
+        systemLastAudibleOffset: 120,
+        captureDurationSeconds: 28 * 60
+    ) == nil)
+}
+
+// A failed analysis on an automatic session keeps every diarized track for a re-run.
+@Test func automaticDiarizationFailureRetainsBothTracks() {
+    let decision = CaptureTopologyAdvisor.retention(
+        diarizedSources: [.me, .others],
+        hasTranscriptionWarning: false,
+        hasDiarizationFailure: true,
+        retainDebugAudio: false,
+        microphoneCaptureComplete: true,
+        hasMismatch: false
+    )
+    #expect(decision == .init(retainSystemAudio: true, preserveMicrophoneAudio: true))
 }

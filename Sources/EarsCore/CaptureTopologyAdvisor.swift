@@ -53,6 +53,9 @@ public enum CaptureTopologyAdvisor {
         captureDurationSeconds: TimeInterval? = nil
     ) -> String? {
         switch topology {
+        case .automatic:
+            // Both tracks are diarized, so there is no wrong track to have chosen.
+            return nil
         case .remoteCall:
             let microphoneCarriesMeeting = microphoneAudibleSeconds >= meaningfulAudibleSeconds
             guard microphoneCarriesMeeting else { return nil }
@@ -74,10 +77,29 @@ public enum CaptureTopologyAdvisor {
     /// that already carries speaker labels, so recovering from a wrong capture
     /// mode needs the other one; keeping only the diarized track is what made
     /// the 2026-09-21 room meetings unrecoverable. A finalization warning
-    /// still keeps the diarized track, a topology mismatch keeps both, and
-    /// incomplete microphone capture keeps the microphone regardless.
+    /// still keeps the diarized tracks (both, for an automatic session), a
+    /// topology mismatch keeps both, and incomplete microphone capture keeps
+    /// the microphone regardless.
     public static func retention(
         diarizedSource: AudioSource,
+        hasTranscriptionWarning: Bool,
+        hasDiarizationFailure: Bool,
+        retainDebugAudio: Bool,
+        microphoneCaptureComplete: Bool,
+        hasMismatch: Bool
+    ) -> RetentionDecision {
+        retention(
+            diarizedSources: [diarizedSource],
+            hasTranscriptionWarning: hasTranscriptionWarning,
+            hasDiarizationFailure: hasDiarizationFailure,
+            retainDebugAudio: retainDebugAudio,
+            microphoneCaptureComplete: microphoneCaptureComplete,
+            hasMismatch: hasMismatch
+        )
+    }
+
+    public static func retention(
+        diarizedSources: Set<AudioSource>,
         hasTranscriptionWarning: Bool,
         hasDiarizationFailure: Bool,
         retainDebugAudio: Bool,
@@ -87,11 +109,11 @@ public enum CaptureTopologyAdvisor {
         let retainDiarizedTrack = hasTranscriptionWarning || hasDiarizationFailure
         return RetentionDecision(
             retainSystemAudio: retainDebugAudio
-                || (retainDiarizedTrack && diarizedSource == .others)
+                || (retainDiarizedTrack && diarizedSources.contains(.others))
                 || hasMismatch,
             preserveMicrophoneAudio: retainDebugAudio
                 || !microphoneCaptureComplete
-                || (retainDiarizedTrack && diarizedSource == .me)
+                || (retainDiarizedTrack && diarizedSources.contains(.me))
                 || hasMismatch
         )
     }

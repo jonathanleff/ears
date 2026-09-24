@@ -37,6 +37,12 @@ public actor SessionStore {
             .caseInsensitiveCompare("Me") == .orderedSame
     }
 
+    /// "Me" is reserved for the microphone; an automatic session's sole
+    /// microphone speaker already is that person and may take it back.
+    public nonisolated static func isReservedSpeakerName(_ name: String, for speakerID: String) -> Bool {
+        speakerID != SpeakerIDRegistry.meSpeakerID && isReservedSpeakerName(name)
+    }
+
     public func prepareDirectories() throws {
         try FileManager.default.createDirectory(at: sessionsURL, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: recoveryURL, withIntermediateDirectories: true)
@@ -223,7 +229,7 @@ public actor SessionStore {
     ) throws -> TranscriptSession {
         let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedName.isEmpty else { throw SessionStoreError.emptySpeakerName }
-        guard !Self.isReservedSpeakerName(cleanedName) else {
+        guard !Self.isReservedSpeakerName(cleanedName, for: speakerID) else {
             throw SessionStoreError.reservedSpeakerName
         }
         guard var existing = try session(id: sessionID) else { throw SessionStoreError.sessionNotFound(sessionID) }
@@ -282,7 +288,7 @@ public actor SessionStore {
                 if let completedSession = completedSessions[record.session.id] {
                     try save(completedSession)
                     let retention = CaptureTopologyAdvisor.retention(
-                        diarizedSource: completedSession.captureTopology.diarizedSource,
+                        diarizedSources: completedSession.captureTopology.diarizedSources,
                         hasTranscriptionWarning: false,
                         hasDiarizationFailure: false,
                         retainDebugAudio: retainingAllCapturedAudioForCompletedSessions,
