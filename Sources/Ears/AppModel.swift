@@ -35,6 +35,24 @@ struct DiarizationOutcome {
     var sortformerFellBack: Bool
 }
 
+/// The speaker pass of one finalization across every track the session diarizes.
+struct SpeakerAnalysis {
+    var segments: [TranscriptSegment]
+    /// All tracks combined: canonical ranges, authoritative only when every
+    /// analysed track was, and each track's warning.
+    var finalization: DiarizationFinalization
+    /// `nil` when no track carried speech to analyse.
+    var engine: DiarizationEngine?
+    var trackOutcomes: [AudioSource: DiarizationOutcome]
+
+    /// Tracks whose analysis failed or fell back, so their audio is kept for a re-run.
+    func failedSources(diarizationReady: Bool) -> Set<AudioSource> {
+        Set(trackOutcomes.compactMap { source, outcome in
+            (!outcome.finalization.isAuthoritative && diarizationReady) || outcome.sortformerFellBack ? source : nil
+        })
+    }
+}
+
 /// Mutable inference state belongs to one recording until its finalization has finished.
 private final class RecordingResources {
     let transcriber: LocalTranscriptionService
@@ -94,26 +112,6 @@ final class AppModel: ObservableObject {
     ) ?? .defaultPreference {
         didSet {
             UserDefaults.standard.set(preferredDiarizationEngine.rawValue, forKey: "EarsPreferredDiarizationEngine")
-        }
-    }
-    /// Applies to the next recording; each session keeps the topology it started with.
-    @Published var captureTopology = CaptureTopology(
-        rawValue: UserDefaults.standard.string(forKey: "EarsCaptureTopology") ?? ""
-    ) ?? .remoteCall {
-        didSet {
-            UserDefaults.standard.set(captureTopology.rawValue, forKey: "EarsCaptureTopology")
-        }
-    }
-    @Published var inPersonSpeakerCount = AppModel.clampedSpeakerCount(
-        UserDefaults.standard.object(forKey: "EarsInPersonSpeakerCount") as? Int ?? AppModel.defaultInPersonSpeakerCount
-    ) {
-        didSet {
-            let clamped = Self.clampedSpeakerCount(inPersonSpeakerCount)
-            if clamped != inPersonSpeakerCount {
-                // Assigning inside the observer does not re-trigger it.
-                inPersonSpeakerCount = clamped
-            }
-            UserDefaults.standard.set(clamped, forKey: "EarsInPersonSpeakerCount")
         }
     }
     @Published private(set) var sortformerModelInstalled = false
@@ -244,9 +242,9 @@ final class AppModel: ObservableObject {
             && Self.allowsTranscriptInteraction(isRenamingSpeaker: isRenamingSpeaker || isUpdatingDiarization)
     }
     var canToggleDiarization: Bool {
-        let diarizedSource = currentSession?.captureTopology.diarizedSource ?? .others
+        let topology = currentSession?.captureTopology ?? .remoteCall
         return state == .ready
-            && currentSession?.segments.contains { $0.source == diarizedSource && $0.speakerAssignment?.speakerID != nil } == true
+            && currentSession?.segments.contains { topology.diarizes($0.source) && $0.speakerAssignment?.speakerID != nil } == true
             && !isRenamingSpeaker
             && !isUpdatingDiarization
     }
@@ -384,27 +382,71 @@ final class AppModel: ObservableObject {
         return sortformerInstalled ? .ready : .missingSortformer
     }
 
-    nonisolated static let speakerCountRange = 2...12
-    nonisolated static let defaultInPersonSpeakerCount = 2
-
-    nonisolated static func clampedSpeakerCount(_ count: Int) -> Int {
-        min(speakerCountRange.upperBound, max(speakerCountRange.lowerBound, count))
-    }
-
-    /// The speaker count reaches the engine only for in-person sessions; remote calls
-    /// keep unconstrained clustering. Sortformer treats it as an upper bound, VBx as exact.
-    nonisolated static func diarizationOptions(for session: TranscriptSession) -> DiarizationOptions {
+    /// A speaker count reaches the engine only for the microphone of a legacy
+    /// in-person session. Automatic sessions cluster both tracks unconstrained: a
+    /// room count would also have to cover remote voices the microphone picked up
+    /// from the speakers. Sortformer treats a count as an upper bound, VBx as exact.
+    nonisolated static func diarizationOptions(for session: TranscriptSession, source: AudioSource) -> DiarizationOptions {
         DiarizationOptions(
-            expectedSpeakerCount: session.captureTopology == .inPerson ? session.expectedSpeakerCount : nil
+            expectedSpeakerCount: session.captureTopology == .inPerson && source == .me
+                ? session.expectedSpeakerCount
+                : nil
         )
     }
 
-    nonisolated static func diarizedAudioURL(
+    nonisolated static func audioURL(for source: AudioSource, microphone: URL?, system: URL?) -> URL? {
+        source == .me ? microphone : system
+    }
+
+    /// Legacy topologies always analyse their one track. An automatic session
+    /// analyses a track only when it carried transcribed speech (after echo
+    /// removal), so a silent system track in a room meeting, or a microphone that
+    /// only heard the speakers, costs nothing and warns about nothing.
+    nonisolated static func diarizationSources(
         for topology: CaptureTopology,
-        microphone: URL?,
-        system: URL?
-    ) -> URL? {
-        topology.diarizedSource == .me ? microphone : system
+        segments: [TranscriptSegment]
+    ) -> [AudioSource] {
+        [AudioSource.others, .me].filter { source in
+            topology.diarizes(source)
+                && (topology != .automatic || segments.contains { $0.source == source })
+        }
+    }
+
+    /// The engine a session reports: Standard VBx if any track used it, since a
+    /// fallback is what a reader of the transcript needs to know about.
+    nonisolated static func sessionEngine(_ engines: [DiarizationEngine]) -> DiarizationEngine? {
+        guard !engines.isEmpty else { return nil }
+        return engines.contains(.fluidAudioVBx) ? .fluidAudioVBx : .sortformerHybrid
+    }
+
+    /// Joins per-track results into the one report the session saves. With two
+    /// tracks each warning names its track, since both use the same wording.
+    nonisolated static func combinedFinalization(
+        _ outcomes: [(source: AudioSource, outcome: DiarizationOutcome)],
+        ranges: [DiarizationRange]
+    ) -> DiarizationFinalization {
+        let warnings = outcomes.compactMap { source, outcome -> String? in
+            guard let warning = outcome.finalization.warning else { return nil }
+            guard outcomes.count > 1 else { return warning }
+            return "\(source == .me ? "Microphone" : "System audio"): \(warning)"
+        }
+        let timings = outcomes.compactMap { $0.outcome.finalization.timings }
+        return DiarizationFinalization(
+            ranges: ranges,
+            isAuthoritative: outcomes.allSatisfy { $0.outcome.finalization.isAuthoritative },
+            warning: warnings.isEmpty ? nil : warnings.joined(separator: " "),
+            timings: timings.isEmpty ? nil : timings.dropFirst().reduce(timings[0]) { total, next in
+                DiarizationTimingReport(
+                    audioDuration: total.audioDuration + next.audioDuration,
+                    inference: total.inference + next.inference,
+                    embeddingWindowCount: total.embeddingWindowCount + next.embeddingWindowCount,
+                    embeddingExtraction: total.embeddingExtraction + next.embeddingExtraction,
+                    clustering: total.clustering + next.clustering,
+                    clusterCount: total.clusterCount + next.clusterCount,
+                    total: total.total + next.total
+                )
+            }
+        )
     }
 
     private var isFailureState: Bool {
@@ -879,11 +921,9 @@ final class AppModel: ObservableObject {
         statusMessage = "Loading local model…"
         let contextReservation = reserveCallContextForStart()
         let appliedContext = contextReservation.appliedContext
-        let topology = captureTopology
         let session = TranscriptSession(
             status: .recording,
-            captureTopology: topology,
-            expectedSpeakerCount: topology == .inPerson ? inPersonSpeakerCount : nil,
+            captureTopology: .automatic,
             appliedCallContext: appliedContext
         )
         currentSession = session
@@ -1007,34 +1047,21 @@ final class AppModel: ObservableObject {
         return Task {
             do {
                 let finalization = try await finalizeTranscript(resources.transcriber, urls?.microphone, urls?.system)
-                let transcribedSegments = finalization.segments
-                let diarizedSource = stoppedSession.captureTopology.diarizedSource
-                let diarizationResult = await finalizeDiarization(
-                    audioURL: Self.diarizedAudioURL(
-                        for: stoppedSession.captureTopology,
-                        microphone: urls?.microphone,
-                        system: urls?.system
-                    ),
-                    options: Self.diarizationOptions(for: stoppedSession),
-                    diarizedSource: diarizedSource,
+                let analysis = await analyzeSpeakers(
+                    finalization.segments,
+                    session: stoppedSession,
+                    microphone: urls?.microphone,
+                    system: urls?.system,
                     engine: engine,
                     vbxDiarizer: resources.vbxDiarizer,
                     sortformerDiarizer: resources.sortformerDiarizer
                 )
-                let diarization = diarizationResult.finalization
-                var segments = SpeakerAttributor.align(
-                    transcribedSegments,
-                    to: diarization.ranges,
-                    tentative: !diarization.isAuthoritative,
-                    diarizedSource: diarizedSource
-                )
-                if !diarization.isAuthoritative {
-                    segments = SpeakerAttributor.markAssignmentsLowConfidence(segments)
-                }
+                let diarization = analysis.finalization
+                let segments = analysis.segments
                 var session = stoppedSession
                 session.status = .ready
                 session.segments = segments
-                session.diarizationEngine = diarizationResult.engine
+                session.diarizationEngine = analysis.engine
                 populateDefaultSpeakerNames(in: &session)
                 let formatted = TranscriptFormatter.format(session)
                 let processed = try await postProcessor.process(formatted)
@@ -1080,11 +1107,11 @@ final class AppModel: ObservableObject {
                     microphoneURL: urls?.microphone,
                     systemURL: urls?.system
                 )
+                let failedSources = analysis.failedSources(diarizationReady: diarizationReady)
                 let retention = CaptureTopologyAdvisor.retention(
-                    diarizedSource: diarizedSource,
+                    diarizedSources: failedSources.isEmpty ? session.captureTopology.diarizedSources : failedSources,
                     hasTranscriptionWarning: finalization.warning != nil,
-                    hasDiarizationFailure: (!diarization.isAuthoritative && diarizationReady)
-                        || diarizationResult.sortformerFellBack,
+                    hasDiarizationFailure: !failedSources.isEmpty,
                     retainDebugAudio: retainDebugAudio,
                     microphoneCaptureComplete: recovery?.isMicrophoneCaptureComplete != false,
                     hasMismatch: mismatchWarning != nil
@@ -1678,7 +1705,7 @@ final class AppModel: ObservableObject {
                         editedText: existing.userEdits ?? TranscriptFormatter.format(existing)
                     )
                     let retention = CaptureTopologyAdvisor.retention(
-                        diarizedSource: existing.captureTopology.diarizedSource,
+                        diarizedSources: existing.captureTopology.diarizedSources,
                         hasTranscriptionWarning: false,
                         hasDiarizationFailure: false,
                         retainDebugAudio: retainAllCapturedAudio,
@@ -1709,31 +1736,19 @@ final class AppModel: ObservableObject {
                     microphoneURL: microphoneURL,
                     systemURL: systemURL
                 )
-                let diarizedSource = record.session.captureTopology.diarizedSource
-                let diarizationResult = await finalizeDiarization(
-                    audioURL: Self.diarizedAudioURL(
-                        for: record.session.captureTopology,
-                        microphone: microphoneURL,
-                        system: systemURL
-                    ),
-                    options: Self.diarizationOptions(for: record.session),
-                    diarizedSource: diarizedSource
-                )
-                let diarization = diarizationResult.finalization
-                var segments = SpeakerAttributor.align(
+                let analysis = await analyzeSpeakers(
                     transcribedSegments,
-                    to: diarization.ranges,
-                    tentative: !diarization.isAuthoritative,
-                    diarizedSource: diarizedSource
+                    session: record.session,
+                    microphone: microphoneURL,
+                    system: systemURL
                 )
-                if !diarization.isAuthoritative {
-                    segments = SpeakerAttributor.markAssignmentsLowConfidence(segments)
-                }
+                let diarization = analysis.finalization
+                let segments = analysis.segments
                 var session = record.session
                 session.endedAt = record.updatedAt
                 session.status = .ready
                 session.segments = segments
-                session.diarizationEngine = diarizationResult.engine
+                session.diarizationEngine = analysis.engine
                 populateDefaultSpeakerNames(in: &session)
                 session.userEdits = TranscriptFormatter.format(session)
                 session.title = generatedTitle(for: session)
@@ -1757,11 +1772,11 @@ final class AppModel: ObservableObject {
                     microphoneURL: microphoneURL,
                     systemURL: systemURL
                 )
+                let failedSources = analysis.failedSources(diarizationReady: diarizationModelsReadyForSession)
                 let retention = CaptureTopologyAdvisor.retention(
-                    diarizedSource: diarizedSource,
+                    diarizedSources: failedSources.isEmpty ? session.captureTopology.diarizedSources : failedSources,
                     hasTranscriptionWarning: false,
-                    hasDiarizationFailure: (!diarization.isAuthoritative && diarizationModelsReadyForSession)
-                        || diarizationResult.sortformerFellBack,
+                    hasDiarizationFailure: !failedSources.isEmpty,
                     retainDebugAudio: retainAllCapturedAudio,
                     microphoneCaptureComplete: record.isMicrophoneCaptureComplete,
                     hasMismatch: mismatchWarning != nil
@@ -1932,7 +1947,7 @@ final class AppModel: ObservableObject {
         microphoneURL: URL?,
         systemURL: URL?
     ) async -> String? {
-        guard let microphoneURL, let systemURL else { return nil }
+        guard topology != .automatic, let microphoneURL, let systemURL else { return nil }
         let profiles = await Task.detached(priority: .utility) {
             (
                 microphone: RecoveryAudioInspector.audibleProfile(atPath: microphoneURL.path),
@@ -1953,10 +1968,71 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// Diarizes the track selected by the session's capture topology with the engine
-    /// prepared for that session. Sortformer honors an in-person speaker count as an
-    /// upper bound; VBx as an exact count. When Sortformer fails or finds no speech,
-    /// VBx runs instead and the session records `.fluidAudioVBx`.
+    /// Removes speaker echo from the microphone transcript, diarizes each track the
+    /// session's topology covers, and labels the segments. Tracks run one after the
+    /// other through the same services, so peak memory is that of one track.
+    private func analyzeSpeakers(
+        _ transcribed: [TranscriptSegment],
+        session: TranscriptSession,
+        microphone: URL?,
+        system: URL?,
+        engine: DiarizationEngine? = nil,
+        vbxDiarizer: LocalDiarizationService? = nil,
+        sortformerDiarizer: LocalDiarizationService? = nil
+    ) async -> SpeakerAnalysis {
+        let topology = session.captureTopology
+        let echo = RemoteEchoFilter.filter(transcribed)
+        if let offset = echo.trackOffset {
+            print(String(
+                format: "ECHO_FILTER_METRICS removed_words=%d intervals=%d offset=%.2fs",
+                echo.removedWordCount,
+                echo.echoIntervals.count,
+                offset
+            ))
+        }
+        let vbx = vbxDiarizer ?? self.vbxDiarizer
+        let sortformer = sortformerDiarizer ?? self.sortformerDiarizer
+        var outcomes: [(source: AudioSource, outcome: DiarizationOutcome)] = []
+        for source in Self.diarizationSources(for: topology, segments: echo.segments) {
+            if !outcomes.isEmpty {
+                // Sortformer keeps streaming state between files.
+                await vbx.reset()
+                await sortformer.reset()
+            }
+            let outcome = await finalizeDiarization(
+                audioURL: Self.audioURL(for: source, microphone: microphone, system: system),
+                options: Self.diarizationOptions(for: session, source: source),
+                diarizedSource: source,
+                engine: engine,
+                vbxDiarizer: vbx,
+                sortformerDiarizer: sortformer
+            )
+            outcomes.append((source, outcome))
+        }
+        let tracks = Dictionary(uniqueKeysWithValues: outcomes.map { source, outcome in
+            (source, TrackDiarization(
+                ranges: outcome.finalization.ranges,
+                isAuthoritative: outcome.finalization.isAuthoritative
+            ))
+        })
+        let attribution = SessionSpeakerAttribution.attribute(
+            echo.segments,
+            tracks: tracks,
+            topology: topology,
+            echo: echo
+        )
+        return SpeakerAnalysis(
+            segments: attribution.segments,
+            finalization: Self.combinedFinalization(outcomes, ranges: attribution.ranges),
+            engine: Self.sessionEngine(outcomes.map { $0.outcome.engine }),
+            trackOutcomes: Dictionary(uniqueKeysWithValues: outcomes.map { ($0.source, $0.outcome) })
+        )
+    }
+
+    /// Diarizes one track with the engine prepared for that session. Sortformer
+    /// honors an in-person speaker count as an upper bound; VBx as an exact count.
+    /// When Sortformer fails or finds no speech, VBx runs instead and the track
+    /// records `.fluidAudioVBx`.
     private func finalizeDiarization(
         audioURL: URL?,
         options: DiarizationOptions,

@@ -397,6 +397,35 @@ import Testing
     }
 }
 
+// An automatic session's sole microphone speaker is Me and can take the name back after a rename.
+@Test func soleMicrophoneSpeakerMayBeNamedMe() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .me, startOffset: 0, endOffset: 1, text: "Hello", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "me", confidence: .high)
+            ),
+        ],
+        speakerNames: ["me": "Me", "remote-1": "Dana"],
+        captureTopology: .automatic
+    )
+    try await store.save(session)
+
+    let renamed = try await store.renameSpeaker(sessionID: session.id, speakerID: "me", to: "Jonathan")
+    #expect(renamed.userEdits == "[00:00] Jonathan: Hello")
+    let restored = try await store.renameSpeaker(sessionID: session.id, speakerID: "me", to: "Me")
+    #expect(restored.userEdits == "[00:00] Me: Hello")
+    await #expect(throws: SessionStoreError.reservedSpeakerName) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "me")
+    }
+    #expect(SessionStore.isReservedSpeakerName("Me", for: "remote-1"))
+    #expect(!SessionStore.isReservedSpeakerName("Me", for: "me"))
+}
+
 // TS-55-17: A rename atomically includes edits still pending in the ready-state editor.
 @Test func speakerRenameIncludesPendingBodyEdits() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

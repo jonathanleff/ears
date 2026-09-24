@@ -53,6 +53,18 @@ import Testing
     #expect(moments[0].evidence.speakerName.unicodeScalars.count == 128)
 }
 
+// Automatic sessions label microphone speakers too; coaching uses those names.
+@Test func coachingMomentsUseMicrophoneSpeakerNamesWhenAssigned() {
+    let colleague = TranscriptSegment(
+        source: .me, startOffset: 0, endOffset: 1, text: "Room", isFinal: true,
+        speakerAssignment: SpeakerAssignment(speakerID: "room-2", confidence: .high)
+    )
+    let unassigned = TranscriptSegment(source: .me, startOffset: 2, endOffset: 3, text: "Mine", isFinal: true)
+    let moments = CoachingTranscriptMoment.make(from: [colleague, unassigned], speakerNames: ["room-2": "Priya"])
+
+    #expect(moments.map(\.evidence.speakerName) == ["Priya", "Me"])
+}
+
 // TS-6: Structured output may cite only transcript tokens present in the request.
 @Test func liveResponseParserDropsUnknownEvidenceAndReportsActualModel() throws {
     let moment = CoachingTranscriptMoment(

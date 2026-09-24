@@ -5,11 +5,18 @@ import FluidAudio
 import Foundation
 
 // Developer backfill: re-runs whole-call speaker diarization against a saved
-// session's retained MICROPHONE track and marks the session as in-person. Use
-// it for recordings that were captured in call mode before the In person
-// capture mode existed, to re-cluster an in-person session with a different
-// --num-speakers, or to compare the two engines with --engine sortformer|vbx.
-// Requires `<uuid>.microphone.caf` beside the session JSON.
+// session's retained audio.
+//
+// By default it diarizes the retained MICROPHONE track and marks the session as
+// in-person. Use it for recordings that were captured in call mode before the
+// In person capture mode existed, to re-cluster an in-person session with a
+// different --num-speakers, or to compare the two engines with --engine
+// sortformer|vbx. Requires `<uuid>.microphone.caf` beside the session JSON.
+//
+// With --automatic it runs the pipeline new recordings use: speaker echo is
+// removed from the microphone transcript, both retained tracks are diarized
+// (`<uuid>.microphone.caf` and `<uuid>.diarization.caf`, the system track), and
+// the session is marked automatic. --num-speakers is ignored in this mode.
 
 struct BackfillError: LocalizedError {
     let message: String
@@ -30,11 +37,14 @@ var maxSpeakers: Int?
 var numSpeakers: Int?
 var clusteringThreshold: Double?
 var engine = DiarizationEngine.fluidAudioVBx
+var automatic = false
 var index = 0
 while index < arguments.count {
     switch arguments[index] {
     case "--apply":
         apply = true
+    case "--automatic":
+        automatic = true
     case "--min-speakers":
         index += 1
         minSpeakers = Int(arguments[index])
@@ -65,7 +75,7 @@ while index < arguments.count {
 
 guard !identifiers.isEmpty else {
     throw BackfillError(
-        message: "Usage: DiarizeBackfill [--engine vbx|sortformer] [--num-speakers N] [--apply] [--output DIR] <session-uuid>..."
+        message: "Usage: DiarizeBackfill [--engine vbx|sortformer] [--automatic | --num-speakers N] [--apply] [--output DIR] <session-uuid>..."
     )
 }
 
@@ -91,7 +101,46 @@ final class ProgressTracker: @unchecked Sendable {
     }
 }
 
-var vbxManager: OfflineDiarizerManager?
+/// Caches the loaded VBx models and builds a manager per track. The manager is
+/// not Sendable, so it has to stay local to the call that uses it; this mirrors
+/// `FluidAudioDiarizationBackend` in the app, which builds one per finalization.
+final class VBxEngine: @unchecked Sendable {
+    private let config: OfflineDiarizerConfig
+    private let models: OfflineDiarizerModels
+
+    private init(config: OfflineDiarizerConfig, models: OfflineDiarizerModels) {
+        self.config = config
+        self.models = models
+    }
+
+    /// Loads the models off the main actor so they never become main-actor
+    /// isolated state that cannot be handed to the concurrent diarizer.
+    static func load(config: OfflineDiarizerConfig, modelDirectory: URL) async throws -> VBxEngine {
+        VBxEngine(config: config, models: try await OfflineDiarizerModels.load(from: modelDirectory))
+    }
+
+    func diarize(_ url: URL) async throws -> [DiarizationRange] {
+        let progress = ProgressTracker()
+        let manager = OfflineDiarizerManager(config: config)
+        manager.initialize(models: models)
+        let result = try await manager.process(url) { done, total in
+            let percent = Int(Double(done) / Double(max(1, total)) * 100)
+            if let milestone = progress.advance(to: percent) {
+                log("    \(milestone)% (\(done)/\(total) chunks)")
+            }
+        }
+        return result.segments.map { segment in
+            DiarizationRange(
+                speakerID: segment.speakerId,
+                startOffset: TimeInterval(segment.startTimeSeconds),
+                endOffset: TimeInterval(segment.endTimeSeconds),
+                qualityScore: segment.qualityScore
+            )
+        }
+    }
+}
+
+var vbxEngine: VBxEngine?
 var sortformerBackend: ExperimentalSortformerDiarizationBackend?
 ModelHub.offlineMode = true
 switch engine {
@@ -102,11 +151,8 @@ case .fluidAudioVBx:
     config.clustering.maxSpeakers = maxSpeakers
     config.clustering.numSpeakers = numSpeakers
     log("Engine: Standard VBx. Clustering: threshold=\(config.clustering.threshold) min=\(minSpeakers.map(String.init) ?? "-") max=\(maxSpeakers.map(String.init) ?? "-") num=\(numSpeakers.map(String.init) ?? "-")")
-    let manager = OfflineDiarizerManager(config: config)
     log("Loading offline diarization models from \(modelDirectory.path)…")
-    let models = try await OfflineDiarizerModels.load(from: modelDirectory)
-    manager.initialize(models: models)
-    vbxManager = manager
+    vbxEngine = try await VBxEngine.load(config: config, modelDirectory: modelDirectory)
 case .sortformerHybrid:
     if clusteringThreshold != nil || minSpeakers != nil || maxSpeakers != nil {
         log("Note: --threshold, --min-speakers, and --max-speakers only apply to --engine vbx.")
@@ -125,67 +171,112 @@ let encoder = JSONEncoder()
 encoder.dateEncodingStrategy = .secondsSince1970
 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
 
+/// Diarizes one retained track with the engine chosen on the command line.
+@MainActor
+func diarize(_ url: URL, speakerCount: Int?) async throws -> (ranges: [DiarizationRange], timings: DiarizationTimingReport?) {
+    if let vbxEngine {
+        return (try await vbxEngine.diarize(url), nil)
+    } else if let sortformerBackend {
+        await sortformerBackend.resetSession()
+        let ranges = try await sortformerBackend.diarize(
+            fileURL: url,
+            options: DiarizationOptions(expectedSpeakerCount: speakerCount)
+        )
+        return (ranges, await sortformerBackend.lastTimings())
+    }
+    throw BackfillError(message: "No diarization engine was prepared.")
+}
+
+func logSpeakers(_ report: DiarizationDiagnosticReport) {
+    for speaker in report.speakers {
+        log(String(format: "      %@: %5d ranges, %7.1fs speaking, quality %.2f",
+                   speaker.speakerID, speaker.rangeCount, speaker.totalDuration, speaker.averageQuality))
+    }
+}
+
+if automatic, numSpeakers != nil {
+    log("Note: --num-speakers is ignored with --automatic; both tracks are clustered unconstrained.")
+}
+
 for identifier in identifiers {
     guard let uuid = UUID(uuidString: identifier) else {
         throw BackfillError(message: "\(identifier) is not a session UUID.")
     }
     let sessionURL = sessionsURL.appendingPathComponent("\(uuid.uuidString).json")
     let microphoneURL = sessionsURL.appendingPathComponent("\(uuid.uuidString).microphone.caf")
+    let systemURL = sessionsURL.appendingPathComponent("\(uuid.uuidString).diarization.caf")
     guard FileManager.default.fileExists(atPath: sessionURL.path) else {
         throw BackfillError(message: "No transcript at \(sessionURL.path)")
     }
     guard FileManager.default.fileExists(atPath: microphoneURL.path) else {
         throw BackfillError(message: "No retained microphone audio at \(microphoneURL.path)")
     }
+    if automatic, !FileManager.default.fileExists(atPath: systemURL.path) {
+        throw BackfillError(message: "No retained system audio at \(systemURL.path); --automatic needs both tracks.")
+    }
 
     var session = try decoder.decode(TranscriptSession.self, from: Data(contentsOf: sessionURL))
     log("=== \(session.title ?? uuid.uuidString)")
-    log("    \(session.segments.count) segments; diarizing \(microphoneURL.lastPathComponent)…")
 
     let started = Date()
-    let rawRanges: [DiarizationRange]
-    var timings: DiarizationTimingReport?
-    if let vbxManager {
-        let progress = ProgressTracker()
-        let result = try await vbxManager.process(microphoneURL) { done, total in
-            let percent = Int(Double(done) / Double(max(1, total)) * 100)
-            if let milestone = progress.advance(to: percent) {
-                log("    \(milestone)% (\(done)/\(total) chunks)")
+    let report: DiarizationDiagnosticReport
+    let aligned: [TranscriptSegment]
+    if automatic {
+        let echo = RemoteEchoFilter.filter(session.segments)
+        if let offset = echo.trackOffset {
+            log(String(format: "    Speaker echo: removed %d microphone words in %d spans (track offset %.2fs).",
+                       echo.removedWordCount, echo.echoIntervals.count, offset))
+        } else {
+            log("    Speaker echo: none detected.")
+        }
+        // Qualified: FluidAudio also exports an `AudioSource`, and this file
+        // imports both modules.
+        var tracks: [EarsCore.AudioSource: TrackDiarization] = [:]
+        var timings: [DiarizationTimingReport] = []
+        for (source, url) in [(EarsCore.AudioSource.others, systemURL), (.me, microphoneURL)] {
+            guard echo.segments.contains(where: { $0.source == source }) else {
+                log("    \(url.lastPathComponent): no transcribed speech, skipped.")
+                continue
             }
+            log("    diarizing \(url.lastPathComponent)…")
+            let result = try await diarize(url, speakerCount: nil)
+            tracks[source] = TrackDiarization(ranges: result.ranges, isAuthoritative: true)
+            if let trackTimings = result.timings { timings.append(trackTimings) }
         }
-        rawRanges = result.segments.map { segment in
-            DiarizationRange(
-                speakerID: segment.speakerId,
-                startOffset: TimeInterval(segment.startTimeSeconds),
-                endOffset: TimeInterval(segment.endTimeSeconds),
-                qualityScore: segment.qualityScore
-            )
-        }
-    } else if let sortformerBackend {
-        await sortformerBackend.resetSession()
-        rawRanges = try await sortformerBackend.diarize(
-            fileURL: microphoneURL,
-            options: DiarizationOptions(expectedSpeakerCount: numSpeakers)
+        let attribution = SessionSpeakerAttribution.attribute(
+            echo.segments,
+            tracks: tracks,
+            topology: .automatic,
+            echo: echo
         )
-        timings = await sortformerBackend.lastTimings()
+        if attribution.echoSpeakerCount > 0 {
+            log("    Dropped \(attribution.echoSpeakerCount) microphone speaker(s) that were remote voices from the speakers.")
+        }
+        aligned = attribution.segments
+        report = DiarizationDiagnosticReport(
+            isAuthoritative: true,
+            warning: nil,
+            ranges: attribution.ranges,
+            timings: timings.first
+        )
+        session.captureTopology = .automatic
+        session.expectedSpeakerCount = nil
     } else {
-        throw BackfillError(message: "No diarization engine was prepared.")
+        log("    \(session.segments.count) segments; diarizing \(microphoneURL.lastPathComponent)…")
+        let result = try await diarize(microphoneURL, speakerCount: numSpeakers)
+        var registry = SpeakerIDRegistry()
+        let ranges = registry.canonicalize(result.ranges)
+        report = DiarizationDiagnosticReport(isAuthoritative: true, warning: nil, ranges: ranges, timings: result.timings)
+        // The room is on the microphone, so attribute the `.me` segments.
+        aligned = SpeakerAttributor.align(session.segments, to: ranges, tentative: false, diarizedSource: .me)
+        session.captureTopology = .inPerson
+        session.expectedSpeakerCount = numSpeakers
     }
     let elapsed = Date().timeIntervalSince(started)
-
-    var registry = SpeakerIDRegistry()
-    let ranges = registry.canonicalize(rawRanges)
-    let report = DiarizationDiagnosticReport(isAuthoritative: true, warning: nil, ranges: ranges, timings: timings)
     log(String(format: "    %d ranges, %d speakers, %.1fs (%.1fx realtime)",
-               ranges.count, report.speakers.count, elapsed,
+               report.ranges.count, report.speakers.count, elapsed,
                (session.endedAt ?? session.startedAt).timeIntervalSince(session.startedAt) / max(0.001, elapsed)))
-    for speaker in report.speakers {
-        log(String(format: "      %@: %5d ranges, %7.1fs speaking, quality %.2f",
-                   speaker.speakerID, speaker.rangeCount, speaker.totalDuration, speaker.averageQuality))
-    }
-
-    // The room is on the microphone, so attribute the `.me` segments.
-    let aligned = SpeakerAttributor.align(session.segments, to: ranges, tentative: false, diarizedSource: .me)
+    logSpeakers(report)
 
     let attributed = aligned.filter { $0.speakerAssignment?.speakerID != nil }.count
     log("    \(aligned.count) segments after alignment; \(attributed) carry a speaker.")
@@ -198,15 +289,14 @@ for identifier in identifiers {
     session.speakerNames = speakerNames
     session.diarizationEnabled = true
     session.diarizationEngine = engine
-    session.captureTopology = .inPerson
-    session.expectedSpeakerCount = numSpeakers
     let transcript = TranscriptFormatter.format(session)
 
     let stem = uuid.uuidString
+    let reportName = automatic ? "\(stem).automatic-diarization.json" : "\(stem).mic-diarization.json"
     try transcript.write(to: outputRoot.appendingPathComponent("\(stem).diarized.txt"), atomically: true, encoding: .utf8)
-    try encoder.encode(report).write(to: outputRoot.appendingPathComponent("\(stem).mic-diarization.json"))
+    try encoder.encode(report).write(to: outputRoot.appendingPathComponent(reportName))
     try encoder.encode(session).write(to: outputRoot.appendingPathComponent("\(stem).session.json"))
-    log("    wrote \(stem).diarized.txt / .mic-diarization.json / .session.json")
+    log("    wrote \(stem).diarized.txt / \(reportName.dropFirst(stem.count)) / .session.json")
 
     if apply {
         session.userEdits = transcript
