@@ -144,10 +144,14 @@ actor LocalTranscriptionService {
     /// average log probability, which WhisperKit copies onto every segment, falls below
     /// the confidence policy's rejection floor, so every segment in the window was
     /// dropped, and which windows were lost changed from run to run. Decoded greedily,
-    /// the same windows transcribe cleanly and the pass is repeatable. The first-token
-    /// check is not what keeps text off silence: `recover` rejects any segment without
-    /// measured audio activity under it. Temperature fallback stays for windows that
-    /// still fail the compression-ratio or average-log-probability checks.
+    /// the same windows transcribe cleanly. Removing the first-token trigger stops the
+    /// random window losses it caused, but the pass is not fully repeatable:
+    /// `temperatureFallbackCount` stays at 2, and a window that still fails
+    /// WhisperKit's compression-ratio (above 2.4) or average-log-probability (below
+    /// -1.0) check is resampled at a higher temperature with unseeded randomness, so
+    /// its text can differ between runs. The first-token check is not what keeps text
+    /// off silence: `recover` rejects any segment without measured audio activity
+    /// under it.
     nonisolated static func recoveryDecodingOptions() -> DecodingOptions {
         var options = decodingOptions()
         options.firstTokenLogProbThreshold = nil
