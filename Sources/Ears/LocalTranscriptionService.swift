@@ -166,6 +166,12 @@ actor LocalTranscriptionService {
         diagnosticRecords
     }
 
+    /// The live audio held for one source since the last decode trimmed it, so tests
+    /// can check what reached the live decoder and when it starts.
+    func liveWindow(for source: AudioSource) -> RollingAudioWindow? {
+        windows[source]
+    }
+
     func ingest(_ chunk: AudioChunk) async throws -> [TranscriptSegment]? {
         guard !isFinalizing else { return nil }
         let gateAnalysis = gateBank.analyze(chunk.samples, source: chunk.source)

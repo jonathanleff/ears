@@ -43,7 +43,7 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 ## Usage
 
 - Click the Ears Dock icon or choose **Show Transcript** from the menu bar to bring the transcript window forward.
-- Press `⌥⌘R` or choose **Start Recording** from the menu bar.
+- Press `⌥⌘R` or choose **Start Recording** from the menu bar. Capture starts right away, before the local model has finished loading. While it loads, the status line says so; live hypotheses for what was said meanwhile appear once it is ready, and the finished transcript covers everything from the moment capture started. If the model fails to load, capture stops, the error is shown, and the audio recorded so far is kept as an interrupted session.
 - There is no capture mode to choose. At finalization Ears separates speakers on each track that carried speech: remote participants on the system-audio track, and everyone near the Mac on the microphone. When the microphone carried a single voice it is labeled **Me**; when it carried several, each is a numbered speaker you can rename. Numbers are shared across both tracks, so every `Speaker N` is a different person.
 - Laptop speakers and conference speakerphones are supported. On speakers, the microphone also hears the remote participants; Ears finds microphone words that repeat the system-audio transcript at a consistent delay and removes them, and drops any microphone speaker who turns out to be a remote voice coming through the speakers. Headphones and speakerphones that cancel their own echo leave nothing to remove.
 - Optionally choose **Context…** before starting. **This session only** applies a one-call draft; **Saved template** stores reusable context locally and remains selected for future calls. Starting never requires context.
@@ -65,7 +65,7 @@ Pre-call context is optional and local to this Mac. Templates are stored atomica
 
 Participant names and vocabulary are kept with the session for optional coaching and do not change transcription. Ears keeps up to 128 entries per list and 128 Unicode scalar values per entry, trims empty entries, and removes duplicates. Meeting purpose, desired outcomes, and instructions are limited to 8,000 Unicode scalar values per field. No part of the call context is sent to Whisper. With WhisperKit 1.1.0, any decoding prompt switches off Whisper's timestamp rules, misaligns word timings, and empties more decode windows, so prompted calls came back with window-long repeated passages and missing speech, and took several times longer to finalize. Ears therefore decodes every call without a prompt until WhisperKit fixes these upstream.
 
-Plain text, Markdown, structured JSON, synced-folder, insertion, clipboard, and Google Docs exports omit call context. Ears does not transmit templates; an applied snapshot is transmitted only when the user explicitly enables optional coaching as described below. A one-session draft clears only after capture starts successfully; a failed start preserves it. Saved-template selection persists until changed or the template is deleted.
+Plain text, Markdown, structured JSON, synced-folder, insertion, clipboard, and Google Docs exports omit call context. Ears does not transmit templates; an applied snapshot is transmitted only when the user explicitly enables optional coaching as described below. A one-session draft clears only after capture starts successfully; a start that fails before capture begins preserves it. Saved-template selection persists until changed or the template is deleted.
 
 ### Optional Claude coaching
 

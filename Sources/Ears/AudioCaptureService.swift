@@ -89,6 +89,21 @@ final class CaptureStartupFailureGate: @unchecked Sendable {
     }
 }
 
+/// The capture operations AppModel drives, so tests can run a recording without audio
+/// hardware.
+protocol AudioCapturing: Sendable {
+    func start(
+        microphoneURL: URL,
+        systemURL: URL,
+        handler: @escaping @Sendable (AudioChunk) -> Void,
+        failureHandler: @escaping @Sendable (String) -> Void,
+        eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void
+    ) async throws
+    func stop() async throws
+}
+
+extension AudioCaptureService: AudioCapturing {}
+
 final class AudioCaptureService: @unchecked Sendable {
     typealias ChunkHandler = @Sendable (AudioChunk) -> Void
     typealias CaptureEventHandler = @Sendable (AudioCaptureDiagnosticEvent) -> Void
