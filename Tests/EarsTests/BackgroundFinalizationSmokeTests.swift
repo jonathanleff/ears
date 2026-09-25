@@ -24,9 +24,9 @@ private actor SmokeFinalizationProgress {
     let second = LocalTranscriptionService(modelDirectory: modelFolder)
     let startedAt = ProcessInfo.processInfo.systemUptime
     try await first.load(modelFolder: modelFolder)
-    await first.reset(context: CallContext(vocabulary: ["orchard", "apples"]))
+    await first.reset()
     try await second.load(modelFolder: modelFolder)
-    await second.reset(context: CallContext(vocabulary: ["satellite", "orbit"]))
+    await second.reset()
     let loadedAt = ProcessInfo.processInfo.systemUptime
 
     let audio = try AVAudioFile(forReading: secondURL)

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import EarsCore
 
-@Test func callContextNormalizesAndLimitsTheTranscriptionSurface() {
+@Test func callContextNormalizesEntriesAndStructuredText() {
     let context = CallContext(
         participantNames: [" Alice ", "alice", "José", " Jose ", ""],
         vocabulary: [" WhisperKit ", "whisperkit", " Ears "],
@@ -13,9 +13,8 @@ import Testing
 
     #expect(context.normalized.participantNames == ["Alice", "José", "Jose"])
     #expect(context.normalized.vocabulary == ["WhisperKit", "Ears"])
-    #expect(context.transcriptionPrompt == "Alice, José, Jose, WhisperKit, Ears")
-    #expect(context.transcriptionPrompt?.contains("launch") == false)
-    #expect(context.transcriptionPrompt?.contains("assumptions") == false)
+    #expect(context.normalized.desiredOutcomes == "Decide launch date")
+    #expect(context.normalized.instructions == "Challenge assumptions")
     #expect(context.summary == "Planning")
 }
 
@@ -60,7 +59,7 @@ import Testing
     }
 }
 
-@Test func callContextBoundsEntryCountsAndLengthsBeforePersistenceOrPrompting() throws {
+@Test func callContextBoundsEntryCountsAndLengthsBeforePersistence() throws {
     let oversizedEntry = String(repeating: "x", count: CallContext.maximumEntryUnicodeScalarCount * 2)
     let entries = Array(
         repeating: oversizedEntry,

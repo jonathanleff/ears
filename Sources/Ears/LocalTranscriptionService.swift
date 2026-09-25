@@ -21,34 +21,9 @@ public struct TranscriptionFinalization: Sendable {
     }
 }
 
-struct TranscriptionPromptState {
-    private(set) var tokensBySource: [AudioSource: [Int]] = [:]
-
-    mutating func reset(
-        context: CallContext?,
-        tokenize: (AudioSource, String) -> (tokens: [Int], specialTokenBegin: Int)?
-    ) {
-        tokensBySource.removeAll()
-        guard let prompt = context?.transcriptionPrompt else { return }
-        for source in AudioSource.allCases {
-            guard let encoded = tokenize(source, prompt) else { continue }
-            let filtered = LocalTranscriptionService.filteredPromptTokens(
-                encoded.tokens,
-                specialTokenBegin: encoded.specialTokenBegin
-            )
-            if !filtered.isEmpty { tokensBySource[source] = filtered }
-        }
-    }
-
-    func decodingOptions(for source: AudioSource) -> DecodingOptions {
-        LocalTranscriptionService.decodingOptions(promptTokens: tokensBySource[source])
-    }
-}
-
 actor LocalTranscriptionService {
     static let modelName = "large-v3-v20240930_626MB"
     static let sampleRate = 16_000
-    static let maximumPromptTokenCount = (Constants.maxTokenContext / 2) - 1
 
     private var engines: [AudioSource: WhisperKit] = [:]
     private var windows: [AudioSource: RollingAudioWindow] = [
@@ -71,7 +46,6 @@ actor LocalTranscriptionService {
     private var diagnosticRecords: [SegmentDiagnostics] = []
     private let modelDirectory: URL
     private var loadedFolder: URL?
-    private var promptState = TranscriptionPromptState()
 
     init(modelDirectory: URL) {
         self.modelDirectory = modelDirectory
@@ -114,7 +88,7 @@ actor LocalTranscriptionService {
         loadedFolder = modelFolder
     }
 
-    func reset(context: CallContext? = nil) async {
+    func reset() async {
         isFinalizing = true
         for source in AudioSource.allCases {
             await waitForActiveDecode(source: source)
@@ -133,38 +107,55 @@ actor LocalTranscriptionService {
         decodeWaiters.removeAll()
         stabilizer = SegmentStabilizer(overlap: 2)
         diagnosticRecords.removeAll()
-        promptState.reset(context: context) { [engines] source, prompt in
-            guard let tokenizer = engines[source]?.tokenizer else { return nil }
-            return (
-                tokenizer.encode(text: prompt),
-                tokenizer.specialTokens.specialTokenBegin
-            )
-        }
         isFinalizing = false
     }
 
-    nonisolated static func filteredPromptTokens(
-        _ tokens: [Int],
-        specialTokenBegin: Int,
-        maximumCount: Int = maximumPromptTokenCount
-    ) -> [Int] {
-        guard maximumCount > 0 else { return [] }
-        return Array(tokens.filter { $0 >= 0 && $0 < specialTokenBegin }.suffix(maximumCount))
-    }
-
-    nonisolated static func decodingOptions(promptTokens: [Int]?) -> DecodingOptions {
+    /// Options for the live decodes, and the base that `recoveryDecodingOptions()` adjusts
+    /// for the whole-file pass.
+    ///
+    /// `promptTokens` stays unset, so call context never reaches Whisper: WhisperKit 1.1.0
+    /// mis-decodes any prompt. `TimestampRulesFilter.sampleBegin(for:)` looks for the
+    /// transcribe token only in the first three decoder tokens, which a prompt pushes out
+    /// of range, so the timestamp rules switch off and segments become window-long loops.
+    /// Word-alignment rows are read at the wrong offset, and more windows fail the
+    /// first-token log-probability check and come back empty. Revisit once WhisperKit
+    /// fixes these upstream.
+    nonisolated static func decodingOptions() -> DecodingOptions {
         DecodingOptions(
             language: "en",
             temperatureFallbackCount: 2,
             skipSpecialTokens: true,
             wordTimestamps: true,
-            promptTokens: promptTokens?.isEmpty == false ? promptTokens : nil,
             suppressBlank: true,
             logProbThreshold: -1,
             noSpeechThreshold: nil,
             concurrentWorkerCount: 1,
             chunkingStrategy: .vad
         )
+    }
+
+    /// Options for the whole-file pass: the live options with WhisperKit's first-token
+    /// check switched off.
+    ///
+    /// WhisperKit abandons a window whose first sampled token (its opening timestamp)
+    /// scores below `firstTokenLogProbThreshold`, -1.5 by default, and resamples it at a
+    /// higher temperature. Voice-activity chunks of a long recording often start
+    /// mid-sentence and fail that check. The resampled text is garbled, and its window
+    /// average log probability, which WhisperKit copies onto every segment, falls below
+    /// the confidence policy's rejection floor, so every segment in the window was
+    /// dropped, and which windows were lost changed from run to run. Decoded greedily,
+    /// the same windows transcribe cleanly. Removing the first-token trigger stops the
+    /// random window losses it caused, but the pass is not fully repeatable:
+    /// `temperatureFallbackCount` stays at 2, and a window that still fails
+    /// WhisperKit's compression-ratio (above 2.4) or average-log-probability (below
+    /// -1.0) check is resampled at a higher temperature with unseeded randomness, so
+    /// its text can differ between runs. The first-token check is not what keeps text
+    /// off silence: `recover` rejects any segment without measured audio activity
+    /// under it.
+    nonisolated static func recoveryDecodingOptions() -> DecodingOptions {
+        var options = decodingOptions()
+        options.firstTokenLogProbThreshold = nil
+        return options
     }
 
     func setDiagnosticsEnabled(_ enabled: Bool) {
@@ -177,6 +168,12 @@ actor LocalTranscriptionService {
 
     func diagnosticsReport() -> [SegmentDiagnostics] {
         diagnosticRecords
+    }
+
+    /// The live audio held for one source since the last decode trimmed it, so tests
+    /// can check what reached the live decoder and when it starts.
+    func liveWindow(for source: AudioSource) -> RollingAudioWindow? {
+        windows[source]
     }
 
     func ingest(_ chunk: AudioChunk) async throws -> [TranscriptSegment]? {
@@ -238,15 +235,17 @@ actor LocalTranscriptionService {
 
         let authoritativeStart = ProcessInfo.processInfo.systemUptime
         do {
-            let authoritative = try await recover(
+            let authoritative = try await wholeFilePass(
                 microphoneURL: microphoneAudioURL,
                 systemURL: systemAudioURL
             )
             latencies["authoritative-pass"] = ProcessInfo.processInfo.systemUptime - authoritativeStart
             return TranscriptionFinalization(
-                segments: transcriptReconciler.reconcile(
-                    stabilized: live,
-                    authoritative: authoritative
+                segments: Self.stitch(
+                    live: live,
+                    authoritative: authoritative.segments,
+                    timelines: authoritative.activityTimelines,
+                    reconciler: transcriptReconciler
                 ),
                 usedAuthoritativePass: true,
                 warning: nil,
@@ -276,7 +275,18 @@ actor LocalTranscriptionService {
     }
 
     func recover(microphoneURL: URL?, systemURL: URL?) async throws -> [TranscriptSegment] {
+        try await wholeFilePass(microphoneURL: microphoneURL, systemURL: systemURL).segments
+    }
+
+    /// The accepted whole-file segments, and the activity timeline measured on each
+    /// track the pass decoded. A track whose recovery audio could not be analyzed has
+    /// no timeline.
+    private func wholeFilePass(
+        microphoneURL: URL?,
+        systemURL: URL?
+    ) async throws -> (segments: [TranscriptSegment], activityTimelines: [AudioSource: AudioActivityTimeline]) {
         var recovered: [TranscriptSegment] = []
+        var timelines: [AudioSource: AudioActivityTimeline] = [:]
         var readableSourceCount = 0
         for (source, url) in [(AudioSource.me, microphoneURL), (.others, systemURL)] {
             guard let url else { continue }
@@ -287,12 +297,26 @@ actor LocalTranscriptionService {
             // is where Whisper invents text. Measure activity independently so the
             // same evidence gates both passes.
             let timeline = RecoveryAudioInspector.activityTimeline(at: url)
+            timelines[source] = timeline
             let results = try await engine.transcribe(
                 audioPath: url.path,
-                decodeOptions: promptState.decodingOptions(for: source)
+                decodeOptions: Self.recoveryDecodingOptions()
             )
             let processingLatency = ProcessInfo.processInfo.systemUptime - startedAt
-            for segment in results.flatMap(\.segments) {
+            let timeTokenBegin = engine.tokenizer?.specialTokens.timeTokenBegin
+            let decodedSegments = results.flatMap { result in
+                result.segments.map { (segment: $0, chunkEnd: Self.chunkEnd(of: result)) }
+            }
+            for (decodedSegment, chunkEnd) in decodedSegments {
+                // Whisper fills a decode window's zero padding with stock phrases, and
+                // word alignment carries them into the next chunk's speech, where the
+                // activity gate below would accept them.
+                let filteredSegment = Self.seamFilteredSegment(
+                    decodedSegment,
+                    chunkEnd: chunkEnd,
+                    timeTokenBegin: timeTokenBegin
+                )
+                let segment = filteredSegment ?? decodedSegment
                 let text = TranscriptSanitizer.clean(segment.text)
                 guard !text.isEmpty else { continue }
                 let activeAudioDuration = Self.activeAudioDuration(
@@ -300,13 +324,15 @@ actor LocalTranscriptionService {
                     startOffset: Double(segment.start),
                     endOffset: Double(segment.end)
                 )
-                let classification = confidencePolicy.classify(
-                    noSpeechProbability: segment.noSpeechProb,
-                    averageLogProbability: segment.avgLogprob,
-                    secondsSinceLastActivity: timeline?.secondsOfSilence(before: Double(segment.start)) ?? 0,
-                    activeAudioDuration: activeAudioDuration,
-                    wordCount: Self.wordCount(text)
-                )
+                let classification = filteredSegment == nil
+                    ? SegmentClassification(decision: .rejected, rejectionReason: .outsideDecodeWindow)
+                    : confidencePolicy.classify(
+                        noSpeechProbability: segment.noSpeechProb,
+                        averageLogProbability: segment.avgLogprob,
+                        secondsSinceLastActivity: timeline?.secondsOfSilence(before: Double(segment.start)) ?? 0,
+                        activeAudioDuration: activeAudioDuration,
+                        wordCount: Self.wordCount(text)
+                    )
                 let diagnostics = SegmentDiagnostics(
                     source: source,
                     startOffset: Double(segment.start),
@@ -341,7 +367,117 @@ actor LocalTranscriptionService {
             }
         }
         guard readableSourceCount > 0 else { throw LocalTranscriptionError.noRecoveryAudio }
-        return recovered.sorted { $0.startOffset < $1.startOffset }
+        return (recovered.sorted { $0.startOffset < $1.startOffset }, timelines)
+    }
+
+    /// The finalized transcript when the whole-file pass succeeded: live hypotheses
+    /// reconciled against the whole-file text, then any live text the reconciler kept
+    /// on audio without measured activity removed. The order matters: the activity
+    /// check must see the fragments the reconciler kept, not whole live segments.
+    nonisolated static func stitch(
+        live: [TranscriptSegment],
+        authoritative: [TranscriptSegment],
+        timelines: [AudioSource: AudioActivityTimeline],
+        reconciler: TranscriptReconciler = TranscriptReconciler()
+    ) -> [TranscriptSegment] {
+        removingGapFillWithoutActivity(
+            from: reconciler.reconcile(stabilized: live, authoritative: authoritative),
+            authoritative: authoritative,
+            timelines: timelines
+        )
+    }
+
+    /// Removes live text that the reconciler kept in the whole-file pass's gaps when
+    /// the whole-file pass's activity timeline for its track shows too little activity
+    /// under it: the check `recover` applies to whole-file text, with the same padding
+    /// and per-word requirement, on the same recovery audio. The live gate runs on
+    /// capture chunks and can open where the gate over the retained audio stays closed.
+    ///
+    /// The check runs on what the reconciler kept, not on whole live segments, because
+    /// a live segment that straddles whole-file coverage keeps only its uncovered
+    /// words, and those can lie on silence while the rest of the segment does not.
+    /// Whole-file segments, and live text on a track without a timeline, are kept.
+    nonisolated static func removingGapFillWithoutActivity(
+        from reconciled: [TranscriptSegment],
+        authoritative: [TranscriptSegment],
+        timelines: [AudioSource: AudioActivityTimeline]
+    ) -> [TranscriptSegment] {
+        let authoritativeIDs = Set(authoritative.map(\.id))
+        return reconciled.filter { segment in
+            guard !authoritativeIDs.contains(segment.id),
+                  let activeAudioDuration = activeAudioDuration(
+                      in: timelines[segment.source],
+                      startOffset: segment.startOffset,
+                      endOffset: segment.endOffset
+                  )
+            else { return true }
+            return activeAudioDuration >= TranscriptionConfidencePolicy.requiredActiveAudioDuration(
+                wordCount: wordCount(segment.text)
+            )
+        }
+    }
+
+    /// Applies `DecodeWindowSeamFilter` to one whole-file segment. Returns nil when
+    /// Whisper wrote the segment into its decode window's zero padding; otherwise the
+    /// segment with out-of-window words clamped or removed and its text, start, and end
+    /// rebuilt from the words it keeps.
+    ///
+    /// Word starts decide which words lie past the window's audio, because they are the
+    /// only per-word timing WhisperKit returns. They are not enough to drop a segment:
+    /// alignment can slide a real short reply past the end of a chunk too. The decoder's
+    /// own timestamp tokens confirm the padding case, since WhisperKit overwrites the
+    /// segment's `start` and `end` with the aligned word times.
+    nonisolated static func seamFilteredSegment(
+        _ segment: TranscriptionSegment,
+        chunkEnd: TimeInterval,
+        timeTokenBegin: Int?,
+        filter: DecodeWindowSeamFilter = DecodeWindowSeamFilter()
+    ) -> TranscriptionSegment? {
+        guard let timings = segment.words, !timings.isEmpty else { return segment }
+        let windowStart = Double(segment.seek) / Double(sampleRate)
+        let outcome = filter.filter(
+            words: transcriptWords(from: timings, offset: 0),
+            decodedAudioEnd: DecodeWindowSeamFilter.decodedAudioEnd(windowStart: windowStart, chunkEnd: chunkEnd),
+            decoderEnd: timeTokenBegin.flatMap { decoderEnd(of: segment, timeTokenBegin: $0) }
+        )
+        switch outcome {
+        case .unchanged:
+            return segment
+        case .dropped:
+            return nil
+        case let .adjusted(words):
+            var adjusted = segment
+            adjusted.words = zip(timings, words).map { timing, word in
+                WordTiming(
+                    word: timing.word,
+                    tokens: timing.tokens,
+                    start: Float(word.startOffset),
+                    end: Float(word.endOffset),
+                    probability: timing.probability
+                )
+            }
+            if words.count < timings.count {
+                adjusted.text = timings.prefix(words.count).map(\.word).joined()
+            }
+            adjusted.start = Float(words[0].startOffset)
+            adjusted.end = Float(words[words.count - 1].endOffset)
+            return adjusted
+        }
+    }
+
+    /// The end of the voice-activity chunk a whole-file result was decoded from.
+    /// WhisperKit decodes each chunk as its own run of windows, and no window reaches
+    /// past its chunk.
+    nonisolated static func chunkEnd(of result: TranscriptionResult) -> TimeInterval {
+        Double(result.seekTime ?? 0) + result.timings.inputAudioSeconds
+    }
+
+    /// Where the decoder placed the end of a segment: its last timestamp token, which is
+    /// relative to the segment's decode window.
+    nonisolated static func decoderEnd(of segment: TranscriptionSegment, timeTokenBegin: Int) -> TimeInterval? {
+        guard let lastTimestamp = segment.tokens.filter({ $0 >= timeTokenBegin }).max() else { return nil }
+        return Double(segment.seek) / Double(sampleRate)
+            + Double(lastTimestamp - timeTokenBegin) * Double(WhisperKit.secondsPerTimeToken)
     }
 
     private func decode(source: AudioSource, forceFinal: Bool) async throws -> [TranscriptSegment] {
@@ -364,7 +500,7 @@ actor LocalTranscriptionService {
         let decodedThrough = windowStart + Double(window.count) / Double(Self.sampleRate)
         let latestAudioTime = latestTimes[source] ?? decodedThrough
         let gateAnalysis = latestGateAnalysis[source]
-        let options = promptState.decodingOptions(for: source)
+        let options = Self.decodingOptions()
         let startedAt = ProcessInfo.processInfo.systemUptime
         let results: [TranscriptionResult]
         do {

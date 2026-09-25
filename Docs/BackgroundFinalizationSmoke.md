@@ -18,7 +18,7 @@ Run on September 5, 2026, using the installed local Whisper large-v3 and FluidAu
 | Complete real-model test | 21.01 seconds |
 | Live microphone/system capture and Start/Stop controls | Not verified: computer-control attachment to the built app repeatedly timed out |
 
-The inputs were two synthetic speech WAV files, approximately 9–10 seconds each, generated locally without playing audio. The test used separate transcription services and call-context vocabulary, then checked both final transcripts for expected content and cross-meeting contamination. The test did not capture microphone or system audio, contact a coaching provider, or write transcripts to the user's library. Short fixtures do not establish endurance performance or a memory bound for long meetings.
+The inputs were two synthetic speech WAV files, approximately 9–10 seconds each, generated locally without playing audio. The test used separate transcription services, then checked both final transcripts for expected content and cross-meeting contamination. The September 5 run also gave each service its own call-context vocabulary as a Whisper prompt; Ears no longer sends call context to Whisper, so the test now resets both services without it. The test did not capture microphone or system audio, contact a coaching provider, or write transcripts to the user's library. Short fixtures do not establish endurance performance or a memory bound for long meetings.
 
 ## Reproduce
 

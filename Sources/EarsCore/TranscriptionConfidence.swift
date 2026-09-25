@@ -272,11 +272,21 @@ public enum SegmentRejectionReason: String, Codable, Hashable, Sendable {
     case veryLowAverageLogProbability
     case isolatedAfterSilence
     case insufficientAudioActivity
+    /// A whole-file segment that Whisper wrote into its decode window's zero
+    /// padding: every word starts past the audio the window held, and the
+    /// decoder's own last timestamp reaches the end of that audio or runs past
+    /// it. See `DecodeWindowSeamFilter`.
+    case outsideDecodeWindow
 }
 
 public struct SegmentClassification: Equatable, Sendable {
     public let decision: SegmentDecision
     public let rejectionReason: SegmentRejectionReason?
+
+    public init(decision: SegmentDecision, rejectionReason: SegmentRejectionReason?) {
+        self.decision = decision
+        self.rejectionReason = rejectionReason
+    }
 
     public var confidence: TranscriptConfidence {
         decision == .accepted ? .high : .low

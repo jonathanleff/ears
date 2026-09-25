@@ -300,9 +300,13 @@ public enum SessionSpeakerAttribution {
 }
 
 public enum SpeakerAttributor {
-    public static let dominantCoverageThreshold = 0.70
     public static let leadThreshold = 0.20
     public static let qualityThreshold: Float = 0.60
+    /// The share of a microphone word its speaker must cover to be labeled
+    /// without doubt. System audio has no floor: its uncovered time is the
+    /// silence Whisper's word edges spill into, while a gap on a room
+    /// microphone can be the diarizer's real doubt.
+    public static let microphoneCoverageFloor = 0.10
     public static let bridgeGap: TimeInterval = 1
 
     /// Attributes speakers to the segments captured on `diarizedSource`; every
@@ -375,6 +379,10 @@ public enum SpeakerAttributor {
                 endOffset: segment.endOffset,
                 probability: 0
             )]
+        let minimumCoverage = switch segment.source {
+        case .me: microphoneCoverageFloor
+        case .others: 0.0
+        }
         var attributed = sourceWords.map { word in
             AttributedWord(
                 word: word,
@@ -382,7 +390,8 @@ public enum SpeakerAttributor {
                     for: word,
                     ranges: ranges,
                     tentative: tentative,
-                    unknownWhenUncovered: !ranges.isEmpty
+                    unknownWhenUncovered: !ranges.isEmpty,
+                    minimumCoverage: minimumCoverage
                 )
             )
         }
@@ -488,11 +497,17 @@ public enum SpeakerAttributor {
         return coalesced
     }
 
+    /// The speaker who covers most of `word`. Uncovered time alone is not
+    /// doubt, because Whisper's word edges spill into the silence around a
+    /// turn: the word is low confidence only when another speaker competes for
+    /// it (a lead under `leadThreshold`, ties included), the diarizer's quality
+    /// is poor, or its speaker covers less than `minimumCoverage` of it.
     private static func assignment(
         for word: TranscriptWord,
         ranges: [DiarizationRange],
         tentative: Bool,
-        unknownWhenUncovered: Bool
+        unknownWhenUncovered: Bool,
+        minimumCoverage: Double
     ) -> SpeakerAssignment {
         let duration = max(0.01, word.endOffset - word.startOffset)
         var evidence: [String: SpeakerEvidence] = [:]
@@ -521,10 +536,11 @@ public enum SpeakerAttributor {
         let quality = best.value.overlap > 0
             ? Float(best.value.weightedQuality / best.value.overlap)
             : 0
+        let isContested = ranked.count > 1 && lead < leadThreshold
         let confidence: SpeakerAssignmentConfidence =
-            coverage >= dominantCoverageThreshold && lead >= leadThreshold && quality >= qualityThreshold
-            ? .high
-            : .low
+            isContested || quality < qualityThreshold || coverage < minimumCoverage
+            ? .low
+            : .high
         return SpeakerAssignment(
             speakerID: best.key,
             confidence: confidence,
@@ -533,6 +549,10 @@ public enum SpeakerAttributor {
         )
     }
 
+    /// Gives a short uncovered word the speaker of the words on both sides.
+    /// Inside one Whisper segment, between two words of the same speaker, the
+    /// diarizer merely left the word uncovered, so it is high confidence;
+    /// `bridgeUncoveredSegments`, which crosses segment boundaries, stays low.
     private static func bridgeUncoveredWords(_ words: inout [AttributedWord], tentative: Bool) {
         guard words.count >= 3 else { return }
         for index in 1..<(words.count - 1) where words[index].assignment.speakerID == nil {
@@ -545,7 +565,7 @@ public enum SpeakerAttributor {
                   next.word.startOffset - words[index].word.endOffset <= bridgeGap else { continue }
             words[index].assignment = SpeakerAssignment(
                 speakerID: speakerID,
-                confidence: .low,
+                confidence: .high,
                 isTentative: tentative
             )
         }

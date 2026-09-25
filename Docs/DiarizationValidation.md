@@ -15,6 +15,8 @@ With no consistent delay (headphones, a speakerphone with its own echo cancellat
 
 There is no live speaker pass during recording: rows remain labeled `Me` and `Others` (or `Speaker` in an earlier in-person session), and finalization applies the authoritative whole-call speaker assignments before the session is saved. The "Live P95" column in the validation record below is historical from the TSK-55 candidate.
 
+Finalization gives each transcribed word to the speaker whose ranges on its track cover most of it, and splits a Whisper segment wherever that speaker changes. A word is uncertain only when another speaker competes for it (a rival range overlaps it and the leading speaker's margin is under 20% of the word, ties included), when the leading speaker's diarization quality is below 0.60, or, on the microphone, when its speaker covers less than 10% of it. Uncovered time alone is not doubt on system audio, because Whisper's word edges spill into the silence around a turn; on a room microphone a coverage gap can be real diarizer doubt, hence the floor. A short uncovered word between two words of the same speaker takes that speaker, without doubt inside one Whisper segment and with doubt across a segment boundary; other uncovered words are `Unknown Speaker`. A line is marked `?` when any of its words is uncertain, and every line from a track whose speaker analysis failed is marked.
+
 ## Repeatable fixture and integration test
 
 Generate a 16 kHz mono fixture from two installed macOS system voices. It includes alternating turns, a short interjection, and an overlapping turn:
