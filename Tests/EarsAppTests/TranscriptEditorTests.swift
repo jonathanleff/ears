@@ -289,18 +289,55 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
 }
 
 @MainActor
-@Test func loadingAnotherSessionDiscardsAComposition() {
+@Test func loadingAnotherSessionDiscardsAComposition() async throws {
     let harness = EditorHarness()
+    let end = (sampleTranscript as NSString).length
     harness.editor.textView.window?.makeFirstResponder(harness.editor.textView)
+    harness.editor.textView.setSelectedRange(NSRange(location: end, length: 0))
     harness.editor.textView.setMarkedText(
-        "ka",
-        selectedRange: NSRange(location: 2, length: 0),
+        " ka",
+        selectedRange: NSRange(location: 3, length: 0),
         replacementRange: NSRange(location: NSNotFound, length: 0)
     )
+    // The model has already made the other session current when the editor
+    // loads it, so anything reported now would be saved as that session's
+    // text: the old session's words plus the composition.
     let other = "[00:03] Casey: Another synthetic session."
     harness.update(text: other, documentID: UUID())
     #expect(!harness.editor.textView.hasMarkedText())
     #expect(harness.text == other)
+    #expect(harness.log.texts.isEmpty)
+
+    // Nor later, once the end of the composition has had its turn.
+    try await Task.sleep(for: .milliseconds(50))
+    harness.endEvent()
+    #expect(harness.log.texts.isEmpty)
+    #expect(harness.text == other)
+    #expect(!harness.editor.undoManager.canUndo)
+}
+
+@MainActor
+@Test func loadingAnotherSessionDropsTextWaitingForAComposition() async throws {
+    let harness = EditorHarness()
+    let end = (sampleTranscript as NSString).length
+    harness.editor.textView.window?.makeFirstResponder(harness.editor.textView)
+    harness.editor.textView.setSelectedRange(NSRange(location: end, length: 0))
+    harness.editor.textView.setMarkedText(
+        " ka",
+        selectedRange: NSRange(location: 3, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0)
+    )
+    // A rename in the old session waits for the composition to end...
+    harness.update(text: renamingLabel("Casey", to: "Quinn", in: sampleTranscript))
+    #expect(harness.text == sampleTranscript + " ka")
+
+    // ...and is dropped with it when another session opens.
+    let other = "[00:03] Casey: Another synthetic session."
+    harness.update(text: other, documentID: UUID())
+    try await Task.sleep(for: .milliseconds(50))
+    harness.endEvent()
+    #expect(harness.text == other)
+    #expect(harness.log.texts.isEmpty)
 }
 
 @MainActor

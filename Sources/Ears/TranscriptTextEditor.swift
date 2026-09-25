@@ -190,11 +190,18 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     // MARK: Text
 
     private func load(_ text: String, documentID: UUID?) {
+        // The model has already made the new session current, so nothing the
+        // old text does from here may reach `onEdit`: ending a composition
+        // reports a text change at once, and again after a turn of the run
+        // loop, and either would save the old session's words as the new
+        // one's.
+        isApplyingExternalText = true
         if textView.hasMarkedText() {
             textView.inputContext?.discardMarkedText()
             textView.unmarkText()
         }
-        isApplyingExternalText = true
+        compositionTask?.cancel()
+        compositionTask = nil
         textStorage.setAttributedString(NSAttributedString(string: text, attributes: baseAttributes))
         isApplyingExternalText = false
         textView.setSelectedRange(NSRange(location: 0, length: 0))
