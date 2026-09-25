@@ -6,6 +6,14 @@ import SwiftUI
 struct SpeakerHighlight: Equatable {
     let name: String
     let color: NSColor
+    /// What selected text in these lines is drawn on.
+    let selectedColor: NSColor
+
+    init(name: String, color: NSColor, selectedColor: NSColor? = nil) {
+        self.name = name
+        self.color = color
+        self.selectedColor = selectedColor ?? SpeakerHighlightPalette.selectedColor(for: color)
+    }
 }
 
 /// The ready transcript's editor: a plain-text AppKit text view, so it can
@@ -106,7 +114,7 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         // lines without editing the text or its undo history, and follow the
         // characters they cover as text is typed around them.
         textStorage = NSTextStorage()
-        let layoutManager = NSLayoutManager()
+        let layoutManager = TranscriptLayoutManager()
         layoutManager.allowsNonContiguousLayout = true
         textStorage.addLayoutManager(layoutManager)
         let textContainer = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
@@ -435,6 +443,7 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         highlightTask?.cancel()
         highlightTask = nil
         guard let layoutManager = textView.layoutManager else { return }
+        (layoutManager as? TranscriptLayoutManager)?.selectedFills = highlights.map { ($0.color, $0.selectedColor) }
         let fullRange = NSRange(location: 0, length: textStorage.length)
         layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
         guard !highlights.isEmpty, fullRange.length > 0 else { return }
@@ -533,6 +542,80 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         guard textView.validateUserInterfaceItem(item) else { return false }
         textView.performTextFinderAction(item)
         return true
+    }
+}
+
+/// Draws selected text in a highlighted line on the highlight's selected
+/// shade rather than the system's selection colour, which can match the
+/// highlight so closely that the selection disappears (see
+/// `SpeakerHighlightPalette`). Selected text elsewhere is drawn as usual.
+final class TranscriptLayoutManager: NSLayoutManager {
+    /// Each highlight colour in use and its selected shade.
+    var selectedFills: [(highlight: NSColor, selected: NSColor)] = []
+    /// What `drawBackground` is drawing, so a fill looks only at the text on
+    /// screen however large the selection.
+    private var drawing: (origin: NSPoint, characters: NSRange)?
+
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        drawing = (origin, characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil))
+        defer { drawing = nil }
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+    }
+
+    /// TextKit fills the selection over highlighted text in place of the
+    /// highlight. After it does, this fills the part of the selection that
+    /// lies in highlighted text again, in each highlight's selected shade.
+    override func fillBackgroundRectArray(
+        _ rectArray: UnsafePointer<NSRect>,
+        count rectCount: Int,
+        forCharacterRange charRange: NSRange,
+        color: NSColor
+    ) {
+        super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
+        guard !selectedFills.isEmpty, rectCount > 0, charRange.length > 0,
+              // A highlight's own fill.
+              !selectedFills.contains(where: { $0.highlight === color }),
+              let textView = firstTextView,
+              let drawing,
+              let filled = charRange.intersection(drawing.characters) else { return }
+        let bounds = UnsafeBufferPointer(start: rectArray, count: rectCount)
+        // TextKit set the fill colour for this call and may not set it again
+        // before the next.
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        for value in textView.selectedRanges {
+            guard let selected = value.rangeValue.intersection(filled), selected.length > 0 else { continue }
+            var index = selected.location
+            while index < NSMaxRange(selected) {
+                var run = NSRange()
+                let highlight = temporaryAttribute(
+                    .backgroundColor,
+                    atCharacterIndex: index,
+                    longestEffectiveRange: &run,
+                    in: selected
+                ) as? NSColor
+                index = max(NSMaxRange(run), index + 1)
+                guard let highlight,
+                      let fill = selectedFills.first(where: { $0.highlight === highlight })?.selected
+                else { continue }
+                let glyphs = glyphRange(forCharacterRange: run, actualCharacterRange: nil)
+                guard glyphs.length > 0,
+                      let container = textContainer(forGlyphAt: glyphs.location, effectiveRange: nil)
+                else { continue }
+                fill.setFill()
+                enumerateEnclosingRects(
+                    forGlyphRange: glyphs,
+                    withinSelectedGlyphRange: glyphs,
+                    in: container
+                ) { rect, _ in
+                    let placed = rect.offsetBy(dx: drawing.origin.x, dy: drawing.origin.y)
+                    for bound in bounds {
+                        let clipped = placed.intersection(bound)
+                        if !clipped.isEmpty { clipped.fill(using: .sourceOver) }
+                    }
+                }
+            }
+        }
     }
 }
 

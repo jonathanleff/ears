@@ -112,14 +112,21 @@ private final class SnapshotScene {
     /// The rendered colour behind the first space of `line`, where no glyph
     /// ink can cover the background.
     func backgroundColor(ofLine line: String, in rep: NSBitmapImageRep) throws -> NSColor {
+        let text = try #require(editor).textView.string as NSString
+        let lineRange = text.range(of: line)
+        try #require(lineRange.location != NSNotFound)
+        return try backgroundColor(ofSpaceAt: text.range(of: " ", range: lineRange).location, in: rep)
+    }
+
+    /// The rendered colour behind the space at `index`.
+    func backgroundColor(ofSpaceAt index: Int, in rep: NSBitmapImageRep) throws -> NSColor {
         let editor = try #require(editor)
         let textView = editor.textView
         let layoutManager = try #require(textView.layoutManager)
         let textContainer = try #require(textView.textContainer)
         let text = textView.string as NSString
-        let lineRange = text.range(of: line)
-        try #require(lineRange.location != NSNotFound)
-        let space = text.range(of: " ", range: lineRange)
+        try #require(index != NSNotFound && text.character(at: index) == 0x20)
+        let space = NSRange(location: index, length: 1)
         let glyphs = layoutManager.glyphRange(forCharacterRange: space, actualCharacterRange: nil)
         var rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
         rect = rect.offsetBy(dx: textView.textContainerOrigin.x, dy: textView.textContainerOrigin.y)
@@ -186,6 +193,68 @@ private func distance(_ lhs: NSColor, _ rhs: NSColor) -> CGFloat {
         #expect(nearest(casey, among: candidates) == "palette 1", "\(appearance.rawValue) Casey: \(casey)")
         #expect(nearest(samantha, among: candidates) == "page", "\(appearance.rawValue) Samantha: \(samantha)")
     }
+}
+
+@MainActor
+@Test func selectionInAHighlightedLineStaysVisibleInBothAppearances() throws {
+    for (appearance, name) in [
+        (NSAppearance.Name.aqua, "d-selection-across-highlighted-line-light.png"),
+        (NSAppearance.Name.darkAqua, "e-selection-across-highlighted-line-dark.png"),
+    ] {
+        let scene = SnapshotScene(appearance: appearance, highlighted: ["Robin", "Casey"])
+        defer { scene.window.close() }
+        let editor = try #require(scene.editor)
+        let text = editor.textView.string as NSString
+        // From the middle of a highlighted Casey line into the plain
+        // Samantha line below it.
+        let casey = text.range(of: "[00:05] Casey: Yes. The tomatoes need more sun")
+        let samantha = text.range(of: "[00:12] Samantha: I can move the planters")
+        let start = text.range(of: "tomatoes", range: casey).location
+        scene.window.makeFirstResponder(editor.textView)
+        editor.textView.setSelectedRange(NSRange(location: start, length: NSMaxRange(samantha) - start))
+        scene.settle()
+        let rep = try scene.render()
+        try scene.write(rep, named: name)
+
+        let unselected = try scene.backgroundColor(ofLine: "[00:05] Casey: Yes.", in: rep)
+        let otherLine = try scene.backgroundColor(ofLine: "[00:21] Casey: Agreed.", in: rep)
+        let selected = try scene.backgroundColor(ofSpaceAt: text.range(of: " need", range: casey).location, in: rep)
+        let selectedPlain = try scene.backgroundColor(ofSpaceAt: text.range(of: " can", range: samantha).location, in: rep)
+        let page = [(name: "page", color: resolved(.textBackgroundColor, in: appearance))]
+        let systemSelection = [NSColor.selectedTextBackgroundColor, .unemphasizedSelectedTextBackgroundColor].map { color in
+            (name: "system selection", color: resolved(color, in: appearance))
+        }
+        let palette = SpeakerHighlightPalette.colors.enumerated().map { index, color in
+            (name: "palette \(index)", color: resolved(color, in: appearance))
+        }
+        let selectedShades = SpeakerHighlightPalette.selectedColors.enumerated().map { index, color in
+            (name: "selected \(index)", color: resolved(color, in: appearance))
+        }
+        let label = appearance.rawValue
+
+        // The unselected rest of the line keeps the speaker's colour...
+        #expect(distance(unselected, otherLine) < 0.0001, "\(label): \(unselected) and \(otherLine)")
+        #expect(nearest(unselected, among: page + systemSelection + palette) == "palette 1", "\(label): \(unselected)")
+        // ...the selected part of it is drawn in that colour's selected shade,
+        // which reads apart from it...
+        #expect(nearest(selected, among: page + systemSelection + palette + selectedShades) == "selected 1", "\(label): \(selected)")
+        #expect(luminanceContrast(selected, unselected) >= 1.4, "\(label): \(selected) on \(unselected)")
+        // ...and the selection outside highlighted lines is the system's.
+        #expect(nearest(selectedPlain, among: page + systemSelection + palette + selectedShades) == "system selection", "\(label): \(selectedPlain)")
+    }
+}
+
+private func luminanceContrast(_ lhs: NSColor, _ rhs: NSColor) -> Double {
+    func luminance(_ color: NSColor) -> Double {
+        func linear(_ component: CGFloat) -> Double {
+            let value = Double(component)
+            return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(color.redComponent) + 0.7152 * linear(color.greenComponent)
+            + 0.0722 * linear(color.blueComponent)
+    }
+    let (a, b) = (luminance(lhs), luminance(rhs))
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
 }
 
 @MainActor

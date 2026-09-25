@@ -580,7 +580,7 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
 }
 
 @MainActor
-@Test func highlightsSurviveScrollingALongTranscript() {
+@Test func highlightsSurviveScrollingALongTranscript() throws {
     let lines = (0..<2_000).map { index in
         "[\(TranscriptFormatter.timestamp(TimeInterval(index * 3)))] \(sampleNames[index % 4]): synthetic line \(index)"
     }
@@ -594,6 +594,19 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     harness.editor.textView.scrollRangeToVisible(NSRange(location: 0, length: 0))
     #expect(harness.editor.highlightedRanges.count == 500)
     #expect(harness.editor.highlightedRanges.map(\.range) == harness.expectedRanges(for: "Sam"))
+
+    // A selection of the whole transcript, drawn in each highlighted line's
+    // selected shade, stays quick to draw.
+    harness.window.makeFirstResponder(harness.editor.textView)
+    harness.editor.textView.selectAll(nil)
+    let textView = harness.editor.textView
+    let visible = textView.visibleRect
+    let rep = try #require(textView.bitmapImageRepForCachingDisplay(in: visible))
+    let clock = ContinuousClock()
+    let elapsed = clock.measure {
+        for _ in 0..<20 { textView.cacheDisplay(in: visible, to: rep) }
+    }
+    #expect(elapsed < .seconds(2))
 }
 
 @MainActor
@@ -617,6 +630,44 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     }
     #expect(SpeakerHighlightPalette.color(at: 9) === SpeakerHighlightPalette.color(at: 1))
     #expect(SpeakerHighlightPalette.color(at: -1) === SpeakerHighlightPalette.colors.last)
+}
+
+@MainActor
+@Test func selectedShadesStandApartFromTheirTintsAndKeepTextReadable() throws {
+    let palette = SpeakerHighlightPalette.self
+    #expect(palette.selectedColors.count == palette.colors.count)
+    for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
+        let appearance = try #require(NSAppearance(named: appearanceName))
+        let isDark = appearanceName == .darkAqua
+        appearance.performAsCurrentDrawingAppearance {
+            let text = NSColor.textColor.usingColorSpace(.sRGB)!
+            let page = NSColor.textBackgroundColor.usingColorSpace(.sRGB)!
+            for (tint, shade) in zip(palette.colors, palette.selectedColors) {
+                let fill = tint.usingColorSpace(.sRGB)!
+                let selected = shade.usingColorSpace(.sRGB)!
+                let label = "\(appearanceName.rawValue): \(selected) for \(fill)"
+                // Selected text in a highlighted line shows where it is...
+                #expect(contrastRatio(selected, fill) >= 1.45, "\(label)")
+                #expect(contrastRatio(selected, page) >= 2, "\(label)")
+                // ...darker than the tint in the light appearance and lighter
+                // in the dark, as the system's selection is against the page...
+                #expect(isDark == (relativeLuminance(selected) > relativeLuminance(fill)), "\(label)")
+                // ...and stays readable.
+                #expect(contrastRatio(composite(text, over: selected), selected) >= (isDark ? 4.5 : 7), "\(label)")
+            }
+        }
+    }
+
+    // A highlight takes its colour's shade; a colour from elsewhere gets one
+    // of its own.
+    for index in palette.colors.indices {
+        #expect(palette.selectedColor(for: palette.colors[index]) === palette.selectedColors[index])
+        let highlight = SpeakerHighlight(name: "Robin", color: palette.color(at: index))
+        #expect(highlight.selectedColor === palette.selectedColors[index])
+    }
+    let foreign = NSColor(srgbRed: 0.8, green: 0.9, blue: 0.7, alpha: 1)
+    let foreignShade = try #require(palette.selectedColor(for: foreign).usingColorSpace(.sRGB))
+    #expect(contrastRatio(foreignShade, foreign) > 1.2)
 }
 
 private func composite(_ top: NSColor, over bottom: NSColor) -> NSColor {

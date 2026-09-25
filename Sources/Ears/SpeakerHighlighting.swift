@@ -4,27 +4,57 @@ import SwiftUI
 /// Background colours for highlighted speakers. Each is a pale tint in the
 /// light appearance and a deep one in the dark, chosen so the transcript's
 /// text colour keeps at least a 7:1 contrast ratio on top of it.
+///
+/// Each also has a selected shade, which selected text in a highlighted line
+/// is drawn on instead of the system's selection colour. That colour is a pale
+/// tint of the user's accent colour, and the light tints here sit so close to
+/// one accent's selection or another's (blue, pink, green, orange, red) that a
+/// selection inside a line of that colour could not be seen. The selected
+/// shade is darker in the light appearance and lighter in the dark, as the
+/// system's selection is against the page, differs from its tint by a
+/// contrast ratio of at least 1.45, and keeps text at 7:1 in the light
+/// appearance and 4.5:1 in the dark.
 enum SpeakerHighlightPalette {
-    static let colors: [NSColor] = [
-        (light: 0xFFE36E, dark: 0x6B5600), // yellow
-        (light: 0xB8D8FF, dark: 0x235090), // blue
-        (light: 0xBDEBB5, dark: 0x25602E), // green
-        (light: 0xFFC4E1, dark: 0x7A2A5C), // pink
-        (light: 0xFFD0A1, dark: 0x7A4411), // orange
-        (light: 0xD9C8FF, dark: 0x523C94), // purple
-        (light: 0xAEE8E1, dark: 0x14595A), // teal
-        (light: 0xFFBDBA, dark: 0x852A2A), // red
-    ].map { pair in
-        NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            return color(hex: isDark ? pair.dark : pair.light)
-        }
-    }
+    private static let tints: [(light: Int, dark: Int, selectedLight: Int, selectedDark: Int)] = [
+        (light: 0xFFE36E, dark: 0x6B5600, selectedLight: 0xC9A716, selectedDark: 0x8A7107), // yellow
+        (light: 0xB8D8FF, dark: 0x235090, selectedLight: 0x75ACF0, selectedDark: 0x366CB9), // blue
+        (light: 0xBDEBB5, dark: 0x25602E, selectedLight: 0x60BE50, selectedDark: 0x367D41), // green
+        (light: 0xFFC4E1, dark: 0x7A2A5C, selectedLight: 0xF286BB, selectedDark: 0xAF4487), // pink
+        (light: 0xFFD0A1, dark: 0x7A4411, selectedLight: 0xEA9743, selectedDark: 0x9E5C1E), // orange
+        (light: 0xD9C8FF, dark: 0x523C94, selectedLight: 0xB396F3, selectedDark: 0x745DB7), // purple
+        (light: 0xAEE8E1, dark: 0x14595A, selectedLight: 0x4DBBAD, selectedDark: 0x217779), // teal
+        (light: 0xFFBDBA, dark: 0x852A2A, selectedLight: 0xF1837E, selectedDark: 0xBB4444), // red
+    ]
+
+    static let colors: [NSColor] = tints.map { dynamicColor(light: $0.light, dark: $0.dark) }
+
+    /// The selected shade of each colour in `colors`, at the same index.
+    static let selectedColors: [NSColor] = tints.map { dynamicColor(light: $0.selectedLight, dark: $0.selectedDark) }
 
     /// The colour of the speaker at `index` in the session's speaker list,
     /// which keeps each speaker's colour for as long as the session is shown.
     static func color(at index: Int) -> NSColor {
         colors[((index % colors.count) + colors.count) % colors.count]
+    }
+
+    /// The selected shade of a palette colour. A colour from elsewhere gets a
+    /// shade a third of the way to the text colour.
+    static func selectedColor(for color: NSColor) -> NSColor {
+        if let index = colors.firstIndex(where: { $0 === color }) { return selectedColors[index] }
+        return NSColor(name: nil) { appearance in
+            var shade = color
+            appearance.performAsCurrentDrawingAppearance {
+                shade = color.usingColorSpace(.sRGB)?.blended(withFraction: 1.0 / 3, of: .textColor) ?? color
+            }
+            return shade
+        }
+    }
+
+    private static func dynamicColor(light: Int, dark: Int) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return color(hex: isDark ? dark : light)
+        }
     }
 
     private static func color(hex: Int) -> NSColor {
