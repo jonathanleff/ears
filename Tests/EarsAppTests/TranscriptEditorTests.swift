@@ -810,6 +810,126 @@ private func viewedPlace(in editor: TranscriptEditorCoordinator) throws -> (topL
     #expect(SpeakerHighlightPalette.color(at: -1) === SpeakerHighlightPalette.colors.last)
 }
 
+/// Neighbouring speakers' colours, and the first three speakers', stay apart
+/// with typical vision and when protanopia or deuteranopia is simulated.
+@MainActor
+@Test func speakerHighlightPaletteKeepsNeighbouringSpeakersApartForColourBlindness() throws {
+    let colors = SpeakerHighlightPalette.colors
+    for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
+        let appearance = try #require(NSAppearance(named: appearanceName))
+        var fills: [NSColor] = []
+        appearance.performAsCurrentDrawingAppearance {
+            fills = colors.map { $0.usingColorSpace(.sRGB)! }
+        }
+        for vision in ColourVision.allCases {
+            let labs = fills.map { vision.simulatedLab(of: $0) }
+            for index in labs.indices {
+                let next = (index + 1) % labs.count
+                let distance = ciede2000(labs[index], labs[next])
+                #expect(distance >= 15, "\(appearanceName.rawValue) \(vision): colours \(index) and \(next) differ by \(distance)")
+            }
+            for (first, second) in [(0, 1), (0, 2), (1, 2)] {
+                let distance = ciede2000(labs[first], labs[second])
+                #expect(distance >= 10, "\(appearanceName.rawValue) \(vision): colours \(first) and \(second) differ by \(distance)")
+            }
+        }
+    }
+}
+
+/// Dichromat simulation after Machado, Oliveira and Fernandes (2009), at full
+/// severity, applied to linear sRGB.
+private enum ColourVision: CaseIterable {
+    case typical, protanopia, deuteranopia
+
+    private var matrix: [[Double]] {
+        switch self {
+        case .typical:
+            [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        case .protanopia:
+            [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]]
+        case .deuteranopia:
+            [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]]
+        }
+    }
+
+    /// CIELAB (D65) of `color` as this vision sees it.
+    func simulatedLab(of color: NSColor) -> (l: Double, a: Double, b: Double) {
+        func linear(_ component: CGFloat) -> Double {
+            let value = Double(component)
+            return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        let rgb = [linear(color.redComponent), linear(color.greenComponent), linear(color.blueComponent)]
+        let seen = matrix.map { row in min(max(zip(row, rgb).map(*).reduce(0, +), 0), 1) }
+        let xyz = [
+            0.4124564 * seen[0] + 0.3575761 * seen[1] + 0.1804375 * seen[2],
+            0.2126729 * seen[0] + 0.7151522 * seen[1] + 0.0721750 * seen[2],
+            0.0193339 * seen[0] + 0.1191920 * seen[1] + 0.9503041 * seen[2],
+        ]
+        let white = [0.95047, 1.0, 1.08883]
+        let f = zip(xyz, white).map { value, reference -> Double in
+            let t = value / reference
+            return t > pow(6.0 / 29, 3) ? cbrt(t) : t / (3 * pow(6.0 / 29, 2)) + 4.0 / 29
+        }
+        return (116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2]))
+    }
+}
+
+/// The CIEDE2000 colour difference.
+private func ciede2000(_ lhs: (l: Double, a: Double, b: Double), _ rhs: (l: Double, a: Double, b: Double)) -> Double {
+    func degrees(_ radians: Double) -> Double { radians * 180 / .pi }
+    func radians(_ degrees: Double) -> Double { degrees * .pi / 180 }
+    let c1 = hypot(lhs.a, lhs.b)
+    let c2 = hypot(rhs.a, rhs.b)
+    let meanC = (c1 + c2) / 2
+    let g = 0.5 * (1 - sqrt(pow(meanC, 7) / (pow(meanC, 7) + pow(25, 7))))
+    let a1 = (1 + g) * lhs.a
+    let a2 = (1 + g) * rhs.a
+    let c1p = hypot(a1, lhs.b)
+    let c2p = hypot(a2, rhs.b)
+    func hue(_ b: Double, _ a: Double) -> Double {
+        guard a != 0 || b != 0 else { return 0 }
+        let h = degrees(atan2(b, a))
+        return h < 0 ? h + 360 : h
+    }
+    let h1 = hue(lhs.b, a1)
+    let h2 = hue(rhs.b, a2)
+    let deltaL = rhs.l - lhs.l
+    let deltaC = c2p - c1p
+    var deltaH = 0.0
+    if c1p * c2p != 0 {
+        deltaH = h2 - h1
+        if deltaH > 180 { deltaH -= 360 } else if deltaH < -180 { deltaH += 360 }
+    }
+    let deltaBigH = 2 * sqrt(c1p * c2p) * sin(radians(deltaH / 2))
+    let meanL = (lhs.l + rhs.l) / 2
+    let meanCp = (c1p + c2p) / 2
+    var meanH = h1 + h2
+    if c1p * c2p != 0 {
+        if abs(h1 - h2) <= 180 {
+            meanH = (h1 + h2) / 2
+        } else {
+            meanH = h1 + h2 < 360 ? (h1 + h2 + 360) / 2 : (h1 + h2 - 360) / 2
+        }
+    }
+    let t = 1 - 0.17 * cos(radians(meanH - 30)) + 0.24 * cos(radians(2 * meanH))
+        + 0.32 * cos(radians(3 * meanH + 6)) - 0.20 * cos(radians(4 * meanH - 63))
+    let deltaTheta = 30 * exp(-pow((meanH - 275) / 25, 2))
+    let rc = 2 * sqrt(pow(meanCp, 7) / (pow(meanCp, 7) + pow(25, 7)))
+    let sl = 1 + 0.015 * pow(meanL - 50, 2) / sqrt(20 + pow(meanL - 50, 2))
+    let sc = 1 + 0.045 * meanCp
+    let sh = 1 + 0.015 * meanCp * t
+    let rt = -sin(radians(2 * deltaTheta)) * rc
+    return sqrt(pow(deltaL / sl, 2) + pow(deltaC / sc, 2) + pow(deltaBigH / sh, 2)
+        + rt * (deltaC / sc) * (deltaBigH / sh))
+}
+
+@Test func ciede2000MatchesPublishedValues() {
+    // Pairs from Sharma, Wu and Dalal's CIEDE2000 test data.
+    #expect(abs(ciede2000((50, 2.6772, -79.7751), (50, 0, -82.7485)) - 2.0425) < 0.0001)
+    #expect(abs(ciede2000((50, 2.5, 0), (73, 25, -18)) - 27.1492) < 0.0001)
+    #expect(abs(ciede2000((60.2574, -34.0099, 36.2677), (60.4626, -34.1751, 39.4387)) - 1.2644) < 0.0001)
+}
+
 @MainActor
 @Test func selectedShadesStandApartFromTheirTintsAndKeepTextReadable() throws {
     let palette = SpeakerHighlightPalette.self

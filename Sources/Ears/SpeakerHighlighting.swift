@@ -5,6 +5,18 @@ import SwiftUI
 /// light appearance and a deep one in the dark, chosen so the transcript's
 /// text colour keeps at least a 7:1 contrast ratio on top of it.
 ///
+/// Speakers take the colours in this order, which is chosen for colour-vision
+/// deficiencies. Under protanopia or deuteranopia, which account for nearly
+/// all colour blindness, these tints fall into about three groups: warm
+/// (yellow, orange, green, red), blue (blue, purple) and grey (pink, teal).
+/// Each colour is followed by one from another group, so neighbouring
+/// speakers, including the last and the first, differ by a CIEDE2000 distance
+/// of at least 15 when either is simulated (Machado, Oliveira and Fernandes,
+/// 2009), as they do with typical vision, and the first three speakers all
+/// differ by at least 10. Past that, colour alone cannot tell every speaker
+/// apart; each highlighted line still names its speaker. Tritanopia, which is
+/// rare, is weakest between pink and orange.
+///
 /// Each also has a selected shade, which selected text in a highlighted line
 /// is drawn on instead of the system's selection colour. That colour is a pale
 /// tint of the user's accent colour, and the light tints here sit so close to
@@ -16,14 +28,14 @@ import SwiftUI
 /// appearance and 4.5:1 in the dark.
 enum SpeakerHighlightPalette {
     private static let tints: [(light: Int, dark: Int, selectedLight: Int, selectedDark: Int)] = [
+        (light: 0xAEE8E1, dark: 0x14595A, selectedLight: 0x4DBBAD, selectedDark: 0x217779), // teal
         (light: 0xFFE36E, dark: 0x6B5600, selectedLight: 0xC9A716, selectedDark: 0x8A7107), // yellow
         (light: 0xB8D8FF, dark: 0x235090, selectedLight: 0x75ACF0, selectedDark: 0x366CB9), // blue
+        (light: 0xFFBDBA, dark: 0x852A2A, selectedLight: 0xF1837E, selectedDark: 0xBB4444), // red
+        (light: 0xD9C8FF, dark: 0x523C94, selectedLight: 0xB396F3, selectedDark: 0x745DB7), // purple
         (light: 0xBDEBB5, dark: 0x25602E, selectedLight: 0x60BE50, selectedDark: 0x367D41), // green
         (light: 0xFFC4E1, dark: 0x7A2A5C, selectedLight: 0xF286BB, selectedDark: 0xAF4487), // pink
         (light: 0xFFD0A1, dark: 0x7A4411, selectedLight: 0xEA9743, selectedDark: 0x9E5C1E), // orange
-        (light: 0xD9C8FF, dark: 0x523C94, selectedLight: 0xB396F3, selectedDark: 0x745DB7), // purple
-        (light: 0xAEE8E1, dark: 0x14595A, selectedLight: 0x4DBBAD, selectedDark: 0x217779), // teal
-        (light: 0xFFBDBA, dark: 0x852A2A, selectedLight: 0xF1837E, selectedDark: 0xBB4444), // red
     ]
 
     static let colors: [NSColor] = tints.map { dynamicColor(light: $0.light, dark: $0.dark) }
@@ -31,8 +43,9 @@ enum SpeakerHighlightPalette {
     /// The selected shade of each colour in `colors`, at the same index.
     static let selectedColors: [NSColor] = tints.map { dynamicColor(light: $0.selectedLight, dark: $0.selectedDark) }
 
-    /// The colour of the speaker at `index` in the session's speaker list,
-    /// which keeps each speaker's colour for as long as the session is shown.
+    /// The colour of the speaker at `index` in the session's speaker list.
+    /// That list is sorted by speaker ID, not name, so a speaker keeps their
+    /// colour through renames and the Speaker labels switch.
     static func color(at index: Int) -> NSColor {
         colors[((index % colors.count) + colors.count) % colors.count]
     }
