@@ -1,0 +1,546 @@
+import AppKit
+import EarsCore
+import SwiftUI
+
+/// One speaker whose lines the transcript editor highlights.
+struct SpeakerHighlight: Equatable {
+    let name: String
+    let color: NSColor
+}
+
+/// The ready transcript's editor: a plain-text AppKit text view, so it can
+/// highlight speakers' lines and show the find bar, which SwiftUI's
+/// `TextEditor` cannot do on macOS 15.
+struct TranscriptTextEditor: NSViewRepresentable {
+    let text: String
+    /// The session the text belongs to. Loading another session's text starts
+    /// a fresh undo history; other changes to the text are undoable edits.
+    let documentID: UUID?
+    let isEditable: Bool
+    /// Every speaker name in the session, so a name that starts another is
+    /// not mistaken for it.
+    let speakerNames: [String]
+    let highlights: [SpeakerHighlight]
+    let findController: TranscriptFindController
+    let onEdit: (String) -> Void
+
+    func makeCoordinator() -> TranscriptEditorCoordinator {
+        TranscriptEditorCoordinator()
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        updateNSView(context.coordinator.scrollView, context: context)
+        return context.coordinator.scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onEdit = onEdit
+        findController.coordinator = coordinator
+        coordinator.update(
+            text: text,
+            documentID: documentID,
+            isEditable: isEditable,
+            speakerNames: speakerNames,
+            highlights: highlights
+        )
+    }
+
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: TranscriptEditorCoordinator) {
+        coordinator.tearDown()
+    }
+}
+
+/// Keeps an `NSTextView` and the model's transcript in step, and draws speaker
+/// highlights over it without touching the text.
+///
+/// Every committed edit goes to `onEdit`. Text arriving from the model replaces
+/// what is shown only when it differs from what the two last agreed on, so the
+/// editor's own edits coming back cannot loop, and never while an input method
+/// is composing: that text waits until the composition ends.
+@MainActor
+final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
+    /// How long typing may pause before highlights are recomputed from the text.
+    static let highlightRefreshDelay: Duration = .milliseconds(120)
+    static let font = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+
+    let scrollView: NSScrollView
+    let textView: TranscriptNSTextView
+    /// The editor's own undo history, so loading another session can clear it
+    /// without touching the rest of the window's.
+    let undoManager = TranscriptUndoManager()
+    var onEdit: (String) -> Void = { _ in }
+
+    private let textStorage: NSTextStorage
+    private let baseAttributes: [NSAttributedString.Key: Any]
+    private var hasDocument = false
+    private var documentID: UUID?
+    /// The text the model and the editor last agreed on.
+    private var syncedText = ""
+    /// Model text that arrived while an input method was composing.
+    private var pendingExternalText: String?
+    private var isApplyingExternalText = false
+    private var lastEdit: (location: Int, length: Int, isSingleLine: Bool)?
+    private var speakerNames: [String] = []
+    private var highlights: [SpeakerHighlight] = []
+    private var highlightTask: Task<Void, Never>?
+    private var compositionTask: Task<Void, Never>?
+
+    override init() {
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineBreakMode = .byWordWrapping
+        baseAttributes = [
+            .font: Self.font,
+            .foregroundColor: NSColor.textColor,
+            .paragraphStyle: paragraphStyle,
+        ]
+
+        // TextKit 1, for layout-manager temporary attributes: they colour
+        // lines without editing the text or its undo history, and follow the
+        // characters they cover as text is typed around them.
+        textStorage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        layoutManager.allowsNonContiguousLayout = true
+        textStorage.addLayoutManager(layoutManager)
+        let textContainer = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        textContainer.widthTracksTextView = true
+        layoutManager.addTextContainer(textContainer)
+        textView = TranscriptNSTextView(frame: .zero, textContainer: textContainer)
+        scrollView = NSScrollView()
+        super.init()
+
+        textView.minSize = .zero
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainerInset = .zero
+
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsImageEditing = false
+        textView.usesFontPanel = false
+        textView.usesRuler = false
+        textView.usesInspectorBar = false
+        textView.allowsUndo = true
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = true
+        textView.backgroundColor = .textBackgroundColor
+        textView.font = Self.font
+        textView.textColor = .textColor
+        textView.typingAttributes = baseAttributes
+        textView.defaultParagraphStyle = paragraphStyle
+        // Substitutions would silently change what was said. SwiftUI's
+        // TextEditor followed the system settings, which turn them on.
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.isAutomaticDataDetectionEnabled = false
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
+        textView.setAccessibilityLabel("Transcript")
+        textView.delegate = self
+        textView.onCompositionEnded = { [weak self] in self?.compositionEnded() }
+        undoManager.allowsUndo = { [weak textView] in textView?.isEditable == true }
+
+        scrollView.documentView = textView
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = false
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.findBarPosition = .aboveContent
+    }
+
+    func update(
+        text: String,
+        documentID: UUID?,
+        isEditable: Bool,
+        speakerNames: [String],
+        highlights: [SpeakerHighlight]
+    ) {
+        if textView.isEditable != isEditable { textView.isEditable = isEditable }
+        var needsHighlightRefresh = speakerNames != self.speakerNames || highlights != self.highlights
+        self.speakerNames = speakerNames
+        self.highlights = highlights
+
+        if !hasDocument || documentID != self.documentID {
+            load(text, documentID: documentID)
+            needsHighlightRefresh = true
+        } else if text == syncedText {
+            pendingExternalText = nil
+        } else if textView.hasMarkedText() {
+            pendingExternalText = text
+        } else {
+            applyExternalText(text)
+            needsHighlightRefresh = true
+        }
+        if needsHighlightRefresh { refreshHighlights() }
+    }
+
+    func tearDown() {
+        highlightTask?.cancel()
+        compositionTask?.cancel()
+        textView.onCompositionEnded = nil
+    }
+
+    // MARK: Text
+
+    private func load(_ text: String, documentID: UUID?) {
+        if textView.hasMarkedText() {
+            textView.inputContext?.discardMarkedText()
+            textView.unmarkText()
+        }
+        isApplyingExternalText = true
+        textStorage.setAttributedString(NSAttributedString(string: text, attributes: baseAttributes))
+        isApplyingExternalText = false
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.scroll(.zero)
+        undoManager.removeAllActions()
+        hasDocument = true
+        self.documentID = documentID
+        syncedText = text
+        pendingExternalText = nil
+        lastEdit = nil
+    }
+
+    /// Replaces only the part of the text that changed, as one undoable step,
+    /// so the user's earlier edits in this session stay undoable after it.
+    private func applyExternalText(_ newText: String) {
+        let current = textStorage.string as NSString
+        let change = Self.changedRanges(from: current, to: newText as NSString)
+        let replacement = (newText as NSString).substring(with: change.new)
+        let delta = change.new.length - change.old.length
+        let newLength = current.length + delta
+        let selection = textView.selectedRanges.map(\.rangeValue).map { range -> NSValue in
+            let adjusted: NSRange
+            if NSMaxRange(range) <= change.old.location {
+                adjusted = range
+            } else if range.location >= NSMaxRange(change.old) {
+                adjusted = NSRange(location: range.location + delta, length: range.length)
+            } else {
+                let location = min(range.location, newLength)
+                adjusted = NSRange(location: location, length: min(range.length, newLength - location))
+            }
+            return NSValue(range: adjusted)
+        }
+
+        let wasEditable = textView.isEditable
+        textView.breakUndoCoalescing()
+        textView.isEditable = true
+        isApplyingExternalText = true
+        let styled = NSAttributedString(string: replacement, attributes: baseAttributes)
+        if textView.shouldChangeText(in: change.old, replacementString: replacement) {
+            textStorage.replaceCharacters(in: change.old, with: styled)
+            textView.didChangeText()
+            undoManager.setActionName("Transcript Update")
+        } else {
+            textStorage.replaceCharacters(in: change.old, with: styled)
+            undoManager.removeAllActions()
+        }
+        isApplyingExternalText = false
+        textView.isEditable = wasEditable
+        textView.breakUndoCoalescing()
+        textView.selectedRanges = selection
+        syncedText = newText
+        pendingExternalText = nil
+        lastEdit = nil
+    }
+
+    /// The smallest range of `old` that differs from `new`, and what replaces
+    /// it, never splitting a composed character such as an emoji.
+    static func changedRanges(from old: NSString, to new: NSString) -> (old: NSRange, new: NSRange) {
+        let oldLength = old.length
+        let newLength = new.length
+        let shorter = min(oldLength, newLength)
+        var prefix = 0
+        while prefix < shorter, old.character(at: prefix) == new.character(at: prefix) {
+            prefix += 1
+        }
+        if prefix < oldLength { prefix = min(prefix, old.rangeOfComposedCharacterSequence(at: prefix).location) }
+        if prefix < newLength { prefix = min(prefix, new.rangeOfComposedCharacterSequence(at: prefix).location) }
+        var suffix = 0
+        while suffix < shorter - prefix,
+              old.character(at: oldLength - 1 - suffix) == new.character(at: newLength - 1 - suffix) {
+            suffix += 1
+        }
+        while suffix > 0 {
+            let oldEnd = oldLength - suffix
+            let newEnd = newLength - suffix
+            if old.rangeOfComposedCharacterSequence(at: oldEnd).location == oldEnd,
+               new.rangeOfComposedCharacterSequence(at: newEnd).location == newEnd {
+                break
+            }
+            suffix -= 1
+        }
+        return (
+            NSRange(location: prefix, length: oldLength - prefix - suffix),
+            NSRange(location: prefix, length: newLength - prefix - suffix)
+        )
+    }
+
+    private func commitEditorText() {
+        if let pending = pendingExternalText {
+            applyExternalText(pending)
+            refreshHighlights()
+            return
+        }
+        let text = textView.string
+        syncedText = text
+        onEdit(text)
+    }
+
+    /// An input method finished, whether or not the text changed as it did.
+    private func compositionEnded() {
+        compositionTask?.cancel()
+        compositionTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled, !self.textView.hasMarkedText() else { return }
+            if self.pendingExternalText != nil || self.textView.string != self.syncedText {
+                self.commitEditorText()
+                self.scheduleHighlightRefresh()
+            }
+        }
+    }
+
+    // MARK: NSTextViewDelegate
+
+    func undoManager(for view: NSTextView) -> UndoManager? {
+        undoManager
+    }
+
+    func textView(
+        _ textView: NSTextView,
+        shouldChangeTextIn affectedCharRange: NSRange,
+        replacementString: String?
+    ) -> Bool {
+        if !isApplyingExternalText, let replacementString {
+            lastEdit = (
+                affectedCharRange.location,
+                (replacementString as NSString).length,
+                replacementString.rangeOfCharacter(from: .newlines) == nil
+            )
+        }
+        return true
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard !isApplyingExternalText else { return }
+        // Composing text keeps the input method's own marking; highlights
+        // catch up once it is committed.
+        guard !textView.hasMarkedText() else {
+            lastEdit = nil
+            return
+        }
+        extendHighlightOverLastEdit()
+        scheduleHighlightRefresh()
+        if pendingExternalText != nil {
+            // Let the text view finish this edit before replacing its text.
+            compositionEnded()
+        } else {
+            commitEditorText()
+        }
+    }
+
+    // MARK: Highlights
+
+    /// Recomputes highlights from the text now. Typing calls it after a pause.
+    func refreshHighlights() {
+        highlightTask?.cancel()
+        highlightTask = nil
+        guard let layoutManager = textView.layoutManager else { return }
+        let fullRange = NSRange(location: 0, length: textStorage.length)
+        layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
+        guard !highlights.isEmpty, fullRange.length > 0 else { return }
+        let ranges = TranscriptFormatter.speakerLineRanges(
+            in: textStorage.string,
+            speakerNames: speakerNames + highlights.map(\.name)
+        )
+        for highlight in highlights {
+            for range in ranges[highlight.name] ?? [] {
+                layoutManager.addTemporaryAttribute(.backgroundColor, value: highlight.color, forCharacterRange: range)
+            }
+        }
+    }
+
+    private func scheduleHighlightRefresh() {
+        highlightTask?.cancel()
+        highlightTask = nil
+        guard !highlights.isEmpty else { return }
+        highlightTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.highlightRefreshDelay)
+            guard !Task.isCancelled, let self, !self.textView.hasMarkedText() else { return }
+            self.refreshHighlights()
+        }
+    }
+
+    /// Text typed inside a highlighted line takes the line's colour at once,
+    /// rather than after the pause that recomputes highlights.
+    private func extendHighlightOverLastEdit() {
+        defer { lastEdit = nil }
+        guard let edit = lastEdit, edit.isSingleLine, edit.length > 0, edit.location > 0,
+              NSMaxRange(NSRange(location: edit.location, length: edit.length)) <= textStorage.length,
+              let layoutManager = textView.layoutManager,
+              let color = layoutManager.temporaryAttribute(
+                  .backgroundColor,
+                  atCharacterIndex: edit.location - 1,
+                  effectiveRange: nil
+              ) else { return }
+        layoutManager.addTemporaryAttribute(
+            .backgroundColor,
+            value: color,
+            forCharacterRange: NSRange(location: edit.location, length: edit.length)
+        )
+    }
+
+    /// The highlighted ranges and their colours, in document order.
+    var highlightedRanges: [(range: NSRange, color: NSColor)] {
+        guard let layoutManager = textView.layoutManager else { return [] }
+        let fullRange = NSRange(location: 0, length: textStorage.length)
+        var result: [(range: NSRange, color: NSColor)] = []
+        var index = 0
+        while index < fullRange.length {
+            var effectiveRange = NSRange()
+            let value = layoutManager.temporaryAttribute(
+                .backgroundColor,
+                atCharacterIndex: index,
+                longestEffectiveRange: &effectiveRange,
+                in: fullRange
+            )
+            if let color = value as? NSColor { result.append((effectiveRange, color)) }
+            index = max(NSMaxRange(effectiveRange), index + 1)
+        }
+        return result
+    }
+
+    /// Whether any highlight colour has leaked into the text itself, where it
+    /// would be saved, copied, and undone with the words.
+    var textStorageHasBackgroundColor: Bool {
+        var found = false
+        textStorage.enumerateAttribute(
+            .backgroundColor,
+            in: NSRange(location: 0, length: textStorage.length)
+        ) { value, _, stop in
+            if value != nil {
+                found = true
+                stop.pointee = true
+            }
+        }
+        return found
+    }
+
+    // MARK: Find
+
+    /// Runs a find-bar action, first moving focus to the transcript unless it
+    /// is already there or in the find bar.
+    @discardableResult
+    func performFindAction(_ action: NSTextFinder.Action) -> Bool {
+        guard let window = textView.window, window.attachedSheet == nil else { return false }
+        if action == .setSearchString, textView.selectedRange().length == 0 { return false }
+        let focusedView = window.firstResponder as? NSView
+        if focusedView !== textView, focusedView?.isDescendant(of: scrollView) != true {
+            guard window.makeFirstResponder(textView) else { return false }
+        }
+        let item = NSMenuItem()
+        item.action = #selector(NSResponder.performTextFinderAction(_:))
+        item.tag = action.rawValue
+        guard textView.validateUserInterfaceItem(item) else { return false }
+        textView.performTextFinderAction(item)
+        return true
+    }
+}
+
+/// Undo that waits while the transcript is locked, as during a speaker
+/// rename, so it cannot step through text the model is about to replace.
+final class TranscriptUndoManager: UndoManager {
+    var allowsUndo: () -> Bool = { true }
+
+    override var canUndo: Bool { allowsUndo() && super.canUndo }
+    override var canRedo: Bool { allowsUndo() && super.canRedo }
+
+    override func undo() {
+        guard allowsUndo() else { return }
+        super.undo()
+    }
+
+    override func redo() {
+        guard allowsUndo() else { return }
+        super.redo()
+    }
+}
+
+/// The transcript's text view. Escape closes an open find bar, and the end of
+/// an input method's composition is reported so it can be saved.
+final class TranscriptNSTextView: NSTextView {
+    var onCompositionEnded: (() -> Void)?
+
+    override func cancelOperation(_ sender: Any?) {
+        if let scrollView = enclosingScrollView, scrollView.isFindBarVisible {
+            let item = NSMenuItem()
+            item.tag = NSTextFinder.Action.hideFindInterface.rawValue
+            performTextFinderAction(item)
+        } else {
+            super.cancelOperation(sender)
+        }
+    }
+
+    override func unmarkText() {
+        let wasComposing = hasMarkedText()
+        super.unmarkText()
+        if wasComposing { onCompositionEnded?() }
+    }
+}
+
+/// Routes the Find menu to the transcript editor on screen, if any.
+@MainActor
+final class TranscriptFindController {
+    weak var coordinator: TranscriptEditorCoordinator?
+
+    func perform(_ action: NSTextFinder.Action) {
+        guard coordinator?.performFindAction(action) == true else {
+            NSSound.beep()
+            return
+        }
+    }
+}
+
+private struct TranscriptFindControllerKey: FocusedValueKey {
+    typealias Value = TranscriptFindController
+}
+
+extension FocusedValues {
+    /// Set by the transcript window while a ready transcript is shown.
+    var transcriptFindController: TranscriptFindController? {
+        get { self[TranscriptFindControllerKey.self] }
+        set { self[TranscriptFindControllerKey.self] = newValue }
+    }
+}
+
+/// Edit ▸ Find, for the transcript. It works wherever focus is in the
+/// transcript window, and is disabled when no ready transcript is shown.
+struct TranscriptFindCommands: Commands {
+    @FocusedValue(\.transcriptFindController) private var findController
+
+    var body: some Commands {
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            Menu("Find") {
+                Button("Find in Transcript…") { findController?.perform(.showFindInterface) }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .disabled(findController == nil)
+                Button("Find Next") { findController?.perform(.nextMatch) }
+                    .keyboardShortcut("g", modifiers: .command)
+                    .disabled(findController == nil)
+                Button("Find Previous") { findController?.perform(.previousMatch) }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                    .disabled(findController == nil)
+                Button("Use Selection for Find") { findController?.perform(.setSearchString) }
+                    .keyboardShortcut("e", modifiers: .command)
+                    .disabled(findController == nil)
+            }
+        }
+    }
+}

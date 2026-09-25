@@ -30,6 +30,7 @@ struct EarsApp: App {
                 }
         }
         .defaultSize(width: 860, height: 680)
+        .commands { TranscriptFindCommands() }
 
         Settings {
             SettingsView(model: model)
@@ -138,6 +139,8 @@ private struct MainWindow: View {
     @State private var isContextEditorPresented = false
     @State private var viewedCallContext: ViewedCallContextRequest?
     @State private var isCoachingInspectorPresented = false
+    @State private var speakerHighlights = SpeakerHighlightSelection()
+    @State private var findController = TranscriptFindController()
 
     var body: some View {
         NavigationSplitView {
@@ -364,6 +367,25 @@ private struct MainWindow: View {
             CoachingInspector(model: model)
                 .inspectorColumnWidth(min: 300, ideal: 360, max: 440)
         }
+        .focusedSceneValue(\.transcriptFindController, canFindInTranscript ? findController : nil)
+        .onChange(of: model.currentSession?.id) { _, _ in
+            speakerHighlights.clear()
+        }
+        .onChange(of: model.currentSession?.diarizationEnabled) { _, isEnabled in
+            if isEnabled != true { speakerHighlights.clear() }
+        }
+    }
+
+    /// Edit ▸ Find reaches the transcript editor only while it is on screen and
+    /// no sheet or alert covers the window.
+    private var canFindInTranscript: Bool {
+        model.state == .ready
+            && deletionRequest == nil
+            && renameRequest == nil
+            && speakerRenameRequest == nil
+            && insertionRequest == nil
+            && !isContextEditorPresented
+            && viewedCallContext == nil
     }
 
     @ViewBuilder
@@ -593,26 +615,16 @@ private struct MainWindow: View {
                                 }
                                 Divider().frame(height: 20)
                                 Text("Speakers").font(.caption).foregroundStyle(.secondary)
-                                ForEach(speakerIDs, id: \.self) { speakerID in
-                                    Button {
-                                        speakerRenameRequest = SpeakerRenameRequest(
-                                            speakerID: speakerID,
-                                            currentName: model.currentSession?.speakerNames[speakerID]
-                                                ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
-                                            otherNames: Set(model.currentSession?.speakerNames.compactMap { key, value in
-                                                key == speakerID ? nil : value
-                                            } ?? [])
-                                        )
-                                    } label: {
-                                        Label(
-                                            model.currentSession?.speakerNames[speakerID]
-                                                ?? TranscriptFormatter.defaultSpeakerName(for: speakerID),
-                                            systemImage: "person.wave.2"
-                                        )
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .disabled(!model.canRenameSpeakers)
-                                    .help("Rename this speaker throughout the session")
+                                ForEach(Array(speakerIDs.enumerated()), id: \.element) { index, speakerID in
+                                    SpeakerHighlightChip(
+                                        name: speakerName(speakerID),
+                                        color: SpeakerHighlightPalette.color(at: index),
+                                        isHighlighted: highlightedSpeakerIDs.contains(speakerID),
+                                        canHighlight: model.currentSession?.diarizationEnabled == true,
+                                        canRename: model.canRenameSpeakers,
+                                        onToggleHighlight: { toggleHighlight(speakerID) },
+                                        onRename: { requestSpeakerRename(speakerID) }
+                                    )
                                 }
                             }
                             if let appliedContext = model.currentSession?.appliedCallContext {
@@ -631,10 +643,16 @@ private struct MainWindow: View {
                     }
                     Divider()
                 }
-                TextEditor(text: Binding(get: { model.editedTranscript }, set: { model.setTranscriptFromEditor($0) }))
-                    .font(.body.monospaced())
-                    .padding(8)
-                    .disabled(!model.canEditTranscript)
+                TranscriptTextEditor(
+                    text: model.editedTranscript,
+                    documentID: model.currentSession?.id,
+                    isEditable: model.canEditTranscript,
+                    speakerNames: speakerIDs.map(speakerName),
+                    highlights: speakerHighlightsForEditor,
+                    findController: findController,
+                    onEdit: { model.setTranscriptFromEditor($0) }
+                )
+                .padding(8)
             }
         } else if model.visibleSegments.isEmpty {
             ContentUnavailableView(
@@ -680,6 +698,42 @@ private struct MainWindow: View {
                     if let id = model.visibleSegments.last?.id { proxy.scrollTo(id, anchor: .bottom) }
                 }
             }
+        }
+    }
+
+    private func speakerName(_ speakerID: String) -> String {
+        model.currentSession?.speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
+    }
+
+    private func requestSpeakerRename(_ speakerID: String) {
+        speakerRenameRequest = SpeakerRenameRequest(
+            speakerID: speakerID,
+            currentName: speakerName(speakerID),
+            otherNames: Set(model.currentSession?.speakerNames.compactMap { key, value in
+                key == speakerID ? nil : value
+            } ?? [])
+        )
+    }
+
+    private var highlightedSpeakerIDs: Set<String> {
+        speakerHighlights.highlightedSpeakerIDs(
+            sessionID: model.currentSession?.id,
+            labelsShown: model.currentSession?.diarizationEnabled == true
+        )
+    }
+
+    private func toggleHighlight(_ speakerID: String) {
+        guard let session = model.currentSession, session.diarizationEnabled else { return }
+        speakerHighlights.toggle(speakerID, sessionID: session.id)
+    }
+
+    /// Highlights follow each speaker's current name, so a rename keeps them.
+    private var speakerHighlightsForEditor: [SpeakerHighlight] {
+        let highlighted = highlightedSpeakerIDs
+        guard !highlighted.isEmpty else { return [] }
+        return speakerIDs.enumerated().compactMap { index, speakerID in
+            guard highlighted.contains(speakerID) else { return nil }
+            return SpeakerHighlight(name: speakerName(speakerID), color: SpeakerHighlightPalette.color(at: index))
         }
     }
 
