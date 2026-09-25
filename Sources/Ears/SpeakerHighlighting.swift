@@ -113,7 +113,11 @@ struct SpeakerHighlightSelection: Equatable {
 }
 
 /// A speaker in the transcript's top bar: a click highlights their lines, and
-/// the pencil or the context menu renames them.
+/// the pencil button beside it or the context menu renames them.
+///
+/// A highlighted chip is filled with the speaker's colour and shows a
+/// checkmark where the colour dot was, so the state does not rest on colour
+/// alone.
 struct SpeakerHighlightChip: View {
     let name: String
     let color: NSColor
@@ -124,15 +128,25 @@ struct SpeakerHighlightChip: View {
     let onRename: () -> Void
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 3) {
             Button(action: onToggleHighlight) {
                 HStack(spacing: 5) {
-                    Circle()
-                        .fill(Color(nsColor: color))
-                        .overlay(Circle().strokeBorder(Color.secondary.opacity(0.6), lineWidth: 0.5))
-                        .frame(width: 9, height: 9)
-                        .accessibilityHidden(true)
-                    Label(name, systemImage: isHighlighted ? "highlighter" : "person.wave.2")
+                    // The speaker's colour at rest; once highlighted, the
+                    // fill shows the colour and a checkmark takes its place.
+                    ZStack {
+                        if isHighlighted {
+                            Image(systemName: "checkmark")
+                                .font(.caption.weight(.bold))
+                        } else {
+                            Circle()
+                                .fill(Color(nsColor: color))
+                                .overlay(Circle().strokeBorder(Color.secondary.opacity(0.6), lineWidth: 0.5))
+                                .frame(width: 9, height: 9)
+                        }
+                    }
+                    .frame(width: 12)
+                    .accessibilityHidden(true)
+                    Label(name, systemImage: "person.wave.2")
                 }
             }
             .buttonStyle(SpeakerChipButtonStyle(color: color, isHighlighted: isHighlighted))
@@ -146,10 +160,10 @@ struct SpeakerHighlightChip: View {
             Button(action: onRename) {
                 Image(systemName: "pencil")
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(SpeakerRenameButtonStyle())
             .disabled(!canRename)
             .help("Rename this speaker throughout the session")
-            .accessibilityLabel("Rename \(name)…")
+            .accessibilityLabel("Rename \(name)")
         }
         .contextMenu {
             Button("Rename…", action: onRename)
@@ -193,5 +207,36 @@ private struct SpeakerChipBody: View {
             ))
             .contentShape(shape)
             .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
+    }
+}
+
+/// The rename button beside a speaker chip: a pencil in the secondary text
+/// colour on a small bezel of the chip's height and shape, so it reads as a
+/// button of its own rather than a mark between chips.
+private struct SpeakerRenameButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        SpeakerRenameButtonBody(configuration: configuration)
+    }
+}
+
+private struct SpeakerRenameButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        configuration.label
+            .imageScale(.large)
+            .fontWeight(.medium)
+            .foregroundStyle(.secondary)
+            .frame(width: 16, height: 16)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .background(shape.fill(Color.secondary.opacity(isHovered && isEnabled ? 0.2 : 0.08)))
+            .overlay(shape.strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.5))
+            .contentShape(shape)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
+            .onHover { isHovered = $0 }
     }
 }
