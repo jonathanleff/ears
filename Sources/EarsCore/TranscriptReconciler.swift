@@ -22,7 +22,7 @@ public struct TranscriptReconciler: Sendable {
     /// decode placed a word with the same normalized spelling this close to it,
     /// or overlapping it. Whisper stretches a word's start back across the pause
     /// before it, so a live copy of the first word of the next authoritative
-    /// segment ends on that word while its midpoint sits in the pause ("so So").
+    /// segment ends on that word while its midpoint sits in the pause ("then Then").
     /// Where the whole-file pass lost a window, overlapping live decode windows
     /// re-emit the same words. Words of one live segment are never compared with
     /// each other, so a stutter inside one decode survives.

@@ -38,10 +38,10 @@ private func joined(_ segments: [TranscriptSegment]) -> String {
 /// whole-file segment, which starts with the same word. Its midpoint lands in
 /// the hole between the padded spans, so coverage alone kept it.
 @Test(arguments: [
-    // The live copy ends on the whole-file word ("so So").
-    (("ready,", 12.10, 12.60), ("so", 12.95, 14.40), ("So", 14.10, 14.30), ("let's", 14.30, 14.60)),
+    // The live copy ends on the whole-file word ("then Then").
+    (("ready,", 12.10, 12.60), ("then", 12.95, 14.40), ("Then", 14.10, 14.30), ("let's", 14.30, 14.60)),
     // The live copy ends just before the whole-file word.
-    (("right.", 30.00, 30.40), ("yeah,", 30.80, 31.30), ("Yeah,", 31.50, 31.80), ("that", 31.80, 32.00)),
+    (("right.", 30.00, 30.40), ("okay,", 30.80, 31.30), ("Okay,", 31.50, 31.80), ("noted.", 31.80, 32.00)),
     // A longer word, stretched well past the spoken-span window.
     (("the", 50.00, 50.20), ("results", 50.45, 52.10), ("results", 51.70, 52.20), ("look", 52.20, 52.50)),
 ] as [(TimedWord, TimedWord, TimedWord, TimedWord)])
