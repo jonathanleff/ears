@@ -279,7 +279,20 @@ actor LocalTranscriptionService {
                 decodeOptions: Self.recoveryDecodingOptions()
             )
             let processingLatency = ProcessInfo.processInfo.systemUptime - startedAt
-            for segment in results.flatMap(\.segments) {
+            let timeTokenBegin = engine.tokenizer?.specialTokens.timeTokenBegin
+            let decodedSegments = results.flatMap { result in
+                result.segments.map { (segment: $0, chunkEnd: Self.chunkEnd(of: result)) }
+            }
+            for (decodedSegment, chunkEnd) in decodedSegments {
+                // Whisper fills a decode window's zero padding with stock phrases, and
+                // word alignment carries them into the next chunk's speech, where the
+                // activity gate below would accept them.
+                let filteredSegment = Self.seamFilteredSegment(
+                    decodedSegment,
+                    chunkEnd: chunkEnd,
+                    timeTokenBegin: timeTokenBegin
+                )
+                let segment = filteredSegment ?? decodedSegment
                 let text = TranscriptSanitizer.clean(segment.text)
                 guard !text.isEmpty else { continue }
                 let activeAudioDuration = Self.activeAudioDuration(
@@ -287,13 +300,15 @@ actor LocalTranscriptionService {
                     startOffset: Double(segment.start),
                     endOffset: Double(segment.end)
                 )
-                let classification = confidencePolicy.classify(
-                    noSpeechProbability: segment.noSpeechProb,
-                    averageLogProbability: segment.avgLogprob,
-                    secondsSinceLastActivity: timeline?.secondsOfSilence(before: Double(segment.start)) ?? 0,
-                    activeAudioDuration: activeAudioDuration,
-                    wordCount: Self.wordCount(text)
-                )
+                let classification = filteredSegment == nil
+                    ? SegmentClassification(decision: .rejected, rejectionReason: .outsideDecodeWindow)
+                    : confidencePolicy.classify(
+                        noSpeechProbability: segment.noSpeechProb,
+                        averageLogProbability: segment.avgLogprob,
+                        secondsSinceLastActivity: timeline?.secondsOfSilence(before: Double(segment.start)) ?? 0,
+                        activeAudioDuration: activeAudioDuration,
+                        wordCount: Self.wordCount(text)
+                    )
                 let diagnostics = SegmentDiagnostics(
                     source: source,
                     startOffset: Double(segment.start),
@@ -329,6 +344,69 @@ actor LocalTranscriptionService {
         }
         guard readableSourceCount > 0 else { throw LocalTranscriptionError.noRecoveryAudio }
         return recovered.sorted { $0.startOffset < $1.startOffset }
+    }
+
+    /// Applies `DecodeWindowSeamFilter` to one whole-file segment. Returns nil when
+    /// Whisper wrote the segment into its decode window's zero padding; otherwise the
+    /// segment with out-of-window words clamped or removed and its text, start, and end
+    /// rebuilt from the words it keeps.
+    ///
+    /// Word starts decide which words lie past the window's audio, because they are the
+    /// only per-word timing WhisperKit returns. They are not enough to drop a segment:
+    /// alignment can slide a real short reply past the end of a chunk too. The decoder's
+    /// own timestamp tokens confirm the padding case, since WhisperKit overwrites the
+    /// segment's `start` and `end` with the aligned word times.
+    nonisolated static func seamFilteredSegment(
+        _ segment: TranscriptionSegment,
+        chunkEnd: TimeInterval,
+        timeTokenBegin: Int?,
+        filter: DecodeWindowSeamFilter = DecodeWindowSeamFilter()
+    ) -> TranscriptionSegment? {
+        guard let timings = segment.words, !timings.isEmpty else { return segment }
+        let windowStart = Double(segment.seek) / Double(sampleRate)
+        let outcome = filter.filter(
+            words: transcriptWords(from: timings, offset: 0),
+            decodedAudioEnd: DecodeWindowSeamFilter.decodedAudioEnd(windowStart: windowStart, chunkEnd: chunkEnd),
+            decoderEnd: timeTokenBegin.flatMap { decoderEnd(of: segment, timeTokenBegin: $0) }
+        )
+        switch outcome {
+        case .unchanged:
+            return segment
+        case .dropped:
+            return nil
+        case let .adjusted(words):
+            var adjusted = segment
+            adjusted.words = zip(timings, words).map { timing, word in
+                WordTiming(
+                    word: timing.word,
+                    tokens: timing.tokens,
+                    start: Float(word.startOffset),
+                    end: Float(word.endOffset),
+                    probability: timing.probability
+                )
+            }
+            if words.count < timings.count {
+                adjusted.text = timings.prefix(words.count).map(\.word).joined()
+            }
+            adjusted.start = Float(words[0].startOffset)
+            adjusted.end = Float(words[words.count - 1].endOffset)
+            return adjusted
+        }
+    }
+
+    /// The end of the voice-activity chunk a whole-file result was decoded from.
+    /// WhisperKit decodes each chunk as its own run of windows, and no window reaches
+    /// past its chunk.
+    nonisolated static func chunkEnd(of result: TranscriptionResult) -> TimeInterval {
+        Double(result.seekTime ?? 0) + result.timings.inputAudioSeconds
+    }
+
+    /// Where the decoder placed the end of a segment: its last timestamp token, which is
+    /// relative to the segment's decode window.
+    nonisolated static func decoderEnd(of segment: TranscriptionSegment, timeTokenBegin: Int) -> TimeInterval? {
+        guard let lastTimestamp = segment.tokens.filter({ $0 >= timeTokenBegin }).max() else { return nil }
+        return Double(segment.seek) / Double(sampleRate)
+            + Double(lastTimestamp - timeTokenBegin) * Double(WhisperKit.secondsPerTimeToken)
     }
 
     private func decode(source: AudioSource, forceFinal: Bool) async throws -> [TranscriptSegment] {
