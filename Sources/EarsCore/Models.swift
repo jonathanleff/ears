@@ -208,6 +208,12 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
     public var expectedSpeakerCount: Int?
     public let appliedCallContext: AppliedCallContext?
     public var coaching: CoachingRecord?
+    /// Seconds between the system track's first captured sample and the
+    /// microphone's, when the capture recorded both. The echo filter uses it to
+    /// tell speaker echo from the remote side playing your own voice back.
+    public var microphoneStartDelay: TimeInterval?
+    /// Speaker echo removed from the microphone transcript at finalization.
+    public var speakerEcho: SpeakerEchoRecord?
 
     public init(
         id: UUID = UUID(),
@@ -223,7 +229,9 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         captureTopology: CaptureTopology = .remoteCall,
         expectedSpeakerCount: Int? = nil,
         appliedCallContext: AppliedCallContext? = nil,
-        coaching: CoachingRecord? = nil
+        coaching: CoachingRecord? = nil,
+        microphoneStartDelay: TimeInterval? = nil,
+        speakerEcho: SpeakerEchoRecord? = nil
     ) {
         self.id = id
         self.title = title
@@ -239,6 +247,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         self.expectedSpeakerCount = expectedSpeakerCount
         self.appliedCallContext = appliedCallContext
         self.coaching = coaching
+        self.microphoneStartDelay = microphoneStartDelay
+        self.speakerEcho = speakerEcho
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -256,6 +266,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         case expectedSpeakerCount
         case appliedCallContext
         case coaching
+        case microphoneStartDelay
+        case speakerEcho
     }
 
     public init(from decoder: Decoder) throws {
@@ -276,6 +288,8 @@ public struct TranscriptSession: Identifiable, Codable, Hashable, Sendable {
         diarizationEngine = try container.decodeIfPresent(DiarizationEngine.self, forKey: .diarizationEngine)
         appliedCallContext = try container.decodeIfPresent(AppliedCallContext.self, forKey: .appliedCallContext)
         coaching = try container.decodeIfPresent(CoachingRecord.self, forKey: .coaching)
+        microphoneStartDelay = try container.decodeIfPresent(TimeInterval.self, forKey: .microphoneStartDelay)
+        speakerEcho = try container.decodeIfPresent(SpeakerEchoRecord.self, forKey: .speakerEcho)
     }
 }
 

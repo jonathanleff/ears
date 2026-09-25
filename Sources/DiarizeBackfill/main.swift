@@ -222,7 +222,10 @@ for identifier in identifiers {
     let report: DiarizationDiagnosticReport
     let aligned: [TranscriptSegment]
     if automatic {
-        let echo = RemoteEchoFilter.filter(session.segments)
+        // A session the app already finalized has its echoed words removed; the
+        // saved record still lets the echo cluster be recognized.
+        let echo = RemoteEchoFilter.filter(session.segments, microphoneStartDelay: session.microphoneStartDelay)
+            .including(session.speakerEcho)
         if let offset = echo.trackOffset {
             log(String(format: "    Speaker echo: removed %d microphone words in %d spans (track offset %.2fs).",
                        echo.removedWordCount, echo.echoIntervals.count, offset))
@@ -232,16 +235,17 @@ for identifier in identifiers {
         // Qualified: FluidAudio also exports an `AudioSource`, and this file
         // imports both modules.
         var tracks: [EarsCore.AudioSource: TrackDiarization] = [:]
-        var timings: [DiarizationTimingReport] = []
+        var timings: [String: DiarizationTimingReport] = [:]
+        let sources = SessionSpeakerAttribution.diarizedSources(for: .automatic, segments: echo.segments)
         for (source, url) in [(EarsCore.AudioSource.others, systemURL), (.me, microphoneURL)] {
-            guard echo.segments.contains(where: { $0.source == source }) else {
-                log("    \(url.lastPathComponent): no transcribed speech, skipped.")
+            guard sources.contains(source) else {
+                log("    \(url.lastPathComponent): too little transcribed speech, skipped.")
                 continue
             }
             log("    diarizing \(url.lastPathComponent)…")
             let result = try await diarize(url, speakerCount: nil)
             tracks[source] = TrackDiarization(ranges: result.ranges, isAuthoritative: true)
-            if let trackTimings = result.timings { timings.append(trackTimings) }
+            if let trackTimings = result.timings { timings[source == .me ? "microphone" : "systemAudio"] = trackTimings }
         }
         let attribution = SessionSpeakerAttribution.attribute(
             echo.segments,
@@ -257,10 +261,11 @@ for identifier in identifiers {
             isAuthoritative: true,
             warning: nil,
             ranges: attribution.ranges,
-            timings: timings.first
+            trackTimings: timings.isEmpty ? nil : timings
         )
         session.captureTopology = .automatic
         session.expectedSpeakerCount = nil
+        session.speakerEcho = echo.record
     } else {
         log("    \(session.segments.count) segments; diarizing \(microphoneURL.lastPathComponent)…")
         let result = try await diarize(microphoneURL, speakerCount: numSpeakers)

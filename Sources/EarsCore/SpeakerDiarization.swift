@@ -76,19 +76,25 @@ public struct DiarizationDiagnosticReport: Codable, Hashable, Sendable {
     public var warning: String?
     public var ranges: [DiarizationRange]
     public var speakers: [DiarizationSpeakerSummary]
+    /// A single-track session's timings.
     public var timings: DiarizationTimingReport?
+    /// An automatic session's timings, one entry per analysed track
+    /// (`microphone`, `systemAudio`), rather than a sum that describes neither.
+    public var trackTimings: [String: DiarizationTimingReport]?
 
     public init(
         isAuthoritative: Bool,
         warning: String?,
         ranges: [DiarizationRange],
-        timings: DiarizationTimingReport? = nil
+        timings: DiarizationTimingReport? = nil,
+        trackTimings: [String: DiarizationTimingReport]? = nil
     ) {
         self.isAuthoritative = isAuthoritative
         self.warning = warning
         self.ranges = ranges
         self.speakers = Self.summarize(ranges)
         self.timings = timings
+        self.trackTimings = trackTimings
     }
 
     private static func summarize(_ ranges: [DiarizationRange]) -> [DiarizationSpeakerSummary] {
@@ -220,6 +226,30 @@ public enum SessionSpeakerAttribution {
         /// Canonical ranges of every diarized track, echo speakers excluded.
         public var ranges: [DiarizationRange]
         public var echoSpeakerCount: Int
+    }
+
+    /// Transcribed speech an automatic session's track needs before it is
+    /// diarized. One stray segment (a notification sound, a Whisper
+    /// hallucination on a silent track) is not a conversation to separate.
+    public static let minimumDiarizedSpeechSeconds: TimeInterval = 3
+
+    /// The tracks to diarize, system audio first. Legacy topologies always
+    /// analyse their one track. An automatic session analyses a track only when
+    /// it carried enough transcribed speech (after echo removal), so a silent
+    /// system track in a room meeting, or a microphone that only heard the
+    /// speakers, costs nothing and warns about nothing.
+    public static func diarizedSources(
+        for topology: CaptureTopology,
+        segments: [TranscriptSegment]
+    ) -> [AudioSource] {
+        [AudioSource.others, .me].filter { source in
+            guard topology.diarizes(source) else { return false }
+            guard topology == .automatic else { return true }
+            let speech = segments
+                .filter { $0.source == source }
+                .reduce(0.0) { $0 + max(0, $1.endOffset - $1.startOffset) }
+            return speech >= minimumDiarizedSpeechSeconds
+        }
     }
 
     /// - Parameters:

@@ -895,8 +895,8 @@ private struct CoachingInspector: View {
                 .font(.caption)
                 .foregroundStyle(.orange)
         }
-        if model.isInPersonSession {
-            Label("Coaching is unavailable for in-person meetings.", systemImage: "person.3")
+        if let reason = model.coachingUnavailableReason {
+            Label(reason, systemImage: "person.3")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

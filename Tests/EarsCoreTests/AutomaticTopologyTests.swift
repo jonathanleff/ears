@@ -119,20 +119,22 @@ private let remoteSentence =
         captureTopology: .automatic
     )
 
+    // Several people shared the microphone, so an unassigned line is not "Me".
     #expect(TranscriptFormatter.format(session) == """
     [00:00] Dana: Remote
     [00:02] Priya: Colleague
     [00:04] Speaker 3?: Unsure
-    [00:06] Me: Unanalysed
+    [00:06] Speaker: Unanalysed
     """)
 
-    // Hiding labels falls back to the track labels on both tracks.
+    // Hiding labels falls back to the track labels on both tracks; the shared
+    // microphone stays anonymous instead of relabeling the room as "Me".
     let hidden = TranscriptFormatter.settingDiarizationEnabled(false, in: TranscriptFormatter.format(session), for: session)
     #expect(hidden == """
     [00:00] Others: Remote
-    [00:02] Me: Colleague
-    [00:04] Me: Unsure
-    [00:06] Me: Unanalysed
+    [00:02] Speaker: Colleague
+    [00:04] Speaker: Unsure
+    [00:06] Speaker: Unanalysed
     """)
     #expect(TranscriptFormatter.undiarizedLabel(for: .me, diarizedSources: [.me, .others]) == "Me")
     #expect(TranscriptFormatter.undiarizedLabel(for: .me, diarizedSources: [.me]) == "Speaker")
@@ -250,10 +252,12 @@ private let remoteSentence =
         DiarizationRange(speakerID: "local", startOffset: 16, endOffset: 22, qualityScore: 0.9),
     ]
 
-    let ids = RemoteEchoFilter.echoSpeakerIDs(in: ranges, echoIntervals: [10...15.5, 21.5...22])
+    let ids = RemoteEchoFilter.echoSpeakerIDs(in: ranges, echoIntervals: [10...16, 30...31, 21.5...22])
 
     #expect(ids == ["echo"])
     #expect(RemoteEchoFilter.echoSpeakerIDs(in: ranges, echoIntervals: []).isEmpty)
+    // Half echo is a local voice the diarizer merged with some echo, not a remote participant.
+    #expect(RemoteEchoFilter.echoSpeakerIDs(in: ranges, echoIntervals: [10...14]).isEmpty)
 }
 
 // MARK: - Session attribution

@@ -62,7 +62,10 @@ import Testing
     let unassigned = TranscriptSegment(source: .me, startOffset: 2, endOffset: 3, text: "Mine", isFinal: true)
     let moments = CoachingTranscriptMoment.make(from: [colleague, unassigned], speakerNames: ["room-2": "Priya"])
 
-    #expect(moments.map(\.evidence.speakerName) == ["Priya", "Me"])
+    // Someone else was on the microphone, so an unassigned line is not the user.
+    #expect(moments.map(\.evidence.speakerName) == ["Priya", "Speaker"])
+    // A headphones call's unassigned microphone lines are still the user.
+    #expect(CoachingTranscriptMoment.make(from: [unassigned], speakerNames: [:]).map(\.evidence.speakerName) == ["Me"])
 }
 
 // TS-6: Structured output may cite only transcript tokens present in the request.
