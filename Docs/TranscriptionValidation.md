@@ -77,6 +77,8 @@ swift test --filter sessionAudioEvaluation
 
 Add `EARS_EVAL_STREAM_LIVE=1` to first stream the retained audio through the live decoder in one-second chunks, exactly as capture would, before finalizing. That exercises the stitching rule above against real overlapping live and whole-file candidates, and the test then fails if any repeated word pair appears in the stitched output that the whole-file pass did not itself produce.
 
+To run a whole saved session through the app's recovery pipeline instead, echo removal and speaker analysis included, use `Scripts/retranscribe-session.sh <session-id> <output-dir>` (see [Re-transcribing a retained session](../README.md#re-transcribing-a-retained-session)). It needs both retained tracks, works on copies in a throwaway library, and writes the recovered session, its transcript and a `run.json` report to the output directory. A recovery runs only the whole-file pass, without the live decoder or the stitching above, so a change to either does not show there. Compared with the saved transcript, the result also lacks the live text the original finalization kept; `savedTextOutsideRecovery` in `run.json` lists the saved text the recovery has no counterpart for.
+
 Pass when silence and steady noise produce no finalized text, quiet speech remains understandable, both meters respond independently, no isolated phrase appears after trailing silence, and successful-session recovery audio is absent while debug retention is disabled.
 
 ## Endurance follow-up
