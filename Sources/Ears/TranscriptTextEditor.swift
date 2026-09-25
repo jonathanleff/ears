@@ -225,7 +225,9 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         textStorage.setAttributedString(NSAttributedString(string: text, attributes: baseAttributes))
         isApplyingExternalText = false
         textView.setSelectedRange(NSRange(location: 0, length: 0))
-        textView.scroll(.zero)
+        // The top of the content, which an open find bar moves above the
+        // text by its height.
+        textView.scroll(NSPoint(x: 0, y: -scrollView.contentView.contentInsets.top))
         undoManager.removeAllActions()
         hasDocument = true
         self.documentID = documentID
@@ -318,7 +320,10 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         let glyph = layoutManager.glyphIndexForCharacter(at: index)
         let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
         let top = line.minY + textView.textContainerOrigin.y + offset
-        textView.scroll(NSPoint(x: textView.visibleRect.minX, y: max(0, top)))
+        // No clamping at 0: with the find bar open the top scroll position
+        // is the bar's height above the text, and the clip view keeps the
+        // point within the scrollable range itself.
+        textView.scroll(NSPoint(x: textView.visibleRect.minX, y: top))
     }
 
     /// `theirs` with the change that turned `base` into `ours` applied to it

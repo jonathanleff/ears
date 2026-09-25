@@ -1101,6 +1101,58 @@ func preservingFindPasteboard(_ body: () throws -> Void) rethrows {
 }
 
 @MainActor
+@Test func aRelabelUnderTheOpenFindBarKeepsTheFirstLinesBelowIt() throws {
+    try preservingFindPasteboard {
+        // Longer than the view, so the clip view does not pull the top back
+        // on its own.
+        let names = ["Robin", "Casey", "Samantha", "Sam"]
+        let long = (0..<200).map { index in
+            "[\(TranscriptFormatter.timestamp(TimeInterval(index * 3)))] \(names[index % 4]): synthetic line \(index) about the garden"
+        }.joined(separator: "\n")
+        let harness = EditorHarness(text: long)
+        defer { harness.window.close() }
+        let clip = harness.editor.scrollView.contentView
+        #expect(harness.editor.performFindAction(.showFindInterface))
+        harness.editor.scrollView.layoutSubtreeIfNeeded()
+        harness.endEvent()
+        // Scrolled to the top, as the Home key does, the first line sits
+        // just below the bar.
+        harness.editor.textView.scrollToBeginningOfDocument(nil)
+
+        // The bar takes its height off the top of the content, and the top
+        // scroll position sits that far above the text's first line.
+        let barHeight = clip.contentInsets.top
+        #expect(barHeight > 0)
+        #expect(abs(clip.bounds.minY + barHeight) < 0.5, "\(clip.bounds) \(barHeight)")
+        #expect(harness.editor.textView.selectedRange().location == 0)
+
+        // A rename with the caret on the first line leaves it there...
+        let renamed = renamingLabel("Robin", to: "Robyn Q", in: long)
+        harness.update(text: renamed, speakerNames: ["Robyn Q", "Casey", "Samantha", "Sam"])
+        #expect(harness.text == renamed)
+        #expect(abs(clip.bounds.minY + barHeight) < 0.5, "renaming: \(clip.bounds) \(barHeight)")
+
+        // ...and so does the labels switch with the caret out of view, when
+        // the top line anchors instead.
+        let end = (renamed as NSString).length
+        harness.editor.textView.setSelectedRange(NSRange(location: end, length: 0))
+        var unlabelled = renamed
+        for name in ["Robyn Q", "Casey", "Samantha", "Sam"] {
+            unlabelled = renamingLabel(name, to: "Others", in: unlabelled)
+        }
+        harness.update(text: unlabelled, speakerNames: [])
+        #expect(harness.text == unlabelled)
+        #expect(abs(clip.bounds.minY + barHeight) < 0.5, "hiding labels: \(clip.bounds) \(barHeight)")
+
+        // Another session opens at its top, below the bar too.
+        harness.update(text: long, documentID: UUID(), speakerNames: names)
+        #expect(harness.editor.scrollView.isFindBarVisible)
+        #expect(abs(clip.bounds.minY + barHeight) < 0.5, "loading: \(clip.bounds) \(barHeight)")
+        #expect(harness.log.texts.isEmpty)
+    }
+}
+
+@MainActor
 @Test func highlightsLeaveComposingTextToTheInputMethod() async throws {
     let harness = EditorHarness()
     let color = SpeakerHighlightPalette.color(at: 0)
