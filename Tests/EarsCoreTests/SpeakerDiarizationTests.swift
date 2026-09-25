@@ -543,6 +543,44 @@ func untouchedSegmentTakesTheClearlyNearestSpeaker(source: AudioSource) {
     #expect(distant?.isUnknown == true)
 }
 
+// Only a short segment takes the nearest speaker. A longer one the diarizer
+// found no speech under stays unknown, with or without word timings, instead
+// of joining the previous speaker's line.
+@Test(arguments: [AudioSource.others, .me])
+func longUntouchedSegmentStaysUnknown(source: AudioSource) {
+    // Words at 17.0, 17.4, ... 19.0 s.
+    let line = spoken(source, "that is all from me today", at: 17)
+    // Words at 20.0, 20.4, ... 24.4 s; the segment runs 20.0-24.72 s.
+    let long = spoken(source, "one two three four five six seven eight nine ten eleven twelve", at: 20)
+    let ranges = [
+        // Ends 0.5 s before the long segment.
+        DiarizationRange(speakerID: "remote-1", startOffset: 16.9, endOffset: 19.5, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-2", startOffset: 30, endOffset: 32, qualityScore: 0.9),
+    ]
+
+    let timed = SpeakerAttributor.align([line, long], tracks: [source: ranges])
+
+    #expect(timed.map(\.text) == [line.text, long.text])
+    #expect(timed.map(\.speakerAssignment?.speakerID) == ["remote-1", nil])
+    #expect(timed.map(\.speakerAssignment?.isUnknown) == [false, true])
+    #expect(timed[0].speakerAssignment?.confidence == .high)
+
+    // Without word timings the segment is one 8 s span.
+    let untimed = TranscriptSegment(
+        source: source,
+        startOffset: 20,
+        endOffset: 28,
+        text: "and then a few more words",
+        isFinal: true
+    )
+
+    let legacy = SpeakerAttributor.align([line, untimed], tracks: [source: ranges])
+
+    #expect(legacy.map(\.text) == [line.text, untimed.text])
+    #expect(legacy.map(\.speakerAssignment?.speakerID) == ["remote-1", nil])
+    #expect(legacy.map(\.speakerAssignment?.isUnknown) == [false, true])
+}
+
 // An automatic session absorbs edge words on both tracks. The microphone's
 // sole voice reads "Me?" instead of "Unknown Speaker?", and absorbed words on
 // a track whose diarization was not authoritative stay tentative.

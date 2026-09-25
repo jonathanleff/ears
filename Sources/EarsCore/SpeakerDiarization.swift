@@ -315,6 +315,11 @@ public enum SpeakerAttributor {
     public static let edgeRunSpan: TimeInterval = 1
     /// The widest gap between such an edge run and the words it joins.
     public static let edgeRunGap: TimeInterval = 1
+    /// The longest Whisper segment that no range touches which may still take
+    /// the speaker of the nearest range, as a one-word aside does. The
+    /// diarizer found no speech under a longer one (a speaker it missed,
+    /// crosstalk, a hallucination over silence), so that stays unknown.
+    public static let nearestRangeSpan: TimeInterval = 1
     /// How far a Whisper segment that no range touches may lie from the nearest
     /// range on its track and still take that range's speaker.
     public static let nearestRangeReach: TimeInterval = 1
@@ -635,11 +640,13 @@ public enum SpeakerAttributor {
     }
 
     /// The speaker of the range nearest a Whisper segment that no range
-    /// touches, when that range lies within `nearestRangeReach` of it and every
-    /// other speaker's nearest range is at least `nearestRangeMargin` farther.
+    /// touches, when the segment spans at most `nearestRangeSpan`, that range
+    /// lies within `nearestRangeReach` of it and every other speaker's nearest
+    /// range is at least `nearestRangeMargin` farther.
     private static func nearestSpeaker(to words: [TranscriptWord], in ranges: [DiarizationRange]) -> String? {
         guard let start = words.map(\.startOffset).min(),
               let end = words.map(\.endOffset).max(),
+              end - start <= nearestRangeSpan,
               let nearest = clearlyNearestRange(from: start, to: end, in: ranges),
               nearest.distance <= nearestRangeReach else { return nil }
         return nearest.speakerID
