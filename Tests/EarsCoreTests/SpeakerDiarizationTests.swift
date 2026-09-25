@@ -344,6 +344,200 @@ func partlyCoveredWordsOfOneSpeakerAreNotDoubtful(source: AudioSource) {
     #expect(system?.speakerAssignment?.confidence == .high)
 }
 
+// Whisper often opens a segment a word before the diarizer's range. The
+// uncovered first word joins the rest of its segment instead of standing alone
+// as "Unknown Speaker?", and the line stays doubtful because no range covers it.
+@Test(arguments: [AudioSource.others, .me])
+func uncoveredFirstWordJoinsItsSegmentWithDoubt(source: AudioSource) {
+    let answer = spoken(source, "sure", at: 10)
+    // Words at 11.0, 11.4, 11.8 and 12.2 s; the first runs 11.0-11.32 s.
+    let line = spoken(source, "then we ship friday", at: 11)
+    let ranges = [
+        DiarizationRange(speakerID: "remote-2", startOffset: 9.9, endOffset: 10.4, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-1", startOffset: 11.35, endOffset: 12.6, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([answer, line], tracks: [source: ranges])
+
+    #expect(aligned.map(\.text) == ["sure", "then we ship friday"])
+    #expect(aligned.map(\.speakerAssignment?.speakerID) == ["remote-2", "remote-1"])
+    #expect(aligned.map(\.speakerAssignment?.confidence) == [.high, .low])
+    #expect(aligned[1].speakerAssignment?.isUnknown == false)
+}
+
+// The same for a segment Whisper closes a word after the diarizer's range.
+@Test(arguments: [AudioSource.others, .me])
+func uncoveredLastWordJoinsItsSegmentWithDoubt(source: AudioSource) {
+    // Words at 10.0, 10.4, 10.8 and 11.2 s; the last runs 11.2-11.52 s.
+    let line = spoken(source, "we can ship it", at: 10)
+    let reply = spoken(source, "great", at: 12)
+    let ranges = [
+        DiarizationRange(speakerID: "remote-1", startOffset: 9.9, endOffset: 11.15, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-2", startOffset: 11.9, endOffset: 12.5, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([line, reply], tracks: [source: ranges])
+
+    #expect(aligned.map(\.text) == ["we can ship it", "great"])
+    #expect(aligned.map(\.speakerAssignment?.speakerID) == ["remote-1", "remote-2"])
+    #expect(aligned.map(\.speakerAssignment?.confidence) == [.low, .high])
+    #expect(aligned[0].speakerAssignment?.isUnknown == false)
+}
+
+// Only an uncovered run at an edge joins its neighbour. One between two
+// different speakers could belong to either and stays unknown.
+@Test func uncoveredRunBetweenTwoSpeakersStaysUnknownWhileEdgesJoin() {
+    // Words at 10.0, 10.4, ... 12.0 s, each 0.32 s long.
+    let line = spoken(.others, "um sounds good but you decide", at: 10)
+    let ranges = [
+        // Covers "sounds good"; "um" before it and "but" after it are uncovered.
+        DiarizationRange(speakerID: "remote-1", startOffset: 10.35, endOffset: 11.15, qualityScore: 0.9),
+        // Covers "you"; "decide" after it is uncovered.
+        DiarizationRange(speakerID: "remote-2", startOffset: 11.55, endOffset: 11.95, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([line], to: ranges, tentative: false)
+
+    #expect(aligned.map(\.text) == ["um sounds good", "but", "you decide"])
+    #expect(aligned.map(\.speakerAssignment?.speakerID) == ["remote-1", nil, "remote-2"])
+    #expect(aligned.map(\.speakerAssignment?.isUnknown) == [false, true, false])
+    #expect(aligned.map(\.speakerAssignment?.confidence) == [.low, .low, .low])
+}
+
+// An uncovered edge run longer than a second is not a word Whisper started early.
+@Test func longUncoveredEdgeRunStaysUnknown() {
+    // Words at 10.0, 10.4, ... 11.6 s; the first three run 10.0-11.12 s.
+    let line = spoken(.others, "one two three four five", at: 10)
+    let ranges = [DiarizationRange(speakerID: "remote-1", startOffset: 11.15, endOffset: 12, qualityScore: 0.9)]
+
+    let aligned = SpeakerAttributor.align([line], to: ranges, tentative: false)
+
+    #expect(aligned.map(\.text) == ["one two three", "four five"])
+    #expect(aligned.map(\.speakerAssignment?.speakerID) == [nil, "remote-1"])
+    #expect(aligned[0].speakerAssignment?.isUnknown == true)
+    #expect(aligned[1].speakerAssignment?.confidence == .high)
+}
+
+// Nor is an edge word more than a second away from the rest of its segment.
+@Test func uncoveredEdgeWordFarFromItsSegmentStaysUnknown() {
+    let segment = TranscriptSegment(
+        source: .others,
+        startOffset: 10,
+        endOffset: 12.6,
+        text: "well we start",
+        isFinal: true,
+        words: [
+            TranscriptWord(text: "well", startOffset: 10, endOffset: 10.3, probability: 0.9),
+            TranscriptWord(text: " we", startOffset: 11.5, endOffset: 11.9, probability: 0.9),
+            TranscriptWord(text: " start", startOffset: 12, endOffset: 12.6, probability: 0.9),
+        ]
+    )
+    let ranges = [DiarizationRange(speakerID: "remote-1", startOffset: 11.4, endOffset: 12.7, qualityScore: 0.9)]
+
+    let aligned = SpeakerAttributor.align([segment], to: ranges, tentative: false)
+
+    #expect(aligned.map(\.text) == ["well", "we start"])
+    #expect(aligned.map(\.speakerAssignment?.speakerID) == [nil, "remote-1"])
+    #expect(aligned[0].speakerAssignment?.isUnknown == true)
+}
+
+// Absorption changes only uncovered words. An edge word another speaker covers
+// keeps that speaker, and takes the uncovered word before it.
+@Test func coveredEdgeWordKeepsItsSpeaker() {
+    // Words at 10.0, 10.4, ... 11.6 s, each 0.32 s long.
+    let line = spoken(.others, "um yes we can go", at: 10)
+    let ranges = [
+        DiarizationRange(speakerID: "remote-2", startOffset: 10.38, endOffset: 10.75, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-1", startOffset: 10.78, endOffset: 12, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([line], to: ranges, tentative: false)
+
+    #expect(aligned.map(\.text) == ["um yes", "we can go"])
+    #expect(aligned.map(\.speakerAssignment?.speakerID) == ["remote-2", "remote-1"])
+    #expect(aligned.map(\.speakerAssignment?.confidence) == [.low, .high])
+}
+
+// A short Whisper segment that no range touches takes the speaker whose range
+// is clearly nearest, with doubt.
+@Test(arguments: [AudioSource.others, .me])
+func untouchedSegmentTakesTheClearlyNearestSpeaker(source: AudioSource) {
+    // Runs 20.0-20.32 s.
+    let aside = spoken(source, "mhm", at: 20)
+    let ranges = [
+        // Ends 0.8 s before the segment.
+        DiarizationRange(speakerID: "remote-1", startOffset: 17, endOffset: 19.2, qualityScore: 0.9),
+        // Starts 0.18 s after it.
+        DiarizationRange(speakerID: "remote-2", startOffset: 20.5, endOffset: 22, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([aside], tracks: [source: ranges])
+
+    #expect(aligned.count == 1)
+    #expect(aligned[0].speakerAssignment?.speakerID == "remote-2")
+    #expect(aligned[0].speakerAssignment?.confidence == .low)
+    #expect(aligned[0].speakerAssignment?.isUnknown == false)
+}
+
+// Two speakers' ranges about as near, or no range within a second, leave it unknown.
+@Test func untouchedSegmentStaysUnknownWithoutAClearlyNearestSpeaker() {
+    // Runs 20.0-20.32 s.
+    let aside = spoken(.others, "mhm", at: 20)
+    func assignment(_ ranges: [DiarizationRange]) -> SpeakerAssignment? {
+        SpeakerAttributor.align([aside], to: ranges, tentative: false).first?.speakerAssignment
+    }
+
+    // 0.2 s and 0.3 s away.
+    let contested = assignment([
+        DiarizationRange(speakerID: "remote-1", startOffset: 18, endOffset: 19.8, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-2", startOffset: 20.62, endOffset: 22, qualityScore: 0.9),
+    ])
+    #expect(contested?.speakerID == nil)
+    #expect(contested?.isUnknown == true)
+
+    // 1.2 s away.
+    let distant = assignment([
+        DiarizationRange(speakerID: "remote-2", startOffset: 21.52, endOffset: 23, qualityScore: 0.9),
+    ])
+    #expect(distant?.speakerID == nil)
+    #expect(distant?.isUnknown == true)
+}
+
+// An automatic session absorbs edge words on both tracks. The microphone's
+// sole voice reads "Me?" instead of "Unknown Speaker?", and absorbed words on
+// a track whose diarization was not authoritative stay tentative.
+@Test func automaticAttributionAbsorbsEdgeWordsOnBothTracks() {
+    // Words at 0.0 ... 1.2 s; "um" runs 0.0-0.32 s.
+    let remote = spoken(.others, "um where are we", at: 0)
+    // Words at 3.0, 3.4 and 3.8 s; "now" runs 3.8-4.12 s.
+    let me = spoken(.me, "nearly done now", at: 3)
+
+    let outcome = SessionSpeakerAttribution.attribute(
+        [remote, me],
+        tracks: [
+            .others: TrackDiarization(
+                ranges: [DiarizationRange(speakerID: "a", startOffset: 0.35, endOffset: 1.6, qualityScore: 0.9)],
+                isAuthoritative: true
+            ),
+            .me: TrackDiarization(
+                ranges: [DiarizationRange(speakerID: "b", startOffset: 2.9, endOffset: 3.75, qualityScore: 0.9)],
+                isAuthoritative: false
+            ),
+        ],
+        topology: .automatic
+    )
+
+    #expect(outcome.segments.map(\.text) == ["um where are we", "nearly done now"])
+    #expect(outcome.segments.map(\.speakerAssignment?.speakerID) == ["remote-1", "me"])
+    #expect(outcome.segments.map(\.speakerAssignment?.confidence) == [.low, .low])
+    #expect(outcome.segments.map(\.speakerAssignment?.isUnknown) == [false, false])
+    #expect(outcome.segments.map(\.speakerAssignment?.isTentative) == [false, true])
+    #expect(TranscriptFormatter.format(outcome.segments, diarizedSources: [.others, .me]) == """
+    [00:00] Speaker 1?: um where are we
+    [00:03] Me?: nearly done now
+    """)
+}
+
 // TS-55-25: Uncovered audio amid valid ranges is explicitly unknown, not generic Others.
 @Test func uncoveredWordWithDisagreeingNeighborsIsUnknown() {
     let segment = TranscriptSegment(

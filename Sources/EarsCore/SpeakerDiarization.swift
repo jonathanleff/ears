@@ -308,6 +308,19 @@ public enum SpeakerAttributor {
     /// microphone can be the diarizer's real doubt.
     public static let microphoneCoverageFloor = 0.10
     public static let bridgeGap: TimeInterval = 1
+    /// The longest run of uncovered words at the start or end of a Whisper
+    /// segment that takes the speaker of the words beside it. Whisper often
+    /// opens a segment a word before the diarizer's range, or closes it a word
+    /// after; a longer uncovered run stays unknown.
+    public static let edgeRunSpan: TimeInterval = 1
+    /// The widest gap between such an edge run and the words it joins.
+    public static let edgeRunGap: TimeInterval = 1
+    /// How far a Whisper segment that no range touches may lie from the nearest
+    /// range on its track and still take that range's speaker.
+    public static let nearestRangeReach: TimeInterval = 1
+    /// How much farther every other speaker's nearest range must be before the
+    /// nearest one is taken; closer than this, the segment stays unknown.
+    public static let nearestRangeMargin: TimeInterval = 0.3
 
     /// Attributes speakers to the segments captured on `diarizedSource`; every
     /// other segment passes through untouched. Remote calls diarize the system
@@ -396,6 +409,17 @@ public enum SpeakerAttributor {
             )
         }
         bridgeUncoveredWords(&attributed, tentative: tentative)
+        absorbUncoveredEdgeRuns(&attributed, tentative: tentative)
+        if attributed.allSatisfy({ $0.assignment.speakerID == nil }),
+           let speakerID = nearestSpeaker(to: sourceWords, in: ranges) {
+            for index in attributed.indices {
+                attributed[index].assignment = SpeakerAssignment(
+                    speakerID: speakerID,
+                    confidence: .low,
+                    isTentative: tentative
+                )
+            }
+        }
 
         var groups: [[AttributedWord]] = []
         for word in attributed {
@@ -569,5 +593,51 @@ public enum SpeakerAttributor {
                 isTentative: tentative
             )
         }
+    }
+
+    /// Gives a short uncovered run at the start or end of a Whisper segment the
+    /// speaker of the words beside it. No range covers the absorbed words, so
+    /// they stay low confidence. An uncovered run between two speakers is not
+    /// at an edge and stays unknown.
+    private static func absorbUncoveredEdgeRuns(_ words: inout [AttributedWord], tentative: Bool) {
+        guard let firstCovered = words.firstIndex(where: { $0.assignment.speakerID != nil }),
+              let lastCovered = words.lastIndex(where: { $0.assignment.speakerID != nil }) else { return }
+        func absorb(_ run: Range<Int>, into neighbor: Int) {
+            guard let first = run.first, let last = run.last,
+                  let speakerID = words[neighbor].assignment.speakerID else { return }
+            let gap = neighbor > last
+                ? words[neighbor].word.startOffset - words[last].word.endOffset
+                : words[first].word.startOffset - words[neighbor].word.endOffset
+            guard words[last].word.endOffset - words[first].word.startOffset <= edgeRunSpan,
+                  gap <= edgeRunGap else { return }
+            for index in run {
+                words[index].assignment = SpeakerAssignment(
+                    speakerID: speakerID,
+                    confidence: .low,
+                    isTentative: tentative
+                )
+            }
+        }
+        absorb(0..<firstCovered, into: firstCovered)
+        absorb((lastCovered + 1)..<words.count, into: lastCovered)
+    }
+
+    /// The speaker of the range nearest a Whisper segment that no range
+    /// touches, when that range lies within `nearestRangeReach` of it and every
+    /// other speaker's nearest range is at least `nearestRangeMargin` farther.
+    private static func nearestSpeaker(to words: [TranscriptWord], in ranges: [DiarizationRange]) -> String? {
+        guard let start = words.map(\.startOffset).min(),
+              let end = words.map(\.endOffset).max() else { return nil }
+        var distances: [String: TimeInterval] = [:]
+        for range in ranges {
+            let distance = max(0, range.startOffset - end, start - range.endOffset)
+            distances[range.speakerID] = min(distances[range.speakerID] ?? .infinity, distance)
+        }
+        let ranked = distances.sorted { $0.value < $1.value }
+        guard let nearest = ranked.first, nearest.value <= nearestRangeReach else { return nil }
+        if let runnerUp = ranked.dropFirst().first, runnerUp.value - nearest.value < nearestRangeMargin {
+            return nil
+        }
+        return nearest.key
     }
 }
