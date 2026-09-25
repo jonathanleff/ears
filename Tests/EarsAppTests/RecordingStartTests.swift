@@ -324,7 +324,11 @@ private func deliverWhileLoading(_ chunk: AudioChunk, to model: AppModel, throug
     #expect(model.finalizingSessions.map(\.id) == [sessionID])
 
     modelLoad.fail()
-    try await waitUntil { model.finalizingSessions.isEmpty }
+    // The failed session leaves finalizingSessions before refreshLibrary() reloads
+    // recoveries, so wait for the reloaded record too.
+    try await waitUntil {
+        model.finalizingSessions.isEmpty && model.recoveries.contains { $0.session.id == sessionID }
+    }
     #expect(model.finalizingSessions.isEmpty)
     #expect(finalizations.requests.isEmpty)
     #expect(capture.stopCount == 1)
