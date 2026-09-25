@@ -15,6 +15,12 @@ import Testing
 // after; README.md ("Re-transcribing a retained session") describes both modes and
 // how to apply a staged replacement.
 //
+// The recovery record carries the microphone start delay the original capture
+// measured, as a real recording's record does from its first checkpoint, so echo
+// removal searches the same window the session's own finalization did. A session
+// saved before the delay was recorded has none, and finalization then searched
+// both directions too.
+//
 // It is skipped unless EARS_RETRANSCRIBE_SESSION or EARS_RETRANSCRIBE_OUT is set, and
 // then fails unless both are:
 //
@@ -190,6 +196,9 @@ private struct RetranscriptionRun: Codable {
     var savedStartedAt: Double
     var savedEndedAt: Double?
     var captureTopology: String
+    /// The original's microphone start delay, which the recovery record carried to
+    /// the echo filter; nil for a session saved before the delay was recorded.
+    var microphoneStartDelay: Double?
     var preferredDiarizationEngine: String
     var sessionDiarizationEngine: String?
     var sortformerModelsInstalled: Bool
@@ -271,6 +280,9 @@ private struct StageVerification: Codable {
     var topologyIsRecovery: Bool
     var diarizationFlagsAreRecovery: Bool
     var speakerEchoIsRecovery: Bool
+    /// The recovery ran with the original's microphone start delay, and the
+    /// replacement keeps it for later re-analysis.
+    var microphoneStartDelayIsOriginal: Bool
     /// Every speaker ID on a segment has a staged name.
     var everySegmentSpeakerIsNamed: Bool
     /// The staged library holds only <original id>.json and .txt, plus diagnostics.
@@ -288,7 +300,8 @@ private struct StageVerification: Codable {
             && startedAtIsOriginal && endedAtIsOriginal && speakerNamesAreMapping
             && userEditsMatchFormatter && textFileMatchesUserEdits && segmentsAreRecovery
             && engineIsRecovery && topologyIsRecovery && diarizationFlagsAreRecovery
-            && speakerEchoIsRecovery && everySegmentSpeakerIsNamed && libraryHoldsOnlyOriginalFiles
+            && speakerEchoIsRecovery && microphoneStartDelayIsOriginal
+            && everySegmentSpeakerIsNamed && libraryHoldsOnlyOriginalFiles
             && driveFileMatchesExporter && driveFilenameIsSyncStem && driveFolderHoldsOnlyTheCopy
             && driveDocumentIsOriginalHeaderAndUserEdits
     }
@@ -330,6 +343,34 @@ private struct StageReport: Codable {
     var appSyncFolderHasStagedFilename: Bool?
     var reservedFilenameCount: Int = 0
     var verification: StageVerification?
+}
+
+// MARK: - Recovery input
+
+/// The session a new automatic recording writes into its recovery record, for the
+/// copied tracks. Like a real recording's record after its first checkpoint, it
+/// carries the microphone start delay the capture measured, read here from the
+/// original's saved JSON: AppModel.recover hands this session to the echo filter,
+/// which uses the delay to tell speaker echo from the remote side playing the
+/// user's own voice back. A session saved before the delay was recorded has none.
+private func recoverySession(id: UUID, originalJSON: [String: Any]) throws -> TranscriptSession {
+    guard let startedAt = originalJSON["startedAt"] as? Double else {
+        throw RetranscriptionError.missingInput("the original session has no startedAt")
+    }
+    var microphoneStartDelay: TimeInterval?
+    if let value = originalJSON["microphoneStartDelay"] {
+        guard let seconds = value as? Double, seconds.isFinite else {
+            throw RetranscriptionError.missingInput("the original session's microphoneStartDelay is not a number: \(value)")
+        }
+        microphoneStartDelay = seconds
+    }
+    return TranscriptSession(
+        id: id,
+        startedAt: Date(timeIntervalSince1970: startedAt),
+        status: .recording,
+        captureTopology: .automatic,
+        microphoneStartDelay: microphoneStartDelay
+    )
 }
 
 // MARK: - Staging helpers
@@ -406,13 +447,15 @@ private func appTranscriptSyncFilenames() -> [UUID: String] {
 /// Maps names, builds the replacement, saves it into a staging SessionStore, writes the
 /// Drive copy with the app's folder-sync writer, and verifies what landed. Never throws:
 /// every problem is recorded in the report, and nothing is written once mapping fails.
+/// `rememberedFilenames` is the app's EarsTranscriptSyncFilenames.
 private func stageReplacement(
     recovered: TranscriptSession,
     original: TranscriptSession,
     recoveryStore: SessionStore,
     stageDirectory: URL,
     keepPipelineNames: Set<String>,
-    appSyncFolder: URL?
+    appSyncFolder: URL?,
+    rememberedFilenames remembered: [UUID: String]
 ) async -> StageReport {
     let libraryRoot = stageDirectory.appendingPathComponent("library", isDirectory: true)
     let driveFolder = stageDirectory.appendingPathComponent("drive", isDirectory: true)
@@ -551,7 +594,6 @@ private func stageReplacement(
         // MARK: 3. Drive copy, written exactly as AppModel.syncTranscriptCopy writes it
 
         try FileManager.default.createDirectory(at: driveFolder, withIntermediateDirectories: true)
-        let remembered = appTranscriptSyncFilenames()
         let reserved = Set(remembered.filter { $0.key != original.id }.values)
         report.appSyncFilenameForOriginal = remembered[original.id]
         report.reservedFilenameCount = reserved.count
@@ -607,6 +649,8 @@ private func stageReplacement(
             diarizationFlagsAreRecovery: decoded?.diarizationEnabled == recovered.diarizationEnabled
                 && decoded?.status == recovered.status,
             speakerEchoIsRecovery: decoded?.speakerEcho == recovered.speakerEcho,
+            microphoneStartDelayIsOriginal: recovered.microphoneStartDelay == original.microphoneStartDelay
+                && decoded?.microphoneStartDelay == original.microphoneStartDelay,
             everySegmentSpeakerIsNamed: decoded.map { segmentSpeakerIDs.isSubset(of: $0.speakerNames.keys) } ?? false,
             libraryHoldsOnlyOriginalFiles: requiredFiles.isSubset(of: stagedLibraryFiles)
                 && stagedLibraryFiles.isSubset(of: requiredFiles.union(optionalFiles)),
@@ -889,12 +933,7 @@ struct SessionRetranscriptionTests {
         // MARK: Copy the retained tracks into the store's recovery folder
 
         let sessionID = UUID()
-        let session = TranscriptSession(
-            id: sessionID,
-            startedAt: Date(timeIntervalSince1970: originalStartedAt),
-            status: .recording,
-            captureTopology: .automatic
-        )
+        let session = try recoverySession(id: sessionID, originalJSON: originalJSON)
         let copyStart = clock.now
         let urls = try await store.audioURLs(for: sessionID)
         try #require(isInside(resolvedPath(urls.microphone), outputPath))
@@ -917,8 +956,9 @@ struct SessionRetranscriptionTests {
             ))
         }
 
-        // The record a new automatic recording writes before capture starts, marked as
-        // having heard sound, as ingest() does on the first audible chunk.
+        // The record a new automatic recording writes, marked as having heard sound, as
+        // ingest() does on the first audible chunk, with the capture's start delay as
+        // checkpointRecovery() adds it.
         let record = RecoveryRecord(
             session: session,
             microphoneAudioPath: urls.microphone.path,
@@ -1000,7 +1040,8 @@ struct SessionRetranscriptionTests {
                 recoveryStore: store,
                 stageDirectory: stageDirectory,
                 keepPipelineNames: keepPipelineNames,
-                appSyncFolder: appSyncFolder
+                appSyncFolder: appSyncFolder,
+                rememberedFilenames: appTranscriptSyncFilenames()
             )
             timings["stage"] = seconds(clock.now - stageStart)
         }
@@ -1025,6 +1066,7 @@ struct SessionRetranscriptionTests {
             savedStartedAt: saved?.startedAt.timeIntervalSince1970 ?? 0,
             savedEndedAt: saved?.endedAt?.timeIntervalSince1970,
             captureTopology: (saved?.captureTopology ?? session.captureTopology).rawValue,
+            microphoneStartDelay: session.microphoneStartDelay,
             preferredDiarizationEngine: model.preferredDiarizationEngine.rawValue,
             sessionDiarizationEngine: saved?.diarizationEngine?.rawValue,
             sortformerModelsInstalled: sortformerInstalled,
@@ -1085,6 +1127,7 @@ struct SessionRetranscriptionTests {
         }
         #expect(saved.status == .ready)
         #expect(saved.captureTopology == .automatic)
+        #expect(saved.microphoneStartDelay == session.microphoneStartDelay)
         #expect(!saved.segments.isEmpty)
         #expect(!transcript.isEmpty)
         if saved.diarizationEngine != .sortformerHybrid {
@@ -1102,5 +1145,200 @@ struct SessionRetranscriptionTests {
             }
             #expect(stage.verification?.allPassed == true)
         }
+    }
+}
+
+// MARK: - The tool's own logic, on synthetic sessions (always runs)
+
+private enum Synthetic {
+    static let startedAt = Date(timeIntervalSince1970: 978_307_200)
+
+    /// Words 0.4 s apart, each 0.32 s long.
+    static func segment(_ source: AudioSource, _ text: String, at start: TimeInterval, speaker: String? = nil) -> TranscriptSegment {
+        let words = text.split(separator: " ").enumerated().map { index, word in
+            TranscriptWord(
+                text: (index == 0 ? "" : " ") + word,
+                startOffset: start + Double(index) * 0.4,
+                endOffset: start + Double(index) * 0.4 + 0.32,
+                probability: 0.9
+            )
+        }
+        return TranscriptSegment(
+            source: source,
+            startOffset: words.first!.startOffset,
+            endOffset: words.last!.endOffset,
+            text: text,
+            isFinal: true,
+            words: words,
+            speakerAssignment: speaker.map { SpeakerAssignment(speakerID: $0, confidence: .high) }
+        )
+    }
+
+    /// A finalized automatic session as the library holds it: one microphone voice
+    /// and one remote voice, named by the user.
+    static func original(
+        speakerNames: [String: String] = ["me": "Me", "remote-1": "Sam"],
+        microphoneStartDelay: TimeInterval? = 0.35
+    ) -> TranscriptSession {
+        var session = TranscriptSession(
+            title: "Launch checklist review",
+            startedAt: startedAt,
+            endedAt: startedAt.addingTimeInterval(600),
+            status: .ready,
+            segments: [
+                segment(.me, "let us walk through the launch checklist before lunch", at: 1, speaker: "me"),
+                segment(.others, "sounds good I will share the tracker in a minute", at: 6, speaker: "remote-1"),
+            ],
+            speakerNames: speakerNames,
+            diarizationEngine: .sortformerHybrid,
+            captureTopology: .automatic,
+            microphoneStartDelay: microphoneStartDelay
+        )
+        session.userEdits = TranscriptFormatter.format(session)
+        return session
+    }
+
+    /// What AppModel.recover saves for the same tracks: a new id, slightly different
+    /// words at the same times, and the pipeline's default speaker names.
+    static func recovered(from original: TranscriptSession, microphoneStartDelay: TimeInterval?) -> TranscriptSession {
+        var session = TranscriptSession(
+            title: "Generated title",
+            startedAt: original.startedAt,
+            endedAt: original.startedAt.addingTimeInterval(601),
+            status: .ready,
+            segments: [
+                segment(.me, "let us walk through the launch checklist before noon", at: 1, speaker: "me"),
+                segment(.others, "sounds good I will share the tracker in one minute", at: 6, speaker: "remote-1"),
+            ],
+            speakerNames: [
+                "me": TranscriptFormatter.defaultSpeakerName(for: "me"),
+                "remote-1": TranscriptFormatter.defaultSpeakerName(for: "remote-1"),
+            ],
+            diarizationEngine: .sortformerHybrid,
+            captureTopology: .automatic,
+            microphoneStartDelay: microphoneStartDelay
+        )
+        session.userEdits = TranscriptFormatter.format(session)
+        return session
+    }
+
+    static func temporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ears-retranscribe-tool-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    /// The saved JSON, as SessionStore wrote it and the tool parses it.
+    static func savedJSON(_ session: TranscriptSession, in root: URL) async throws -> [String: Any] {
+        let store = SessionStore(baseURL: root.appendingPathComponent("library", isDirectory: true))
+        try await store.save(session)
+        let file = await store.sessionsURL.appendingPathComponent("\(session.id.uuidString).json")
+        return try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    }
+
+    static func stage(
+        recovered: TranscriptSession,
+        original: TranscriptSession,
+        in root: URL,
+        keepPipelineNames: Set<String> = []
+    ) async -> StageReport {
+        await stageReplacement(
+            recovered: recovered,
+            original: original,
+            recoveryStore: SessionStore(baseURL: root.appendingPathComponent("recovery-store", isDirectory: true)),
+            stageDirectory: root.appendingPathComponent("stage", isDirectory: true),
+            keepPipelineNames: keepPipelineNames,
+            appSyncFolder: nil,
+            rememberedFilenames: [:]
+        )
+    }
+
+    static func staged(_ id: UUID, in root: URL) async throws -> TranscriptSession? {
+        try await SessionStore(baseURL: root.appendingPathComponent("stage/library", isDirectory: true)).session(id: id)
+    }
+}
+
+private let playedBackSentence =
+    "the quarterly numbers came in well above what we planned for the northern region this spring"
+
+struct RetranscriptionToolTests {
+    // The recovery must search the echo window the session's own finalization did.
+    // With the measured delay a microphone that leads the system track by a second is
+    // the remote side playing the user's voice back, which stays; the symmetric
+    // search a missing delay falls back to would take it for echo.
+    @Test func recoveryRecordCarriesTheOriginalMicrophoneStartDelayToTheEchoFilter() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = Synthetic.original(microphoneStartDelay: 0.35)
+        let json = try await Synthetic.savedJSON(original, in: root)
+
+        let session = try recoverySession(id: UUID(), originalJSON: json)
+        #expect(session.microphoneStartDelay == 0.35)
+        #expect(session.startedAt == original.startedAt)
+        #expect(session.captureTopology == .automatic)
+        #expect(session.status == .recording)
+
+        // Through the record exactly as AppModel.recover reads it back.
+        let store = SessionStore(baseURL: root.appendingPathComponent("work", isDirectory: true))
+        let urls = try await store.audioURLs(for: session.id)
+        try await store.writeRecovery(RecoveryRecord(
+            session: session,
+            microphoneAudioPath: urls.microphone.path,
+            systemAudioPath: urls.system.path,
+            audioActivityState: .meaningful,
+            microphoneCaptureState: .complete
+        ))
+        let loaded = try #require(try await store.loadRecoveries().first { $0.session.id == session.id })
+        #expect(loaded.session.microphoneStartDelay == 0.35)
+
+        let user = Synthetic.segment(.me, playedBackSentence, at: 10)
+        let playedBack = Synthetic.segment(.others, playedBackSentence, at: 11)
+        let kept = RemoteEchoFilter.filter([user, playedBack], microphoneStartDelay: loaded.session.microphoneStartDelay)
+        #expect(kept.trackOffset == nil)
+        #expect(kept.segments.contains(user))
+        let guessed = RemoteEchoFilter.filter([user, playedBack], microphoneStartDelay: nil)
+        #expect(guessed.trackOffset != nil)
+        #expect(!guessed.segments.contains(user))
+    }
+
+    @Test func recoverySessionOfAnOlderSessionHasNoStartDelay() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let json = try await Synthetic.savedJSON(Synthetic.original(microphoneStartDelay: nil), in: root)
+        #expect(json["microphoneStartDelay"] == nil)
+        #expect(try recoverySession(id: UUID(), originalJSON: json).microphoneStartDelay == nil)
+
+        var malformed = json
+        malformed["microphoneStartDelay"] = "0.35"
+        #expect(throws: RetranscriptionError.self) { try recoverySession(id: UUID(), originalJSON: malformed) }
+    }
+
+    @Test func stagedReplacementKeepsTheOriginalMicrophoneStartDelay() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = Synthetic.original(microphoneStartDelay: 0.35)
+        let recovered = Synthetic.recovered(from: original, microphoneStartDelay: 0.35)
+
+        let report = await Synthetic.stage(recovered: recovered, original: original, in: root)
+
+        #expect(report.result == "staged", "\(report.failures)")
+        #expect(report.verification?.microphoneStartDelayIsOriginal == true)
+        #expect(report.verification?.allPassed == true)
+        #expect(try await Synthetic.staged(original.id, in: root)?.microphoneStartDelay == 0.35)
+    }
+
+    // A recovery that ran without the delay searched the wrong window, and its
+    // replacement would erase the delay from the library: nothing may pass as staged.
+    @Test func stagingFailsWhenTheRecoveryRanWithoutTheOriginalMicrophoneStartDelay() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = Synthetic.original(microphoneStartDelay: 0.35)
+        let recovered = Synthetic.recovered(from: original, microphoneStartDelay: nil)
+
+        let report = await Synthetic.stage(recovered: recovered, original: original, in: root)
+
+        #expect(report.result == "failed")
+        #expect(report.verification?.microphoneStartDelayIsOriginal == false)
     }
 }
