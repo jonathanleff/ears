@@ -110,7 +110,7 @@ FluidAudio and its model assets, including the NVIDIA-licensed Sortformer model,
 
 ## Tests
 
-Run `swift test` after selecting full Xcode. Tests cover timestamps, ordering, overlap stabilization, deduplication, post-processing, atomic persistence, edits, recovery retention, deterministic exports, local search, Drive uploads, insertion destination validation, and the transcript editor's speaker highlighting, find bar, undo, and input-method handling. Set `EARS_SNAPSHOT_DIR` to a folder to have the editor tests also write PNG snapshots of highlighted transcripts in light and dark appearance, of a selection across a highlighted line, and of the find bar; that run briefly uses the system find pasteboard and restores it afterwards.
+Run `swift test` after selecting full Xcode. Tests cover timestamps, ordering, overlap stabilization, deduplication, post-processing, atomic persistence, edits, recovery retention, deterministic exports, local search, Drive uploads, insertion destination validation, and the transcript editor's speaker highlighting, find bar, undo, and input-method handling. Set `EARS_SNAPSHOT_DIR` to a folder to have the editor tests also write PNG snapshots, drawn at Retina scale as in an active window, of highlighted transcripts in light and dark appearance, of a selection across highlighted lines, of the find bar, and of the speaker bar with nothing highlighted; that run briefly uses the system find pasteboard and restores it afterwards.
 
 Live acceptance testing requires real macOS permissions and call applications. Validate Zoom, browser-based Google Meet, headphones, microphone switching, sleep/wake, revoked permissions, and long-running calls before relying on Ears for important meetings.
 
