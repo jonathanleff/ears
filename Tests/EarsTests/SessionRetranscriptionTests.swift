@@ -60,11 +60,14 @@ import Testing
 //                                      name instead of being mapped (recorded in run.json)
 //
 // Staging (EARS_RETRANSCRIBE_STAGE=1) never touches the real library or synced folder:
-//   * maps each new remote/room speaker to the name the user gave the old cluster, by
-//     word-time overlap on the same track (share >= 0.9, names unique). The sole
-//     microphone voice has the fixed ID "me" in every automatic session, so a new "me"
-//     takes the saved session's name for "me", which the user may have renamed, or
-//     the pipeline's "Me" when the saved session had none;
+//   * maps each new speaker to the name the user gave the old cluster, by word-time
+//     overlap on the same track (share >= 0.9, names unique). The sole microphone
+//     voice has the fixed ID "me" in every automatic session, so a new "me" matched
+//     with the old "me" takes the saved session's name for it, which the user may have
+//     renamed, or the pipeline's "Me" when the saved session had none. Old microphone
+//     words without a speaker count as "me" when the saved session treated the
+//     microphone as the user alone (Call mode, or one voice found there). A new "me"
+//     needs the same share, so one that merged several named microphone voices fails;
 //     if any speaker cannot be mapped, nothing is staged;
 //   * builds the replacement TranscriptSession: the recovery's segments, speaker analysis
 //     and echo record under the original's id, title, startedAt and endedAt; mapped
@@ -278,10 +281,10 @@ private struct SpeakerNameVote: Codable {
     var newSpeakerID: String
     var sources: [String]
     var pipelineName: String
-    /// "overlap" (mapped from the old session), "saved me" (the sole microphone voice
-    /// takes the saved session's name for "me"), "pipeline" (a new "me" the saved
-    /// session had no name for keeps the pipeline's) or "pipeline
-    /// (EARS_RETRANSCRIBE_STAGE_KEEP_NAMES)".
+    /// "overlap" (mapped from the old session), "saved me" (the sole microphone voice,
+    /// matched with the old "me", takes the saved session's name for it), "pipeline"
+    /// (a new "me" matched with an old "me" the saved session had no name for keeps
+    /// the pipeline's) or "pipeline (EARS_RETRANSCRIBE_STAGE_KEEP_NAMES)".
     var method: String
     var name: String?
     var winningOldSpeakerID: String?
@@ -291,6 +294,10 @@ private struct SpeakerNameVote: Codable {
     var newWordSeconds: Double
     /// Old speaker ID (or "(unassigned)") -> seconds of overlap with this speaker's words.
     var votesByOldSpeakerID: [String: Double]
+    /// For "me" only: the saved session treated its microphone as the user alone (Call
+    /// mode, or an automatic session that found one voice there), so "(unassigned)"
+    /// counted with "me" for the winner and the share.
+    var unassignedCountsAsMe: Bool?
 }
 
 private struct StagedFile: Codable {
@@ -308,8 +315,11 @@ private struct StageVerification: Codable {
     var startedAtIsOriginal: Bool
     var endedAtIsOriginal: Bool
     var speakerNamesAreMapping: Bool
-    /// A "me" in both sessions has the saved session's name for it, unless
-    /// EARS_RETRANSCRIBE_STAGE_KEEP_NAMES lists "me".
+    /// Every staged name comes from a vote with at least minimumNameShare of its
+    /// overlap, unless EARS_RETRANSCRIBE_STAGE_KEEP_NAMES lists the speaker.
+    var namesHaveOverlapShare: Bool
+    /// A new "me" matched with the old "me" has the saved session's name for it,
+    /// unless EARS_RETRANSCRIBE_STAGE_KEEP_NAMES lists "me".
     var meSpeakerKeepsSavedName: Bool
     var userEditsMatchFormatter: Bool
     var textFileMatchesUserEdits: Bool
@@ -339,7 +349,8 @@ private struct StageVerification: Codable {
 
     var allPassed: Bool {
         decodesWithSessionStore && equalsStagedValue && idIsOriginal && titleIsOriginal
-            && startedAtIsOriginal && endedAtIsOriginal && speakerNamesAreMapping && meSpeakerKeepsSavedName
+            && startedAtIsOriginal && endedAtIsOriginal && speakerNamesAreMapping && namesHaveOverlapShare
+            && meSpeakerKeepsSavedName
             && userEditsMatchFormatter && textFileMatchesUserEdits && segmentsAreRecovery
             && engineIsRecovery && topologyIsRecovery && diarizationFlagsAreRecovery
             && speakerEchoIsRecovery && coachingIsOriginal && appliedCallContextIsOriginal
@@ -609,6 +620,9 @@ private func stageReplacement(
     }
     let newSpeakerIDs = Set(recovered.segments.compactMap { $0.speakerAssignment?.speakerID })
         .union(recovered.speakerNames.keys)
+    // Call mode, or an automatic session whose microphone carried one voice: the
+    // saved transcript labelled microphone lines without a speaker Me.
+    let savedMicrophoneIsTheUser = TranscriptFormatter.microphoneFallbackLabel(for: original) == AudioSource.me.displayName
     var mapping: [String: String] = [:]
     for speakerID in newSpeakerIDs.sorted() {
         let sources = Set(recovered.segments.filter { $0.speakerAssignment?.speakerID == speakerID }.map(\.source))
@@ -618,7 +632,17 @@ private func stageReplacement(
             for (bucket, seconds) in votesBySource[source]?[speakerID] ?? [:] { buckets[bucket, default: 0] += seconds }
         }
         let total = buckets.values.reduce(0, +)
-        let winner = buckets.max { lhs, rhs in lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value }
+        // A saved session that treated its microphone as the user alone showed its
+        // microphone words without a speaker as Me, so they count for a new "me".
+        var ranked = buckets
+        var unassignedCountsAsMe: Bool?
+        if speakerID == SpeakerIDRegistry.meSpeakerID {
+            unassignedCountsAsMe = savedMicrophoneIsTheUser
+            if savedMicrophoneIsTheUser, let unassigned = ranked.removeValue(forKey: unassignedBucket) {
+                ranked[SpeakerIDRegistry.meSpeakerID, default: 0] += unassigned
+            }
+        }
+        let winner = ranked.max { lhs, rhs in lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value }
         var vote = SpeakerNameVote(
             newSpeakerID: speakerID,
             sources: sources.map(\.rawValue).sorted(),
@@ -628,21 +652,28 @@ private func stageReplacement(
             share: winner.map { total > 0 ? $0.value / total : 0 },
             overlapSeconds: total,
             newWordSeconds: newSecondsBySpeaker[speakerID] ?? 0,
-            votesByOldSpeakerID: buckets
+            votesByOldSpeakerID: buckets,
+            unassignedCountsAsMe: unassignedCountsAsMe
         )
         if keepPipelineNames.contains(speakerID) {
             vote.method = "pipeline (EARS_RETRANSCRIBE_STAGE_KEEP_NAMES)"
             vote.name = pipelineName
             mapping[speakerID] = pipelineName
-        } else if speakerID == SpeakerIDRegistry.meSpeakerID {
-            // The same fixed ID names the sole microphone voice in both sessions.
-            let savedName = original.speakerNames[speakerID]
-            vote.method = savedName == nil ? "pipeline" : "saved me"
-            vote.name = savedName ?? pipelineName
-            mapping[speakerID] = savedName ?? pipelineName
         } else if let winner, total > 0 {
             let share = winner.value / total
-            if winner.key == unassignedBucket {
+            if speakerID == SpeakerIDRegistry.meSpeakerID, winner.key == SpeakerIDRegistry.meSpeakerID {
+                // The same fixed ID names the sole microphone voice in both sessions,
+                // and the user may have renamed it. It still needs the share: a new
+                // "me" that merged several old microphone voices would otherwise
+                // label the others' lines as the user.
+                let savedName = original.speakerNames[speakerID]
+                vote.method = savedName == nil ? "pipeline" : "saved me"
+                vote.name = savedName ?? pipelineName
+                mapping[speakerID] = savedName ?? pipelineName
+                if share < minimumNameShare {
+                    report.failures.append("\(speakerID) -> \(winner.key): share \(share) is below \(minimumNameShare)")
+                }
+            } else if winner.key == unassignedBucket {
                 report.failures.append("\(speakerID): most overlap is with unassigned old words (share \(share))")
             } else if let oldName = original.speakerNames[winner.key] {
                 vote.name = oldName
@@ -761,6 +792,7 @@ private func stageReplacement(
         var expectedHeader = "# \(originalTitle.isEmpty ? "Session" : originalTitle)\n\n- Started: \(iso(original.startedAt))\n"
         if let endedAt = original.endedAt { expectedHeader += "- Ended: \(iso(endedAt))\n" }
         let segmentSpeakerIDs = Set(decoded?.segments.compactMap { $0.speakerAssignment?.speakerID } ?? [])
+        let meVote = report.votes.first { $0.newSpeakerID == SpeakerIDRegistry.meSpeakerID }
         report.verification = StageVerification(
             decodesWithSessionStore: decoded != nil,
             loadSessionsIDs: loaded.map(\.id.uuidString),
@@ -770,9 +802,12 @@ private func stageReplacement(
             startedAtIsOriginal: decoded?.startedAt == original.startedAt,
             endedAtIsOriginal: decoded?.endedAt == original.endedAt,
             speakerNamesAreMapping: decoded?.speakerNames == mapping,
+            namesHaveOverlapShare: report.votes.allSatisfy { vote in
+                keepPipelineNames.contains(vote.newSpeakerID) || (vote.share ?? 0) >= minimumNameShare
+            },
             meSpeakerKeepsSavedName: keepPipelineNames.contains(SpeakerIDRegistry.meSpeakerID)
+                || meVote?.winningOldSpeakerID != SpeakerIDRegistry.meSpeakerID
                 || original.speakerNames[SpeakerIDRegistry.meSpeakerID] == nil
-                || decoded?.speakerNames[SpeakerIDRegistry.meSpeakerID] == nil
                 || decoded?.speakerNames[SpeakerIDRegistry.meSpeakerID] == original.speakerNames[SpeakerIDRegistry.meSpeakerID],
             userEditsMatchFormatter: decoded.map { $0.userEdits == TranscriptFormatter.format($0) } ?? false,
             textFileMatchesUserEdits: (try? String(contentsOf: textFile, encoding: .utf8)) == decoded?.userEdits,
@@ -1372,6 +1407,27 @@ private enum Synthetic {
         return session
     }
 
+    /// A finalized session with the given lines, for staging cases the two-line
+    /// original does not cover.
+    static func session(
+        _ segments: [TranscriptSegment],
+        speakerNames: [String: String],
+        topology: CaptureTopology = .automatic
+    ) -> TranscriptSession {
+        var session = TranscriptSession(
+            title: "Planning sync",
+            startedAt: startedAt,
+            endedAt: startedAt.addingTimeInterval(600),
+            status: .ready,
+            segments: segments,
+            speakerNames: speakerNames,
+            diarizationEngine: topology == .automatic ? .sortformerHybrid : .fluidAudioVBx,
+            captureTopology: topology
+        )
+        session.userEdits = TranscriptFormatter.format(session)
+        return session
+    }
+
     static let appliedCallContext = AppliedCallContext(
         context: CallContext(participantNames: ["Sam"], vocabulary: ["tracker"], meetingPurpose: "Review the launch checklist"),
         appliedAt: startedAt.addingTimeInterval(-60),
@@ -1635,7 +1691,188 @@ struct RetranscriptionToolTests {
         #expect(report.result == "staged", "\(report.failures)")
         #expect(report.mapping == ["me": "Me", "remote-1": "Sam"])
         #expect(report.votes.first { $0.newSpeakerID == "me" }?.method == "pipeline")
+        #expect(report.votes.first { $0.newSpeakerID == "me" }?.unassignedCountsAsMe == true)
         #expect(report.topologyChange != nil)
+    }
+
+    // The saved session heard two named people on the microphone; the re-run hears one
+    // voice there, as VBx can when it merges a room, so it is "me". Neither saved voice
+    // has 90% of its overlap, and taking the user's name would label the colleague's
+    // line as the user's, so nothing is staged. A legacy In person session, whose
+    // microphone voices are remote-N, fails the same way.
+    @Test func microphoneVoiceThatMergesNamedVoicesIsNotStaged() async throws {
+        let firstLine = "let us walk through the launch checklist before lunch"
+        let secondLine = "I can take the second half of the list today"
+        let remoteLine = "sounds good I will share the tracker in a minute"
+        let recovered = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1, speaker: "me"),
+                Synthetic.segment(.me, secondLine, at: 6, speaker: "me"),
+                Synthetic.segment(.others, remoteLine, at: 12, speaker: "remote-1"),
+            ],
+            speakerNames: ["me": "Me", "remote-1": "Speaker 1"]
+        )
+        let automatic = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1, speaker: "room-1"),
+                Synthetic.segment(.me, secondLine, at: 6, speaker: "room-2"),
+                Synthetic.segment(.others, remoteLine, at: 12, speaker: "remote-3"),
+            ],
+            speakerNames: ["room-1": "Alex", "room-2": "Jordan", "remote-3": "Sam"]
+        )
+        let inPerson = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1, speaker: "remote-1"),
+                Synthetic.segment(.me, secondLine, at: 6, speaker: "remote-2"),
+            ],
+            speakerNames: ["remote-1": "Alex", "remote-2": "Jordan"],
+            topology: .inPerson
+        )
+
+        for (original, merged) in [(automatic, "room-2"), (inPerson, "remote-2")] {
+            let root = try Synthetic.temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let report = await Synthetic.stage(recovered: recovered, original: original, in: root)
+
+            #expect(report.result == "failed")
+            #expect(report.failures.contains { $0.hasPrefix("me -> \(merged): share") }, "\(report.failures)")
+            let vote = try #require(report.votes.first { $0.newSpeakerID == "me" })
+            #expect(vote.winningOldSpeakerID == merged)
+            // Nine words of the first line against ten of the second, 0.32 s each.
+            #expect(abs((vote.share ?? 1) - 10.0 / 19.0) < 1e-9)
+            #expect(vote.unassignedCountsAsMe == false)
+            #expect(report.verification == nil)
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("stage").path))
+        }
+    }
+
+    // A re-run "me" whose overlap is 90% with one named speaker other than the saved
+    // "me" takes that speaker's name, as any new speaker does: the one microphone voice
+    // of an In person session, or a room voice that did nearly all the talking.
+    @Test func microphoneVoiceMatchedWithAnotherNamedSpeakerTakesItsName() async throws {
+        let firstLine = "let us walk through the launch checklist before lunch"
+        let secondLine = "I can take the second half of the list today"
+        let remoteLine = "sounds good I will share the tracker in a minute"
+        let inPerson = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1, speaker: "remote-1"),
+                Synthetic.segment(.me, secondLine, at: 6, speaker: "remote-1"),
+            ],
+            speakerNames: ["remote-1": "Dana"],
+            topology: .inPerson
+        )
+        let recoveredInPerson = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1, speaker: "me"),
+                Synthetic.segment(.me, secondLine, at: 6, speaker: "me"),
+            ],
+            speakerNames: ["me": "Me"]
+        )
+        // Nineteen words from Alex and one from Jordan: 19/20 of the overlap is Alex's.
+        let dominant = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1, speaker: "room-1"),
+                Synthetic.segment(.me, secondLine, at: 6, speaker: "room-1"),
+                Synthetic.segment(.me, "right", at: 10.5, speaker: "room-2"),
+                Synthetic.segment(.others, remoteLine, at: 12, speaker: "remote-3"),
+            ],
+            speakerNames: ["room-1": "Alex", "room-2": "Jordan", "remote-3": "Sam"]
+        )
+        let recoveredDominant = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1, speaker: "me"),
+                Synthetic.segment(.me, secondLine, at: 6, speaker: "me"),
+                Synthetic.segment(.me, "right", at: 10.5, speaker: "me"),
+                Synthetic.segment(.others, remoteLine, at: 12, speaker: "remote-1"),
+            ],
+            speakerNames: ["me": "Me", "remote-1": "Speaker 1"]
+        )
+
+        for (original, recovered, winner, mapping) in [
+            (inPerson, recoveredInPerson, "remote-1", ["me": "Dana"]),
+            (dominant, recoveredDominant, "room-1", ["me": "Alex", "remote-1": "Sam"]),
+        ] {
+            let root = try Synthetic.temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let report = await Synthetic.stage(recovered: recovered, original: original, in: root)
+
+            #expect(report.result == "staged", "\(report.failures)")
+            #expect(report.mapping == mapping)
+            let vote = try #require(report.votes.first { $0.newSpeakerID == "me" })
+            #expect(vote.method == "overlap")
+            #expect(vote.winningOldSpeakerID == winner)
+            #expect((vote.share ?? 0) >= 0.9)
+            #expect(report.verification?.namesHaveOverlapShare == true)
+            #expect(report.verification?.allPassed == true)
+            let staged = try #require(try await Synthetic.staged(original.id, in: root))
+            #expect(staged.userEdits?.contains("\(mapping["me"]!): I can take the second half of the list today") == true)
+        }
+    }
+
+    // Microphone words the saved session left without a speaker read "Me" when it
+    // treated the microphone as the user alone, so they count for a new "me". When it
+    // heard several people there they read "Speaker", and a "me" matched mostly with
+    // them is not staged.
+    @Test func unassignedMicrophoneWordsCountAsMeOnlyWhenTheSavedMicrophoneWasTheUser() async throws {
+        let firstLine = "let us walk through the launch checklist before lunch"
+        let secondLine = "I can take the second half of the list today"
+        let remoteLine = "sounds good I will share the tracker in a minute"
+        let recovered = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1, speaker: "me"),
+                Synthetic.segment(.me, "right", at: 5, speaker: "me"),
+                Synthetic.segment(.me, secondLine, at: 6, speaker: "me"),
+                Synthetic.segment(.me, "sure", at: 10.5, speaker: "me"),
+                Synthetic.segment(.others, remoteLine, at: 12, speaker: "remote-1"),
+            ],
+            speakerNames: ["me": "Me", "remote-1": "Speaker 1"]
+        )
+
+        // One voice on the microphone: nine words from "me", twelve with no speaker.
+        let oneVoice = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1, speaker: "me"),
+                Synthetic.segment(.me, "right", at: 5),
+                Synthetic.segment(.me, secondLine, at: 6),
+                Synthetic.segment(.me, "sure", at: 10.5),
+                Synthetic.segment(.others, remoteLine, at: 12, speaker: "remote-1"),
+            ],
+            speakerNames: ["me": "Alex", "remote-1": "Sam"]
+        )
+        #expect(TranscriptFormatter.microphoneFallbackLabel(for: oneVoice) == "Me")
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let report = await Synthetic.stage(recovered: recovered, original: oneVoice, in: root)
+        #expect(report.result == "staged", "\(report.failures)")
+        #expect(report.mapping == ["me": "Alex", "remote-1": "Sam"])
+        let vote = try #require(report.votes.first { $0.newSpeakerID == "me" })
+        #expect(vote.method == "saved me")
+        #expect(vote.unassignedCountsAsMe == true)
+        #expect(vote.winningOldSpeakerID == "me")
+        #expect(abs((vote.share ?? 0) - 1) < 1e-12)
+        #expect(report.verification?.meSpeakerKeepsSavedName == true)
+        #expect(report.verification?.allPassed == true)
+
+        // Two named voices, each with one word, and the rest with no speaker.
+        let room = Synthetic.session(
+            [
+                Synthetic.segment(.me, firstLine, at: 1),
+                Synthetic.segment(.me, "right", at: 5, speaker: "room-1"),
+                Synthetic.segment(.me, secondLine, at: 6),
+                Synthetic.segment(.me, "sure", at: 10.5, speaker: "room-2"),
+                Synthetic.segment(.others, remoteLine, at: 12, speaker: "remote-3"),
+            ],
+            speakerNames: ["room-1": "Alex", "room-2": "Jordan", "remote-3": "Sam"]
+        )
+        #expect(TranscriptFormatter.microphoneFallbackLabel(for: room) == "Speaker")
+        let roomRoot = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: roomRoot) }
+        let roomReport = await Synthetic.stage(recovered: recovered, original: room, in: roomRoot)
+        #expect(roomReport.result == "failed")
+        #expect(roomReport.failures.contains { $0.hasPrefix("me: most overlap is with unassigned old words") }, "\(roomReport.failures)")
+        #expect(roomReport.votes.first { $0.newSpeakerID == "me" }?.unassignedCountsAsMe == false)
     }
 
     // Coaching, the applied call context and the speaker count come from the user or
