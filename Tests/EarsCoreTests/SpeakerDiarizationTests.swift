@@ -245,6 +245,62 @@ import Testing
     #expect(aligned[0].speakerAssignment?.confidence == .low)
 }
 
+// The segment bridge also fills an uncovered segment that the nearest-range
+// rule leaves unknown. Here Whisper stretched the words on either side over
+// the pause, and the ranges cover only their far ends, so no range lies within
+// reach of the middle segment.
+@Test(arguments: [AudioSource.others, .me])
+func uncoveredSegmentBridgesBetweenStretchedWordsOfOneSpeaker(source: AudioSource) {
+    func segment(_ text: String, from start: TimeInterval, to end: TimeInterval) -> TranscriptSegment {
+        TranscriptSegment(
+            source: source,
+            startOffset: start,
+            endOffset: end,
+            text: text,
+            isFinal: true,
+            words: [TranscriptWord(text: text, startOffset: start, endOffset: end, probability: 0.9)]
+        )
+    }
+    let segments = [
+        segment("Before", from: 0, to: 0.9),
+        segment("uh", from: 1.5, to: 1.7),
+        segment("After", from: 2.3, to: 3),
+    ]
+    let ranges = [
+        // Ends 1.2 s before "uh".
+        DiarizationRange(speakerID: "remote-1", startOffset: 0, endOffset: 0.3, qualityScore: 0.9),
+        // Starts 1.1 s after it.
+        DiarizationRange(speakerID: "remote-1", startOffset: 2.8, endOffset: 3, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align(segments, tracks: [source: ranges])
+
+    #expect(aligned.map(\.text) == ["Before uh After"])
+    #expect(aligned.first?.speakerAssignment?.speakerID == "remote-1")
+    #expect(aligned.first?.speakerAssignment?.confidence == .low)
+    #expect(aligned.first?.speakerAssignment?.isUnknown == false)
+}
+
+// Inside one Whisper segment, bridgeUncoveredWords fills only a single
+// uncovered word. A run of two between words of one speaker splits into a
+// segment of its own, which the segment bridge fills with doubt.
+@Test(arguments: [AudioSource.others, .me])
+func uncoveredInteriorRunBridgesWithinItsSegment(source: AudioSource) {
+    // Words at 10.0, 10.4, 10.8 and 11.2 s; "we did" runs 10.4-11.12 s.
+    let line = spoken(source, "so we did it", at: 10)
+    let ranges = [
+        DiarizationRange(speakerID: "remote-1", startOffset: 9.9, endOffset: 10.35, qualityScore: 0.9),
+        DiarizationRange(speakerID: "remote-1", startOffset: 11.15, endOffset: 11.6, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([line], tracks: [source: ranges])
+
+    #expect(aligned.map(\.text) == ["so we did it"])
+    #expect(aligned.first?.speakerAssignment?.speakerID == "remote-1")
+    #expect(aligned.first?.speakerAssignment?.confidence == .low)
+    #expect(aligned.first?.speakerAssignment?.isUnknown == false)
+}
+
 /// Words spoken one every `step` seconds, starting at `start`, with Whisper's leading spaces.
 private func spokenWords(_ text: String, from start: TimeInterval, step: TimeInterval = 0.4) -> [TranscriptWord] {
     text.split(separator: " ").enumerated().map { index, word in
