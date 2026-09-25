@@ -1416,7 +1416,7 @@ private struct CallContextEditorSheet: View {
                                     .stroke(.quaternary)
                             }
                     }
-                    Text("Purpose, outcomes, and instructions stay structured and local. They are limited to 8,000 Unicode scalar values per field, with longer input truncated. They are not sent to Whisper or included in transcript exports.")
+                    Text("Purpose, outcomes, and instructions are kept with the session for coaching. They are limited to 8,000 Unicode scalar values per field, with longer input truncated. They are not sent to Whisper or included in transcript exports.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
