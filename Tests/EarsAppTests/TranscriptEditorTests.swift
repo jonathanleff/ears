@@ -465,6 +465,10 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     #expect(!harness.editor.undoManager.canUndo)
 }
 
+/// The old session's model text must not outlive its session: loading
+/// another one forgets text waiting for a composition and the commit that
+/// would apply it. (What the editor reports while it loads is covered by the
+/// test above and, through the model, by the one below.)
 @MainActor
 @Test func loadingAnotherSessionDropsTextWaitingForAComposition() async throws {
     let harness = EditorHarness()
@@ -487,6 +491,68 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     harness.endEvent()
     #expect(harness.text == other)
     #expect(harness.log.texts.isEmpty)
+}
+
+@MainActor
+@Test func switchingSessionsWhileComposingLeavesTheNextSessionsTextAlone() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let first = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(source: .others, startOffset: 1, endOffset: 3, text: "first synthetic session", isFinal: true),
+    ])
+    let second = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(source: .others, startOffset: 2, endOffset: 4, text: "second synthetic session", isFinal: true),
+    ])
+    try await store.save(first)
+    try await store.save(second)
+    let model = AppModel(sessionStore: store, automaticallyBootstrap: false)
+    model.selectHistory(first)
+
+    // The editor wired to the model as the transcript window wires it.
+    let harness = EditorHarness(text: model.editedTranscript)
+    func render() {
+        harness.update(
+            text: model.editedTranscript,
+            documentID: model.currentSession?.id,
+            isEditable: model.canEditTranscript
+        )
+    }
+    harness.editor.onEdit = { model.setTranscriptFromEditor($0) }
+    render()
+    let firstText = model.editedTranscript
+    #expect(harness.text == firstText)
+
+    // An input method is composing at the end of the first session's text...
+    harness.window.makeFirstResponder(harness.editor.textView)
+    harness.editor.textView.setSelectedRange(NSRange(location: (firstText as NSString).length, length: 0))
+    harness.editor.textView.setMarkedText(
+        " ka",
+        selectedRange: NSRange(location: 3, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0)
+    )
+
+    // ...when the second session opens. SwiftUI makes it current before the
+    // editor loads its text, so anything the editor reports while loading
+    // would become the second session's edits.
+    model.selectHistory(second)
+    let secondText = model.editedTranscript
+    #expect(secondText.contains("second synthetic session"))
+    render()
+    #expect(model.editedTranscript == secondText)
+    #expect(harness.text == secondText)
+
+    // Nor later, once the end of the composition has had its turn and the
+    // window has drawn again.
+    try await Task.sleep(for: .milliseconds(50))
+    harness.endEvent()
+    render()
+    #expect(model.currentSession?.id == second.id)
+    #expect(model.editedTranscript == secondText)
+    #expect(harness.text == secondText)
+    try await model.flushTranscriptEdits()
+    #expect(try await store.session(id: second.id)?.userEdits.map { $0.contains("first synthetic") } != true)
+    #expect(try await store.session(id: first.id)?.userEdits.map { $0.contains(" ka") } != true)
 }
 
 @MainActor
