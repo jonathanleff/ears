@@ -1397,7 +1397,7 @@ private struct CallContextEditorSheet: View {
                         placeholder: "XCODA\nWhisperKit\nProject Atlas",
                         text: $vocabulary
                     )
-                    Text("Only participant names and vocabulary guide local transcription. Each list keeps up to 128 entries and 128 Unicode scalar values per entry; duplicate entries are removed and longer input is truncated.")
+                    Text("Names and vocabulary are kept with the session for coaching and do not change transcription. Each list keeps up to 128 entries and 128 Unicode scalar values per entry; duplicate entries are removed and longer input is truncated.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

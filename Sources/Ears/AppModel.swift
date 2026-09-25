@@ -935,7 +935,7 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await transcriber.load(modelFolder: modelFolder)
-                await transcriber.reset(context: appliedContext?.context)
+                await transcriber.reset()
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 let diarizationPreparationWarning = await prepareDiarizersForSession()
                 let urls = try await store.audioURLs(for: session.id)
@@ -1727,7 +1727,7 @@ final class AppModel: ObservableObject {
                     throw RecoveryOperationError.noReadableAudio
                 }
                 try await transcriber.load(modelFolder: modelFolder)
-                await transcriber.reset(context: record.session.appliedCallContext?.context)
+                await transcriber.reset()
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 let diarizationPreparationWarning = await prepareDiarizersForSession()
                 let microphoneURL = URL(fileURLWithPath: record.microphoneAudioPath)

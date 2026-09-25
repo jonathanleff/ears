@@ -21,34 +21,9 @@ public struct TranscriptionFinalization: Sendable {
     }
 }
 
-struct TranscriptionPromptState {
-    private(set) var tokensBySource: [AudioSource: [Int]] = [:]
-
-    mutating func reset(
-        context: CallContext?,
-        tokenize: (AudioSource, String) -> (tokens: [Int], specialTokenBegin: Int)?
-    ) {
-        tokensBySource.removeAll()
-        guard let prompt = context?.transcriptionPrompt else { return }
-        for source in AudioSource.allCases {
-            guard let encoded = tokenize(source, prompt) else { continue }
-            let filtered = LocalTranscriptionService.filteredPromptTokens(
-                encoded.tokens,
-                specialTokenBegin: encoded.specialTokenBegin
-            )
-            if !filtered.isEmpty { tokensBySource[source] = filtered }
-        }
-    }
-
-    func decodingOptions(for source: AudioSource) -> DecodingOptions {
-        LocalTranscriptionService.decodingOptions(promptTokens: tokensBySource[source])
-    }
-}
-
 actor LocalTranscriptionService {
     static let modelName = "large-v3-v20240930_626MB"
     static let sampleRate = 16_000
-    static let maximumPromptTokenCount = (Constants.maxTokenContext / 2) - 1
 
     private var engines: [AudioSource: WhisperKit] = [:]
     private var windows: [AudioSource: RollingAudioWindow] = [
@@ -71,7 +46,6 @@ actor LocalTranscriptionService {
     private var diagnosticRecords: [SegmentDiagnostics] = []
     private let modelDirectory: URL
     private var loadedFolder: URL?
-    private var promptState = TranscriptionPromptState()
 
     init(modelDirectory: URL) {
         self.modelDirectory = modelDirectory
@@ -114,7 +88,7 @@ actor LocalTranscriptionService {
         loadedFolder = modelFolder
     }
 
-    func reset(context: CallContext? = nil) async {
+    func reset() async {
         isFinalizing = true
         for source in AudioSource.allCases {
             await waitForActiveDecode(source: source)
@@ -133,32 +107,24 @@ actor LocalTranscriptionService {
         decodeWaiters.removeAll()
         stabilizer = SegmentStabilizer(overlap: 2)
         diagnosticRecords.removeAll()
-        promptState.reset(context: context) { [engines] source, prompt in
-            guard let tokenizer = engines[source]?.tokenizer else { return nil }
-            return (
-                tokenizer.encode(text: prompt),
-                tokenizer.specialTokens.specialTokenBegin
-            )
-        }
         isFinalizing = false
     }
 
-    nonisolated static func filteredPromptTokens(
-        _ tokens: [Int],
-        specialTokenBegin: Int,
-        maximumCount: Int = maximumPromptTokenCount
-    ) -> [Int] {
-        guard maximumCount > 0 else { return [] }
-        return Array(tokens.filter { $0 >= 0 && $0 < specialTokenBegin }.suffix(maximumCount))
-    }
-
-    nonisolated static func decodingOptions(promptTokens: [Int]?) -> DecodingOptions {
+    /// Options shared by the live decodes and the whole-file pass.
+    ///
+    /// `promptTokens` stays unset, so call context never reaches Whisper: WhisperKit 1.1.0
+    /// mis-decodes any prompt. `TimestampRulesFilter.sampleBegin(for:)` looks for the
+    /// transcribe token only in the first three decoder tokens, which a prompt pushes out
+    /// of range, so the timestamp rules switch off and segments become window-long loops.
+    /// Word-alignment rows are read at the wrong offset, and more windows fail the
+    /// first-token log-probability check and come back empty. Revisit once WhisperKit
+    /// fixes these upstream.
+    nonisolated static func decodingOptions() -> DecodingOptions {
         DecodingOptions(
             language: "en",
             temperatureFallbackCount: 2,
             skipSpecialTokens: true,
             wordTimestamps: true,
-            promptTokens: promptTokens?.isEmpty == false ? promptTokens : nil,
             suppressBlank: true,
             logProbThreshold: -1,
             noSpeechThreshold: nil,
@@ -289,7 +255,7 @@ actor LocalTranscriptionService {
             let timeline = RecoveryAudioInspector.activityTimeline(at: url)
             let results = try await engine.transcribe(
                 audioPath: url.path,
-                decodeOptions: promptState.decodingOptions(for: source)
+                decodeOptions: Self.decodingOptions()
             )
             let processingLatency = ProcessInfo.processInfo.systemUptime - startedAt
             for segment in results.flatMap(\.segments) {
@@ -364,7 +330,7 @@ actor LocalTranscriptionService {
         let decodedThrough = windowStart + Double(window.count) / Double(Self.sampleRate)
         let latestAudioTime = latestTimes[source] ?? decodedThrough
         let gateAnalysis = latestGateAnalysis[source]
-        let options = promptState.decodingOptions(for: source)
+        let options = Self.decodingOptions()
         let startedAt = ProcessInfo.processInfo.systemUptime
         let results: [TranscriptionResult]
         do {
