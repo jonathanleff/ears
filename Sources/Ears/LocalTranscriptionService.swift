@@ -231,15 +231,20 @@ actor LocalTranscriptionService {
 
         let authoritativeStart = ProcessInfo.processInfo.systemUptime
         do {
-            let authoritative = try await recover(
+            let authoritative = try await wholeFilePass(
                 microphoneURL: microphoneAudioURL,
                 systemURL: systemAudioURL
             )
             latencies["authoritative-pass"] = ProcessInfo.processInfo.systemUptime - authoritativeStart
+            let reconciled = transcriptReconciler.reconcile(
+                stabilized: live,
+                authoritative: authoritative.segments
+            )
             return TranscriptionFinalization(
-                segments: transcriptReconciler.reconcile(
-                    stabilized: live,
-                    authoritative: authoritative
+                segments: Self.removingGapFillWithoutActivity(
+                    from: reconciled,
+                    authoritative: authoritative.segments,
+                    timelines: authoritative.activityTimelines
                 ),
                 usedAuthoritativePass: true,
                 warning: nil,
@@ -269,7 +274,18 @@ actor LocalTranscriptionService {
     }
 
     func recover(microphoneURL: URL?, systemURL: URL?) async throws -> [TranscriptSegment] {
+        try await wholeFilePass(microphoneURL: microphoneURL, systemURL: systemURL).segments
+    }
+
+    /// The accepted whole-file segments, and the activity timeline measured on each
+    /// track the pass decoded. A track whose recovery audio could not be analyzed has
+    /// no timeline.
+    private func wholeFilePass(
+        microphoneURL: URL?,
+        systemURL: URL?
+    ) async throws -> (segments: [TranscriptSegment], activityTimelines: [AudioSource: AudioActivityTimeline]) {
         var recovered: [TranscriptSegment] = []
+        var timelines: [AudioSource: AudioActivityTimeline] = [:]
         var readableSourceCount = 0
         for (source, url) in [(AudioSource.me, microphoneURL), (.others, systemURL)] {
             guard let url else { continue }
@@ -280,6 +296,7 @@ actor LocalTranscriptionService {
             // is where Whisper invents text. Measure activity independently so the
             // same evidence gates both passes.
             let timeline = RecoveryAudioInspector.activityTimeline(at: url)
+            timelines[source] = timeline
             let results = try await engine.transcribe(
                 audioPath: url.path,
                 decodeOptions: Self.recoveryDecodingOptions()
@@ -349,7 +366,37 @@ actor LocalTranscriptionService {
             }
         }
         guard readableSourceCount > 0 else { throw LocalTranscriptionError.noRecoveryAudio }
-        return recovered.sorted { $0.startOffset < $1.startOffset }
+        return (recovered.sorted { $0.startOffset < $1.startOffset }, timelines)
+    }
+
+    /// Removes live text that the reconciler kept in the whole-file pass's gaps when
+    /// the whole-file pass's activity timeline for its track shows too little activity
+    /// under it: the check `recover` applies to whole-file text, with the same padding
+    /// and per-word requirement, on the same recovery audio. The live gate runs on
+    /// capture chunks and can open where the gate over the retained audio stays closed.
+    ///
+    /// The check runs on what the reconciler kept, not on whole live segments, because
+    /// a live segment that straddles whole-file coverage keeps only its uncovered
+    /// words, and those can lie on silence while the rest of the segment does not.
+    /// Whole-file segments, and live text on a track without a timeline, are kept.
+    nonisolated static func removingGapFillWithoutActivity(
+        from reconciled: [TranscriptSegment],
+        authoritative: [TranscriptSegment],
+        timelines: [AudioSource: AudioActivityTimeline]
+    ) -> [TranscriptSegment] {
+        let authoritativeIDs = Set(authoritative.map(\.id))
+        return reconciled.filter { segment in
+            guard !authoritativeIDs.contains(segment.id),
+                  let activeAudioDuration = activeAudioDuration(
+                      in: timelines[segment.source],
+                      startOffset: segment.startOffset,
+                      endOffset: segment.endOffset
+                  )
+            else { return true }
+            return activeAudioDuration >= TranscriptionConfidencePolicy.requiredActiveAudioDuration(
+                wordCount: wordCount(segment.text)
+            )
+        }
     }
 
     /// Applies `DecodeWindowSeamFilter` to one whole-file segment. Returns nil when
