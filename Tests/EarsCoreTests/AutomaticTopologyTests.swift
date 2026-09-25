@@ -366,3 +366,111 @@ private let remoteSentence =
     #expect(outcome.segments == [room])
     #expect(outcome.ranges.isEmpty)
 }
+
+// A remote reply the microphone heard through the speakers at the end of my
+// Whisper segment. One word is too short a phrase for the echo filter, and the
+// diarizer put only its start in the echo cluster, so the echo-speaker pass
+// keeps it too. With the echo cluster dropped, my range is the only one left
+// on the microphone near it, but the reply stays unknown instead of joining
+// my line as "Me?".
+@Test func echoedReplyAtTheEndOfMyLineStaysUnknownWhenTheEchoClusterIsDropped() {
+    let remote = spoken(.others, remoteSentence, at: 10)
+    let echo = spoken(.me, remoteSentence, at: 10.3)
+    // Words at 20.0, 20.4, 20.8 and 21.2 s; the echoed "okay" runs 21.2-21.52 s.
+    let mine = spoken(.me, "does that work okay", at: 20)
+    // 20.9-21.22 s on system audio, 0.3 s before its echo.
+    let reply = spoken(.others, "okay", at: 20.9)
+    let filtered = RemoteEchoFilter.filter([remote, echo, mine, reply])
+
+    let outcome = SessionSpeakerAttribution.attribute(
+        filtered.segments,
+        tracks: [
+            .others: TrackDiarization(
+                ranges: [
+                    DiarizationRange(speakerID: "x", startOffset: 9.9, endOffset: 16, qualityScore: 0.9),
+                    DiarizationRange(speakerID: "x", startOffset: 20.85, endOffset: 21.25, qualityScore: 0.9),
+                ],
+                isAuthoritative: true
+            ),
+            .me: TrackDiarization(
+                ranges: [
+                    DiarizationRange(speakerID: "echo", startOffset: 10.3, endOffset: 16.3, qualityScore: 0.9),
+                    DiarizationRange(speakerID: "local", startOffset: 19.9, endOffset: 21.05, qualityScore: 0.9),
+                    // Covers the start of the echoed "okay"; its midpoint is 21.36 s.
+                    DiarizationRange(speakerID: "echo", startOffset: 21.15, endOffset: 21.34, qualityScore: 0.9),
+                ],
+                isAuthoritative: true
+            ),
+        ],
+        topology: .automatic,
+        echo: filtered
+    )
+
+    #expect(filtered.trackOffset != nil)
+    #expect(outcome.echoSpeakerCount == 1)
+    #expect(TranscriptFormatter.format(outcome.segments, diarizedSources: [.others, .me]) == """
+    [00:10] Speaker 1: \(remoteSentence)
+    [00:20] Me: does that work
+    [00:20] Speaker 1: okay
+    [00:21] Unknown Speaker?: okay
+    """)
+}
+
+// When the diarizer merged the echo with my voice into one cluster, there is
+// no echo range to compete. Short remote replies the microphone heard while the
+// system track carried them, at the end of my segment or as a segment of
+// their own, still stay unknown. My own uncovered first word, while the system
+// track is silent, joins my line as before.
+@Test func echoedRepliesStayUnknownWhileMyOwnEdgeWordsJoinMyLine() {
+    let remote = spoken(.others, remoteSentence, at: 10)
+    let echo = spoken(.me, remoteSentence, at: 10.3)
+    // The echoed "okay" runs 21.2-21.52 s.
+    let mine = spoken(.me, "does that work okay", at: 20)
+    let reply = spoken(.others, "okay", at: 20.9)
+    // Runs 24.0-25.52 s.
+    let request = spoken(.me, "can you send it", at: 24)
+    // 25.8-26.52 s on system audio; its echo runs 26.1-26.82 s, 0.5 s after my range.
+    let answer = spoken(.others, "sounds good", at: 25.8)
+    let echoedAnswer = spoken(.me, "sounds good", at: 26.1)
+    // "so" runs 30.0-30.32 s, before my range.
+    let plan = spoken(.me, "so then we ship it", at: 30)
+    let filtered = RemoteEchoFilter.filter([remote, echo, mine, reply, request, answer, echoedAnswer, plan])
+
+    let outcome = SessionSpeakerAttribution.attribute(
+        filtered.segments,
+        tracks: [
+            .others: TrackDiarization(
+                ranges: [
+                    DiarizationRange(speakerID: "x", startOffset: 9.9, endOffset: 16, qualityScore: 0.9),
+                    DiarizationRange(speakerID: "x", startOffset: 20.85, endOffset: 21.25, qualityScore: 0.9),
+                    DiarizationRange(speakerID: "x", startOffset: 25.75, endOffset: 26.6, qualityScore: 0.9),
+                ],
+                isAuthoritative: true
+            ),
+            .me: TrackDiarization(
+                ranges: [
+                    DiarizationRange(speakerID: "a", startOffset: 10.3, endOffset: 16.3, qualityScore: 0.9),
+                    DiarizationRange(speakerID: "a", startOffset: 19.9, endOffset: 21.05, qualityScore: 0.9),
+                    DiarizationRange(speakerID: "a", startOffset: 23.9, endOffset: 25.6, qualityScore: 0.9),
+                    DiarizationRange(speakerID: "a", startOffset: 30.35, endOffset: 32, qualityScore: 0.9),
+                ],
+                isAuthoritative: true
+            ),
+        ],
+        topology: .automatic,
+        echo: filtered
+    )
+
+    #expect(filtered.trackOffset != nil)
+    #expect(outcome.echoSpeakerCount == 0)
+    #expect(TranscriptFormatter.format(outcome.segments, diarizedSources: [.others, .me]) == """
+    [00:10] Speaker 1: \(remoteSentence)
+    [00:20] Me: does that work
+    [00:20] Speaker 1: okay
+    [00:21] Unknown Speaker?: okay
+    [00:24] Me: can you send it
+    [00:25] Speaker 1: sounds good
+    [00:26] Unknown Speaker?: sounds good
+    [00:30] Me?: so then we ship it
+    """)
+}
