@@ -168,14 +168,18 @@ public struct TranscriptReconciler: Sendable {
     /// Whitespace tokens of the segment text, each paired with the decoder
     /// words that spell it. WhisperKit's words do not always split where the
     /// text does (" well" + "-known" for "well-known"), so words are consumed
-    /// until their normalized spellings concatenate to the token's. When the two
-    /// cannot be aligned, no token carries timing and callers fall back to
-    /// evenly spaced estimates.
+    /// until their normalized spellings concatenate to the token's. It also
+    /// leaves some punctuation as a word of its own (" 20" + "%" for "20%");
+    /// such a word goes to the token whose text ends with it, not the next one.
+    /// When the two cannot be aligned, no token carries timing and callers fall
+    /// back to evenly spaced estimates.
     private func tokens(_ segment: TranscriptSegment) -> [Token] {
         let raw = segment.text.split(whereSeparator: \.isWhitespace).map(String.init)
         let untimed = raw.map { Token(raw: $0, key: normalize($0), words: []) }
         let pieces = segment.words.flatMap { word in
-            word.text.split(whereSeparator: \.isWhitespace).map { (key: normalize(String($0)), word: word) }
+            word.text.split(whereSeparator: \.isWhitespace).map {
+                (text: String($0), key: normalize(String($0)), word: word)
+            }
         }
         guard !pieces.isEmpty else { return untimed }
         var result: [Token] = []
@@ -197,6 +201,16 @@ public struct TranscriptReconciler: Sendable {
                     guard key.hasPrefix(spelled) else { return untimed }
                 }
                 guard spelled == key else { return untimed }
+                var trailing = Substring(unspelledSuffix(text))
+                let spelledTrailing = unspelledSuffix(pieces[next - 1].text)
+                if trailing.hasPrefix(spelledTrailing) {
+                    trailing = trailing.dropFirst(spelledTrailing.count)
+                    while next < pieces.count, pieces[next].key.isEmpty, trailing.hasPrefix(pieces[next].text) {
+                        trailing = trailing.dropFirst(pieces[next].text.count)
+                        words.append(pieces[next].word)
+                        next += 1
+                    }
+                }
             }
             result.append(Token(raw: text, key: key, words: words.reduce(into: []) { unique, word in
                 if unique.last != word { unique.append(word) }
@@ -207,9 +221,18 @@ public struct TranscriptReconciler: Sendable {
     }
 
     private func normalize(_ text: String) -> String {
-        String(text.lowercased().unicodeScalars.filter {
-            CharacterSet.alphanumerics.contains($0) || $0 == "'" || $0 == "\u{2019}"
-        })
+        String(text.lowercased().unicodeScalars.filter(isSpelled))
+    }
+
+    private func isSpelled(_ scalar: Unicode.Scalar) -> Bool {
+        CharacterSet.alphanumerics.contains(scalar) || scalar == "'" || scalar == "\u{2019}"
+    }
+
+    /// The characters after the last one `normalize` keeps: "%," for "20%,".
+    private func unspelledSuffix(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        guard let last = scalars.lastIndex(where: isSpelled) else { return text }
+        return String(scalars[scalars.index(after: last)...])
     }
 
     /// `count + 1` boundaries dividing the segment evenly between its tokens.

@@ -10,10 +10,11 @@ import Testing
 typealias TimedWord = (text: String, start: Double, end: Double)
 
 /// A decoded segment shaped like WhisperKit output: every word after the first
-/// carries a leading space, except a continuation such as "-known".
+/// carries a leading space, except a continuation such as "-known" or a "%"
+/// that WhisperKit leaves as a word of its own.
 private func decoded(_ words: [TimedWord]) -> TranscriptSegment {
     let texts = words.enumerated().map { index, word in
-        (index == 0 || word.text.hasPrefix("-") ? "" : " ") + word.text
+        (index == 0 || word.text.hasPrefix("-") || word.text.hasPrefix("%") ? "" : " ") + word.text
     }
     return TranscriptSegment(
         source: .others,
@@ -103,6 +104,54 @@ func liveCopyOfABoundaryWordIsDropped(previous: TimedWord, stretched: TimedWord,
     let kept = gap[1]
     #expect(kept.words.map(\.text) == [" A", " well", "-known", " issue."])
     #expect(kept.startOffset == 11.70 && kept.endOffset == 12.60)
+}
+
+/// WhisperKit makes "%" a decoder word of its own (" 20" + "%"). It belongs to
+/// the token "20%", not to whichever token follows, so a fragment boundary next
+/// to it neither loses the sign nor moves it into the next fragment.
+@Test func aPercentSignStaysWithItsNumberAtAFragmentBoundary() {
+    let earlier = decoded([("Okay.", 8.00, 8.40)])
+    let reconciler = TranscriptReconciler()
+
+    // Only the number is live text; the whole-file pass covers what follows.
+    let tail = decoded([("of", 13.20, 13.35), ("the", 13.35, 13.50), ("total.", 13.50, 13.90)])
+    let live = decoded([
+        ("roughly", 11.60, 11.90), ("20", 11.90, 12.30), ("%", 12.30, 12.60),
+        ("of", 13.20, 13.35), ("the", 13.35, 13.50), ("total.", 13.50, 13.90),
+    ])
+    #expect(live.text == "roughly 20% of the total.")
+    let number = reconciler.reconcile(stabilized: [live], authoritative: [earlier, tail])
+    #expect(number.map(\.text) == ["Okay.", "roughly 20%", "of the total."])
+    #expect(number[1].words.map(\.text) == ["roughly", " 20", "%"])
+    #expect(number[1].endOffset == 12.60)
+
+    // The same at the end of a live segment.
+    let lead = decoded([("It", 9.60, 9.80), ("is", 9.80, 10.20)])
+    let end = reconciler.reconcile(
+        stabilized: [decoded([("is", 9.80, 10.20), ("20", 11.00, 11.40), ("%", 11.40, 11.70)])],
+        authoritative: [lead]
+    )
+    #expect(end.map(\.text) == ["It is", "20%"])
+    #expect(end[1].words.map(\.text) == [" 20", "%"])
+    #expect(end[1].endOffset == 11.70)
+}
+
+/// When the whole-file text ends on "20%", the live words after it neither take
+/// the "%" nor have their start dragged back to it, which could also move a
+/// real word's midpoint into coverage and drop it.
+@Test(arguments: [(13.40, 13.70), (13.10, 13.30)])
+func liveWordsAfterAPercentSignKeepTheirOwnTimings(start: Double, end: Double) {
+    let number = decoded([("roughly", 11.60, 11.90), ("20", 11.90, 12.30), ("%", 12.30, 12.60)])
+    let later = decoded([("Right.", 16.00, 16.40)])
+    let live = decoded([
+        ("roughly", 11.60, 11.90), ("20", 11.90, 12.30), ("%", 12.30, 12.60),
+        ("of", start, end), ("them.", end, end + 0.40),
+    ])
+    let result = TranscriptReconciler().reconcile(stabilized: [live], authoritative: [number, later])
+    #expect(result.map(\.text) == ["roughly 20%", "of them.", "Right."])
+    guard result.count == 3 else { return }
+    #expect(result[1].words.map(\.text) == [" of", " them."])
+    #expect(result[1].startOffset == start)
 }
 
 // MARK: - Genuine repeats are kept
