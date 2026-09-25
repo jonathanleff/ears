@@ -1,0 +1,1106 @@
+import AVFoundation
+import EarsCore
+import EarsDiarization
+import Foundation
+import Testing
+@testable import Ears
+
+// Developer tool, opt in. Re-transcribes one saved session from its two retained
+// tracks through the app's own recovery pipeline (AppModel.recover: whole-file
+// transcription, echo removal, speaker analysis on both tracks) with the real
+// WhisperKit, Sortformer and VBx models, inside a throwaway library, and writes the
+// result for comparison. With EARS_RETRANSCRIBE_STAGE=1 it also stages a replacement
+// for the saved session, which is applied by hand. Scripts/retranscribe-session.sh
+// runs it and snapshots the library and the synced transcript folders before and
+// after; README.md ("Re-transcribing a retained session") describes both modes and
+// how to apply a staged replacement.
+//
+// It is skipped unless EARS_RETRANSCRIBE_SESSION or EARS_RETRANSCRIBE_OUT is set, and
+// then fails unless both are:
+//
+//   EARS_RETRANSCRIBE_SESSION=<session UUID, or path to a saved <UUID>.json> \
+//   EARS_RETRANSCRIBE_OUT=/path/to/scratch/output \
+//   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+//   swift test -c release -Xswiftc -enable-testing --filter SessionRetranscriptionTests
+//
+// The session's folder must hold <UUID>.json, <UUID>.microphone.caf and
+// <UUID>.diarization.caf, which finalization keeps when "Retain all captured audio"
+// is on.
+//
+// Optional:
+//   EARS_RETRANSCRIBE_LIBRARY          Ears library a session UUID is looked up in (default:
+//                                      ~/Library/Application Support/Ears, where SessionStore
+//                                      keeps it). Models always come from the app's own
+//                                      Application Support/Ears/Models, as AppModel loads them.
+//   EARS_RETRANSCRIBE_MODEL_FOLDER     WhisperKit folder (default: the app's EarsModelFolder
+//                                      setting, else the folder Ears downloads the model to)
+//   EARS_RETRANSCRIBE_TIMEOUT_MINUTES  recovery timeout (default 240)
+//   EARS_RETRANSCRIBE_REVISION         source revision copied into run.json
+//   EARS_RETRANSCRIBE_LABEL            free-form label copied into run.json
+//   EARS_RETRANSCRIBE_DIAGNOSTICS=1    start the test's AppModel with "Save local transcription
+//                                      diagnostics" and "Retain all captured audio" on, so the
+//                                      recovery writes <id>.diagnostics.json and
+//                                      <id>.diarization.json. Set through the in-memory
+//                                      registration domain only; no preferences file is written.
+//   EARS_RETRANSCRIBE_STAGE=1          after a successful recovery, stage the replacement for the
+//                                      saved session under <out>/stage (see below)
+//   EARS_RETRANSCRIBE_STAGE_KEEP_NAMES comma-separated new speaker IDs that keep the pipeline's
+//                                      name instead of being mapped (recorded in run.json)
+//
+// Staging (EARS_RETRANSCRIBE_STAGE=1) never touches the real library or synced folder:
+//   * maps each new remote/room speaker to the name the user gave the old cluster, by
+//     word-time overlap on the same track (share >= 0.9, names unique; "me" keeps its name);
+//     if any speaker cannot be mapped, nothing is staged;
+//   * builds the replacement TranscriptSession (original id, title, startedAt, endedAt;
+//     mapped speakerNames; userEdits = TranscriptFormatter.format) and saves it with a
+//     SessionStore rooted at <out>/stage/library, plus the diagnostics the recovery wrote,
+//     re-saved under the original id;
+//   * writes the synced Markdown copy with TranscriptFolderSync into <out>/stage/drive,
+//     passing the app's remembered filenames exactly as AppModel.syncTranscriptCopy does;
+//   * re-opens the staged library with a fresh SessionStore and verifies it.
+// <out>/stage must not exist before the run.
+//
+// Safety: the saved files are only ever read, the tracks by FileManager.copyItem and the
+// session JSON once into memory; every app call sees the copies inside a fresh
+// SessionStore under the output directory, because completeRecovery and retention move
+// or delete recovery audio. Their size and modification date are checked afterwards.
+// The output directory may not sit inside the Ears library, the session's folder, this
+// checkout, ~/Library/CloudStorage, a Google Drive folder, the app's synced transcript
+// folder, or any "Ears transcripts" folder, and it is checked before it is created.
+// Capture and coaching are refused, and folder sync must be off in this process. The
+// app's preferences (com.jonathan.ears) are only read.
+
+private let appPreferencesDomain = "com.jonathan.ears"
+private let minimumNameShare = 0.9
+private let unassignedBucket = "(unassigned)"
+
+/// Either variable opts in; the test then requires both, so a half-configured run
+/// fails with a message instead of being skipped.
+private let retranscriptionRequested = ["EARS_RETRANSCRIBE_SESSION", "EARS_RETRANSCRIBE_OUT"]
+    .contains { ProcessInfo.processInfo.environment[$0] != nil }
+
+private enum RetranscriptionError: LocalizedError {
+    case unsafeOutput(String)
+    case missingInput(String)
+    case recoveryDidNotStart(String)
+    case recoveryTimedOut(Double)
+    case recoveryFailed(String)
+    case stagingFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .unsafeOutput(message): "Unsafe output location: \(message)"
+        case let .missingInput(message): "Missing input: \(message)"
+        case let .recoveryDidNotStart(message): "Recovery did not start: \(message)"
+        case let .recoveryTimedOut(minutes): "Recovery did not finish within \(minutes) minutes"
+        case let .recoveryFailed(message): "Recovery failed: \(message)"
+        case let .stagingFailed(message): "Staging failed: \(message)"
+        }
+    }
+}
+
+/// Stands in for audio capture so a stray Option-Command-R in this process can never
+/// open the microphone or system audio.
+private final class RefusingAudioCapture: AudioCapturing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var starts = 0
+    var startCount: Int { lock.withLock { starts } }
+
+    func start(
+        microphoneURL: URL,
+        systemURL: URL,
+        handler: @escaping @Sendable (AudioChunk) -> Void,
+        failureHandler: @escaping @Sendable (String) -> Void,
+        eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void
+    ) async throws {
+        lock.withLock { starts += 1 }
+        throw RetranscriptionError.recoveryFailed("capture is disabled in the re-transcription tool")
+    }
+
+    func stop() async throws {}
+
+    // Nothing is captured, so there is no measured microphone start delay.
+    var microphoneStartDelay: TimeInterval? { nil }
+}
+
+/// Coaching must stay off; any request is counted and refused.
+private final class RefusingCoachingProvider: CoachingProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests = 0
+    var requestCount: Int { lock.withLock { requests } }
+
+    private func refuse() throws -> Never {
+        lock.withLock { requests += 1 }
+        throw RetranscriptionError.recoveryFailed("coaching is disabled in the re-transcription tool")
+    }
+
+    func live(_ request: LiveCoachingRequest) async throws -> LiveCoachingResponse { try refuse() }
+    func postCall(_ request: PostCallCoachingRequest) async throws -> PostCallCoachingResponse { try refuse() }
+    func synthesizePostCall(_ request: PostCallSynthesisRequest) async throws -> PostCallCoachingResponse { try refuse() }
+}
+
+private final class FactoryCallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    var count: Int { lock.withLock { calls } }
+    func increment() { lock.withLock { calls += 1 } }
+}
+
+private struct FileFingerprint: Codable, Equatable {
+    var path: String
+    var size: Int
+    var modified: Double
+
+    init(_ url: URL) throws {
+        let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
+        guard values.isRegularFile == true else {
+            throw RetranscriptionError.missingInput("\(url.path) is not a regular file")
+        }
+        path = url.path
+        size = values.fileSize ?? -1
+        modified = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+    }
+}
+
+private struct TrackReport: Codable {
+    var source: String
+    var original: FileFingerprint
+    var copyPath: String
+    var durationSeconds: Double
+    var sampleRate: Double
+    var channels: Int
+}
+
+private struct RetranscriptionRun: Codable {
+    var revision: String
+    var label: String?
+    var tool: String
+    var pipeline: String
+    var result: String
+    var appState: String
+    var statusMessage: String
+    var finalizationWarning: String?
+    var backgroundFinalizationError: String?
+    var libraryError: String?
+    var sessionID: String
+    var originalSessionID: String
+    var originalSessionFile: String
+    var originalStartedAt: Double
+    var originalEndedAt: Double?
+    var savedStartedAt: Double
+    var savedEndedAt: Double?
+    var captureTopology: String
+    var preferredDiarizationEngine: String
+    var sessionDiarizationEngine: String?
+    var sortformerModelsInstalled: Bool
+    var vbxModelsInstalled: Bool
+    var whisperModelFolder: String
+    var modelRoot: String
+    var diagnosticsEnabled: Bool
+    var retainAllCapturedAudio: Bool
+    var transcriptSyncFolderPath: String?
+    var coachingMode: String
+    var coachingProviderFactoryCalls: Int
+    var coachingProviderRequests: Int
+    var captureStartCalls: Int
+    var googleAccountState: String
+    var tracks: [TrackReport]
+    var retainedAudioAfterRecovery: [String]
+    var outputDirectory: String
+    var workDirectory: String
+    var storeRoot: String
+    var runStartedAt: String
+    var runFinishedAt: String
+    var timings: [String: Double]
+    var segmentCount: Int
+    var segmentsBySource: [String: Int]
+    var lowConfidenceSegments: Int
+    var wordCount: Int
+    var transcriptLineCount: Int
+    var transcriptCharacterCount: Int
+    var userEditsMatchFormattedTranscript: Bool
+    var speakerIDsBySource: [String: [String]]
+    var unassignedSegmentsBySource: [String: Int]
+    var speakerNameCount: Int
+    /// EARS_RETRANSCRIBE_DIAGNOSTICS: the test's AppModel started with both settings on.
+    var matchedAppDiagnosticSettings: Bool
+    /// What the user's app has set (read only from com.jonathan.ears), for comparison.
+    var appDiagnosticsEnabled: Bool?
+    var appRetainAllCapturedAudio: Bool?
+    var stage: StageReport?
+}
+
+// MARK: - Staging types
+
+private struct SpeakerNameVote: Codable {
+    var newSpeakerID: String
+    var sources: [String]
+    var pipelineName: String
+    /// "overlap" (mapped from the old session), "pipeline" (the microphone speaker keeps
+    /// the new pipeline's name) or "pipeline (EARS_RETRANSCRIBE_STAGE_KEEP_NAMES)".
+    var method: String
+    var name: String?
+    var winningOldSpeakerID: String?
+    /// Winner's overlap seconds over all overlap seconds, unassigned old words included.
+    var share: Double?
+    var overlapSeconds: Double
+    var newWordSeconds: Double
+    /// Old speaker ID (or "(unassigned)") -> seconds of overlap with this speaker's words.
+    var votesByOldSpeakerID: [String: Double]
+}
+
+private struct StagedFile: Codable {
+    var path: String
+    var isDirectory: Bool
+    var size: Int?
+}
+
+private struct StageVerification: Codable {
+    var decodesWithSessionStore: Bool
+    var loadSessionsIDs: [String]
+    var equalsStagedValue: Bool
+    var idIsOriginal: Bool
+    var titleIsOriginal: Bool
+    var startedAtIsOriginal: Bool
+    var endedAtIsOriginal: Bool
+    var speakerNamesAreMapping: Bool
+    var userEditsMatchFormatter: Bool
+    var textFileMatchesUserEdits: Bool
+    var segmentsAreRecovery: Bool
+    var engineIsRecovery: Bool
+    var topologyIsRecovery: Bool
+    var diarizationFlagsAreRecovery: Bool
+    var speakerEchoIsRecovery: Bool
+    /// Every speaker ID on a segment has a staged name.
+    var everySegmentSpeakerIsNamed: Bool
+    /// The staged library holds only <original id>.json and .txt, plus diagnostics.
+    var libraryHoldsOnlyOriginalFiles: Bool
+    var driveFileMatchesExporter: Bool
+    var driveFilenameIsSyncStem: Bool
+    /// The staged drive folder holds the one Markdown copy and nothing else.
+    var driveFolderHoldsOnlyTheCopy: Bool
+    /// The Markdown copy, rebuilt here from the original's title and dates and the
+    /// staged userEdits rather than by the exporter, matches byte for byte.
+    var driveDocumentIsOriginalHeaderAndUserEdits: Bool
+
+    var allPassed: Bool {
+        decodesWithSessionStore && equalsStagedValue && idIsOriginal && titleIsOriginal
+            && startedAtIsOriginal && endedAtIsOriginal && speakerNamesAreMapping
+            && userEditsMatchFormatter && textFileMatchesUserEdits && segmentsAreRecovery
+            && engineIsRecovery && topologyIsRecovery && diarizationFlagsAreRecovery
+            && speakerEchoIsRecovery && everySegmentSpeakerIsNamed && libraryHoldsOnlyOriginalFiles
+            && driveFileMatchesExporter && driveFilenameIsSyncStem && driveFolderHoldsOnlyTheCopy
+            && driveDocumentIsOriginalHeaderAndUserEdits
+    }
+}
+
+private struct StageReport: Codable {
+    var result: String = "failed"
+    var failures: [String] = []
+    var minimumShare: Double = minimumNameShare
+    var originalSessionID: String
+    var recoveredSessionID: String
+    var originalTopology: String
+    var originalSpeakerNames: [String: String]
+    var originalHadCoaching: Bool
+    var originalHadAppliedCallContext: Bool
+    var originalHadMicrophoneStartDelay: Bool
+    /// False means the saved transcript had hand edits beyond speaker names, which the
+    /// replacement (formatter output) does not carry over.
+    var originalUserEditsMatchedFormatter: Bool
+    var mapping: [String: String] = [:]
+    var votes: [SpeakerNameVote] = []
+    var stageDirectory: String
+    var libraryRoot: String
+    var libraryFiles: [StagedFile] = []
+    /// Diagnostic kind -> staged file name, or why it was not produced.
+    var diagnostics: [String: String] = [:]
+    /// Staged diagnostic file is byte-identical to what the recovery wrote for its own id.
+    var diagnosticsByteIdentical: [String: Bool] = [:]
+    var retainedAudio: String = ""
+    var driveFolder: String
+    var driveFilename: String?
+    var driveFiles: [StagedFile] = []
+    /// EarsTranscriptSyncFilenames[original id] in the app's preferences (read only).
+    var appSyncFilenameForOriginal: String?
+    var driveFilenameMatchesAppRecord: Bool?
+    /// Whether the app's synced transcript folder already holds a file with the staged
+    /// name, which copying the staged file replaces; nil when no folder is set. Checked
+    /// by name only; the folder's files are never opened.
+    var appSyncFolderHasStagedFilename: Bool?
+    var reservedFilenameCount: Int = 0
+    var verification: StageVerification?
+}
+
+// MARK: - Staging helpers
+
+private struct WordSpan {
+    let start: Double
+    let end: Double
+    let speakerID: String?
+}
+
+private func wordSpans(in session: TranscriptSession, source: AudioSource) -> [WordSpan] {
+    session.segments
+        .filter { $0.source == source }
+        .flatMap { segment in
+            segment.words.compactMap { word in
+                word.endOffset > word.startOffset
+                    ? WordSpan(start: word.startOffset, end: word.endOffset, speakerID: segment.speakerAssignment?.speakerID)
+                    : nil
+            }
+        }
+        .sorted { $0.start < $1.start }
+}
+
+/// New speaker ID -> old speaker ID (or "(unassigned)") -> seconds of word overlap.
+private func overlapVotes(new newSpans: [WordSpan], old oldSpans: [WordSpan]) -> [String: [String: Double]] {
+    let longestOld = oldSpans.map { $0.end - $0.start }.max() ?? 0
+    var votes: [String: [String: Double]] = [:]
+    for span in newSpans {
+        guard let speakerID = span.speakerID else { continue }
+        // Old words starting before this bound end before this word starts.
+        let bound = span.start - longestOld
+        var low = 0
+        var high = oldSpans.count
+        while low < high {
+            let middle = (low + high) / 2
+            if oldSpans[middle].start < bound { low = middle + 1 } else { high = middle }
+        }
+        var index = low
+        while index < oldSpans.count, oldSpans[index].start < span.end {
+            let old = oldSpans[index]
+            let overlap = min(span.end, old.end) - max(span.start, old.start)
+            if overlap > 0 {
+                votes[speakerID, default: [:]][old.speakerID ?? unassignedBucket, default: 0] += overlap
+            }
+            index += 1
+        }
+    }
+    return votes
+}
+
+private func listTree(_ root: URL) -> [StagedFile] {
+    let paths = (try? FileManager.default.subpathsOfDirectory(atPath: root.path)) ?? []
+    return paths.sorted().map { path in
+        let url = root.appendingPathComponent(path)
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        let isDirectory = values?.isDirectory ?? false
+        return StagedFile(path: isDirectory ? path + "/" : path, isDirectory: isDirectory, size: isDirectory ? nil : values?.fileSize)
+    }
+}
+
+private func appPreference(_ key: String) -> Any? {
+    CFPreferencesCopyAppValue(key as CFString, appPreferencesDomain as CFString)
+}
+
+/// The app's EarsTranscriptSyncFilenames, decoded as AppModel.decodeTranscriptSyncFilenames does.
+private func appTranscriptSyncFilenames() -> [UUID: String] {
+    guard let stored = appPreference("EarsTranscriptSyncFilenames") as? [String: Any] else { return [:] }
+    return stored.reduce(into: [:]) { result, entry in
+        guard let id = UUID(uuidString: entry.key), let name = entry.value as? String else { return }
+        result[id] = name
+    }
+}
+
+/// Maps names, builds the replacement, saves it into a staging SessionStore, writes the
+/// Drive copy with the app's folder-sync writer, and verifies what landed. Never throws:
+/// every problem is recorded in the report, and nothing is written once mapping fails.
+private func stageReplacement(
+    recovered: TranscriptSession,
+    original: TranscriptSession,
+    recoveryStore: SessionStore,
+    stageDirectory: URL,
+    keepPipelineNames: Set<String>,
+    appSyncFolder: URL?
+) async -> StageReport {
+    let libraryRoot = stageDirectory.appendingPathComponent("library", isDirectory: true)
+    let driveFolder = stageDirectory.appendingPathComponent("drive", isDirectory: true)
+    var report = StageReport(
+        originalSessionID: original.id.uuidString,
+        recoveredSessionID: recovered.id.uuidString,
+        originalTopology: original.captureTopology.rawValue,
+        originalSpeakerNames: original.speakerNames,
+        originalHadCoaching: original.coaching != nil,
+        originalHadAppliedCallContext: original.appliedCallContext != nil,
+        originalHadMicrophoneStartDelay: original.microphoneStartDelay != nil,
+        originalUserEditsMatchedFormatter: original.userEdits.map { $0 == TranscriptFormatter.format(original) } ?? true,
+        stageDirectory: stageDirectory.path,
+        libraryRoot: libraryRoot.path,
+        driveFolder: driveFolder.path
+    )
+
+    // MARK: 1. Name mapping
+
+    var votesBySource: [AudioSource: [String: [String: Double]]] = [:]
+    var newSecondsBySpeaker: [String: Double] = [:]
+    for source in AudioSource.allCases {
+        let newSpans = wordSpans(in: recovered, source: source)
+        votesBySource[source] = overlapVotes(new: newSpans, old: wordSpans(in: original, source: source))
+        for span in newSpans {
+            if let speakerID = span.speakerID { newSecondsBySpeaker[speakerID, default: 0] += span.end - span.start }
+        }
+    }
+    let newSpeakerIDs = Set(recovered.segments.compactMap { $0.speakerAssignment?.speakerID })
+        .union(recovered.speakerNames.keys)
+    var mapping: [String: String] = [:]
+    for speakerID in newSpeakerIDs.sorted() {
+        let sources = Set(recovered.segments.filter { $0.speakerAssignment?.speakerID == speakerID }.map(\.source))
+        let pipelineName = recovered.speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
+        var buckets: [String: Double] = [:]
+        for source in sources {
+            for (bucket, seconds) in votesBySource[source]?[speakerID] ?? [:] { buckets[bucket, default: 0] += seconds }
+        }
+        let total = buckets.values.reduce(0, +)
+        let winner = buckets.max { lhs, rhs in lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value }
+        var vote = SpeakerNameVote(
+            newSpeakerID: speakerID,
+            sources: sources.map(\.rawValue).sorted(),
+            pipelineName: pipelineName,
+            method: "overlap",
+            winningOldSpeakerID: winner?.key,
+            share: winner.map { total > 0 ? $0.value / total : 0 },
+            overlapSeconds: total,
+            newWordSeconds: newSecondsBySpeaker[speakerID] ?? 0,
+            votesByOldSpeakerID: buckets
+        )
+        if speakerID == SpeakerIDRegistry.meSpeakerID || keepPipelineNames.contains(speakerID) {
+            vote.method = speakerID == SpeakerIDRegistry.meSpeakerID ? "pipeline" : "pipeline (EARS_RETRANSCRIBE_STAGE_KEEP_NAMES)"
+            vote.name = pipelineName
+            mapping[speakerID] = pipelineName
+        } else if let winner, total > 0 {
+            let share = winner.value / total
+            if winner.key == unassignedBucket {
+                report.failures.append("\(speakerID): most overlap is with unassigned old words (share \(share))")
+            } else if let oldName = original.speakerNames[winner.key] {
+                vote.name = oldName
+                mapping[speakerID] = oldName
+                if share < minimumNameShare {
+                    report.failures.append("\(speakerID) -> \(winner.key): share \(share) is below \(minimumNameShare)")
+                }
+            } else {
+                report.failures.append("\(speakerID) -> \(winner.key): the old cluster has no user-given name")
+            }
+        } else {
+            report.failures.append("\(speakerID): no word overlap with the original session on \(vote.sources)")
+        }
+        report.votes.append(vote)
+    }
+    let byName = Dictionary(grouping: mapping, by: { $0.value.lowercased() })
+    for (_, holders) in byName where holders.count > 1 {
+        report.failures.append("\(holders.map(\.key).sorted()) all map to the name \(holders[0].value)")
+    }
+    for (speakerID, name) in mapping where SessionStore.isReservedSpeakerName(name, for: speakerID) {
+        report.failures.append("\(speakerID): \(name) is reserved for the microphone speaker")
+    }
+    report.mapping = mapping
+    guard report.failures.isEmpty else { return report }
+
+    do {
+        // MARK: 2. Replacement session, saved by the app's SessionStore
+
+        var replacement = recovered
+        replacement.id = original.id
+        replacement.title = original.title
+        replacement.startedAt = original.startedAt
+        replacement.endedAt = original.endedAt
+        replacement.speakerNames = mapping
+        replacement.userEdits = TranscriptFormatter.format(replacement)
+        let editedText = replacement.userEdits ?? TranscriptFormatter.format(replacement)
+
+        let stageStore = SessionStore(baseURL: libraryRoot)
+        try await stageStore.save(replacement)
+
+        // Diagnostics the recovery wrote for its own id, re-saved for the original id.
+        let recoverySessions = await recoveryStore.sessionsURL
+        let stageSessions = await stageStore.sessionsURL
+        func compareBytes(_ suffix: String) -> Bool {
+            let recoveryFile = recoverySessions.appendingPathComponent("\(recovered.id.uuidString).\(suffix)")
+            let stagedFile = stageSessions.appendingPathComponent("\(original.id.uuidString).\(suffix)")
+            return (try? Data(contentsOf: recoveryFile)) == (try? Data(contentsOf: stagedFile))
+        }
+        if let diarization = try await recoveryStore.diarizationDiagnostics(for: recovered.id) {
+            try await stageStore.saveDiarizationDiagnostics(diarization, for: original.id)
+            report.diagnostics["diarization"] = "\(original.id.uuidString).diarization.json"
+            report.diagnosticsByteIdentical["diarization"] = compareBytes("diarization.json")
+        } else {
+            report.diagnostics["diarization"] = "not produced: the recovery wrote no \(recovered.id.uuidString).diarization.json (Retain all captured audio is off in the test's AppModel; set EARS_RETRANSCRIBE_DIAGNOSTICS=1)"
+        }
+        if let segments = try await recoveryStore.diagnostics(for: recovered.id) {
+            try await stageStore.saveDiagnostics(segments, for: original.id)
+            report.diagnostics["transcription"] = "\(original.id.uuidString).diagnostics.json"
+            report.diagnosticsByteIdentical["transcription"] = compareBytes("diagnostics.json")
+        } else {
+            report.diagnostics["transcription"] = "not produced: the recovery wrote no \(recovered.id.uuidString).diagnostics.json (Save local transcription diagnostics is off in the test's AppModel; set EARS_RETRANSCRIBE_DIAGNOSTICS=1)"
+        }
+        if let capture = try await recoveryStore.captureDiagnostics(for: recovered.id) {
+            try await stageStore.saveCaptureDiagnostics(capture, for: original.id)
+            report.diagnostics["capture"] = "\(original.id.uuidString).capture-diagnostics.json"
+            report.diagnosticsByteIdentical["capture"] = compareBytes("capture-diagnostics.json")
+        } else {
+            report.diagnostics["capture"] = "not produced: a recovery records no capture events; the library's existing \(original.id.uuidString).capture-diagnostics.json describes the original capture"
+        }
+        let retainedCopies = [
+            await recoveryStore.retainedMicrophoneAudioURL(for: recovered.id),
+            await recoveryStore.retainedSystemAudioURL(for: recovered.id),
+        ].filter { FileManager.default.fileExists(atPath: $0.path) }
+        report.retainedAudio = retainedCopies.isEmpty
+            ? "not staged: the recovery retained no audio in its throwaway store; the library keeps the original's .microphone.caf and .diarization.caf, which were the inputs"
+            : "not staged: the recovery retained \(retainedCopies.map(\.lastPathComponent)) in its throwaway store, which are copies of the original's .microphone.caf and .diarization.caf already in the library"
+
+        // MARK: 3. Drive copy, written exactly as AppModel.syncTranscriptCopy writes it
+
+        try FileManager.default.createDirectory(at: driveFolder, withIntermediateDirectories: true)
+        let remembered = appTranscriptSyncFilenames()
+        let reserved = Set(remembered.filter { $0.key != original.id }.values)
+        report.appSyncFilenameForOriginal = remembered[original.id]
+        report.reservedFilenameCount = reserved.count
+        let written = try TranscriptFolderSync().write(
+            session: replacement,
+            editedText: editedText,
+            to: driveFolder,
+            previousFilename: remembered[original.id],
+            reservedFilenames: reserved
+        )
+        report.driveFilename = written.filename
+        report.driveFilenameMatchesAppRecord = remembered[original.id].map { $0 == written.filename }
+        report.appSyncFolderHasStagedFilename = appSyncFolder.map {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent(written.filename).path)
+        }
+
+        // MARK: 4. Verify with a fresh store
+
+        let verifyStore = SessionStore(baseURL: libraryRoot)
+        let decoded = try await verifyStore.session(id: original.id)
+        let loaded = try await verifyStore.loadSessions()
+        let textFile = stageSessions.appendingPathComponent("\(original.id.uuidString).txt")
+        let driveData = try Data(contentsOf: written.url)
+        let exported = try DefaultTranscriptExporter().makePayload(format: .markdown, session: replacement, editedText: editedText)
+        let libraryFiles = listTree(libraryRoot)
+        let driveFiles = listTree(driveFolder)
+        let stem = original.id.uuidString
+        let requiredFiles: Set<String> = ["Sessions/\(stem).json", "Sessions/\(stem).txt"]
+        let optionalFiles: Set<String> = [
+            "Sessions/\(stem).diarization.json",
+            "Sessions/\(stem).diagnostics.json",
+            "Sessions/\(stem).capture-diagnostics.json",
+        ]
+        let stagedLibraryFiles = Set(libraryFiles.filter { !$0.isDirectory }.map(\.path))
+        let originalTitle = original.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var expectedHeader = "# \(originalTitle.isEmpty ? "Session" : originalTitle)\n\n- Started: \(iso(original.startedAt))\n"
+        if let endedAt = original.endedAt { expectedHeader += "- Ended: \(iso(endedAt))\n" }
+        let segmentSpeakerIDs = Set(decoded?.segments.compactMap { $0.speakerAssignment?.speakerID } ?? [])
+        report.verification = StageVerification(
+            decodesWithSessionStore: decoded != nil,
+            loadSessionsIDs: loaded.map(\.id.uuidString),
+            equalsStagedValue: decoded == replacement,
+            idIsOriginal: decoded?.id == original.id,
+            titleIsOriginal: decoded?.title == original.title,
+            startedAtIsOriginal: decoded?.startedAt == original.startedAt,
+            endedAtIsOriginal: decoded?.endedAt == original.endedAt,
+            speakerNamesAreMapping: decoded?.speakerNames == mapping,
+            userEditsMatchFormatter: decoded.map { $0.userEdits == TranscriptFormatter.format($0) } ?? false,
+            textFileMatchesUserEdits: (try? String(contentsOf: textFile, encoding: .utf8)) == decoded?.userEdits,
+            segmentsAreRecovery: decoded?.segments == recovered.segments,
+            engineIsRecovery: decoded?.diarizationEngine == recovered.diarizationEngine,
+            topologyIsRecovery: decoded?.captureTopology == recovered.captureTopology,
+            diarizationFlagsAreRecovery: decoded?.diarizationEnabled == recovered.diarizationEnabled
+                && decoded?.status == recovered.status,
+            speakerEchoIsRecovery: decoded?.speakerEcho == recovered.speakerEcho,
+            everySegmentSpeakerIsNamed: decoded.map { segmentSpeakerIDs.isSubset(of: $0.speakerNames.keys) } ?? false,
+            libraryHoldsOnlyOriginalFiles: requiredFiles.isSubset(of: stagedLibraryFiles)
+                && stagedLibraryFiles.isSubset(of: requiredFiles.union(optionalFiles)),
+            driveFileMatchesExporter: driveData == exported.data,
+            driveFilenameIsSyncStem: written.filename == TranscriptFilename.syncStem(for: replacement) + ".md",
+            driveFolderHoldsOnlyTheCopy: driveFiles.map(\.path) == [written.filename],
+            driveDocumentIsOriginalHeaderAndUserEdits: driveData
+                == Data((expectedHeader + "\n## Transcript\n\n" + (decoded?.userEdits ?? "")).utf8)
+        )
+        report.libraryFiles = libraryFiles
+        report.driveFiles = driveFiles
+        if loaded.map(\.id) != [original.id] {
+            report.failures.append("the staged library loads \(loaded.count) sessions, expected only \(original.id.uuidString)")
+        }
+        if report.verification?.allPassed != true {
+            report.failures.append("verification failed; see stage.verification")
+        }
+    } catch {
+        report.failures.append(error.localizedDescription)
+        report.libraryFiles = listTree(libraryRoot)
+        report.driveFiles = listTree(driveFolder)
+    }
+    report.result = report.failures.isEmpty ? "staged" : "failed"
+    return report
+}
+
+/// Canonical path with symlinks resolved (so /tmp and /private/tmp compare equal),
+/// also for a path whose last components do not exist yet.
+private func resolvedPath(_ url: URL) -> String {
+    var existing = url.standardizedFileURL
+    var missing: [String] = []
+    while !FileManager.default.fileExists(atPath: existing.path), existing.path != "/" {
+        missing.insert(existing.lastPathComponent, at: 0)
+        existing.deleteLastPathComponent()
+    }
+    guard let real = realpath(existing.path, nil) else { return url.standardizedFileURL.path }
+    defer { free(real) }
+    return missing.reduce(String(cString: real)) { ($0 as NSString).appendingPathComponent($1) }
+}
+
+private func isInside(_ path: String, _ root: String) -> Bool {
+    path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+}
+
+private func stateLabel(_ state: AppSessionState) -> String {
+    switch state {
+    case .idle: "idle"
+    case .preparing: "preparing"
+    case .recording: "recording"
+    case .finalizing: "finalizing"
+    case .ready: "ready"
+    case let .permissionRequired(message): "permissionRequired: \(message)"
+    case let .modelUnavailable(message): "modelUnavailable: \(message)"
+    case let .failed(message): "failed: \(message)"
+    }
+}
+
+private func iso(_ date: Date) -> String {
+    ISO8601DateFormatter().string(from: date)
+}
+
+@Suite(.serialized)
+struct SessionRetranscriptionTests {
+    @MainActor
+    @Test(.enabled(if: retranscriptionRequested))
+    func retranscribeRetainedSessionThroughRecovery() async throws {
+        let runStartedAt = Date()
+        let clock = ContinuousClock()
+        let runStart = clock.now
+        var timings: [String: Double] = [:]
+        func seconds(_ duration: Duration) -> Double {
+            Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        }
+        func expandedPath(_ path: String) -> URL {
+            URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
+        }
+
+        let environment = ProcessInfo.processInfo.environment
+        let fileManager = FileManager.default
+        let home = fileManager.homeDirectoryForCurrentUser
+        // Where SessionStore and AppModel keep the app's data. Models always come from
+        // here, as AppModel loads them; only the library a session UUID is looked up
+        // in can be moved.
+        let appRoot = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Ears", isDirectory: true)
+        let modelRoot = appRoot.appendingPathComponent("Models", isDirectory: true)
+        let libraryRoot = environment["EARS_RETRANSCRIBE_LIBRARY"].map { expandedPath($0) } ?? appRoot
+
+        // MARK: Inputs, located but not yet opened
+
+        let sessionArgument = (environment["EARS_RETRANSCRIBE_SESSION"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sessionArgument.isEmpty else {
+            throw RetranscriptionError.missingInput(
+                "EARS_RETRANSCRIBE_SESSION is not set. Set it to the UUID of a saved session in \(libraryRoot.path)/Sessions, or to the path of a saved <UUID>.json, whose .microphone.caf and .diarization.caf tracks were retained"
+            )
+        }
+        let originalSessionJSON = UUID(uuidString: sessionArgument).map {
+            libraryRoot.appendingPathComponent("Sessions/\($0.uuidString).json")
+        } ?? expandedPath(sessionArgument)
+        let stem = originalSessionJSON.deletingPathExtension().lastPathComponent
+        guard originalSessionJSON.pathExtension == "json", let originalSessionID = UUID(uuidString: stem) else {
+            throw RetranscriptionError.missingInput(
+                "EARS_RETRANSCRIBE_SESSION=\(sessionArgument) is neither a session UUID nor the path of a saved <UUID>.json"
+            )
+        }
+        let sessionsDirectory = originalSessionJSON.deletingLastPathComponent()
+        let originalMicrophone = sessionsDirectory.appendingPathComponent("\(stem).microphone.caf")
+        let originalSystem = sessionsDirectory.appendingPathComponent("\(stem).diarization.caf")
+        for (url, description) in [
+            (originalSessionJSON, "saved session"),
+            (originalMicrophone, "retained microphone track"),
+            (originalSystem, "retained system-audio track"),
+        ] where !fileManager.fileExists(atPath: url.path) {
+            throw RetranscriptionError.missingInput(
+                url == originalSessionJSON
+                    ? "no \(description) at \(url.path)"
+                    : "no \(description) at \(url.path). Both tracks are kept only when the session was finalized with Retain all captured audio on"
+            )
+        }
+        let appModelFolder = (appPreference("EarsModelFolder") as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let whisperFolder = (environment["EARS_RETRANSCRIBE_MODEL_FOLDER"] ?? appModelFolder).map { expandedPath($0) }
+            ?? modelRoot.appendingPathComponent(
+                "models/argmaxinc/whisperkit-coreml/openai_whisper-\(LocalTranscriptionService.modelName)",
+                isDirectory: true
+            )
+        let timeoutMinutes = environment["EARS_RETRANSCRIBE_TIMEOUT_MINUTES"].flatMap(Double.init) ?? 240
+        let stageEnabled = environment["EARS_RETRANSCRIBE_STAGE"] == "1"
+        let matchAppDiagnostics = environment["EARS_RETRANSCRIBE_DIAGNOSTICS"] == "1"
+        let keepPipelineNames = Set(
+            (environment["EARS_RETRANSCRIBE_STAGE_KEEP_NAMES"] ?? "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        )
+        let appSyncFolder = (appPreference("EarsTranscriptSyncFolderPath") as? String)
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+
+        // MARK: Output location, checked before anything is created
+
+        let outputArgument = (environment["EARS_RETRANSCRIBE_OUT"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !outputArgument.isEmpty else {
+            throw RetranscriptionError.missingInput(
+                "EARS_RETRANSCRIBE_OUT is not set. Set it to a scratch directory outside the Ears library, this checkout and any synced folder"
+            )
+        }
+        let outputDirectory = expandedPath(outputArgument)
+        // This file sits at Tests/EarsTests/ in the checkout.
+        let checkoutRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let forbiddenRoots = ([
+            appRoot,
+            libraryRoot,
+            sessionsDirectory,
+            checkoutRoot,
+            home.appendingPathComponent("Library/CloudStorage", isDirectory: true),
+            home.appendingPathComponent("Google Drive", isDirectory: true),
+            home.appendingPathComponent("My Drive", isDirectory: true),
+            URL(fileURLWithPath: "/Volumes/GoogleDrive", isDirectory: true),
+        ] + (appSyncFolder.map { [$0] } ?? [])).map(resolvedPath)
+        func refuseUnsafe(_ url: URL) throws {
+            let path = resolvedPath(url)
+            for root in forbiddenRoots where isInside(path, root) {
+                throw RetranscriptionError.unsafeOutput("\(path) is inside \(root)")
+            }
+            if url.standardizedFileURL.pathComponents.contains("Ears transcripts")
+                || (path as NSString).pathComponents.contains("Ears transcripts") {
+                throw RetranscriptionError.unsafeOutput("\(path) is inside an \"Ears transcripts\" folder")
+            }
+        }
+        try refuseUnsafe(outputDirectory)
+        let stageDirectory = outputDirectory.appendingPathComponent("stage", isDirectory: true)
+        if stageEnabled, fileManager.fileExists(atPath: stageDirectory.path) {
+            throw RetranscriptionError.unsafeOutput("\(stageDirectory.path) already exists; stage into a fresh output directory")
+        }
+        try fileManager.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        // Again now that every component exists and resolves.
+        try refuseUnsafe(outputDirectory)
+        let outputPath = resolvedPath(outputDirectory)
+        if stageEnabled {
+            try #require(isInside(resolvedPath(stageDirectory), outputPath))
+            try refuseUnsafe(stageDirectory)
+        }
+
+        // MARK: Inputs (read only)
+
+        let microphoneBefore = try FileFingerprint(originalMicrophone)
+        let systemBefore = try FileFingerprint(originalSystem)
+        let originalSessionBefore = try FileFingerprint(originalSessionJSON)
+
+        // The original session is read into memory once; no app code ever opens the
+        // file. startedAt/endedAt come from plain JSON parsing; staging also decodes
+        // the same bytes into a TranscriptSession in memory for the name mapping.
+        let originalData = try Data(contentsOf: originalSessionJSON)
+        let originalJSON = try #require(try JSONSerialization.jsonObject(with: originalData) as? [String: Any])
+        let originalStartedAt = try #require(originalJSON["startedAt"] as? Double, "original session has no startedAt")
+        let originalEndedAt = originalJSON["endedAt"] as? Double
+        var originalSession: TranscriptSession?
+        if stageEnabled {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .secondsSince1970
+            let decoded = try decoder.decode(TranscriptSession.self, from: originalData)
+            try #require(decoded.id == originalSessionID, "the original session file holds \(decoded.id), not \(originalSessionID)")
+            originalSession = decoded
+        }
+        let appDiagnosticsEnabled = appPreference("EarsDiagnosticsEnabled") as? Bool
+        let appRetainAllCapturedAudio = appPreference("EarsDiarizationDebugAudioEnabled") as? Bool
+
+        let runStamp = "\(Int(runStartedAt.timeIntervalSince1970))-\(UUID().uuidString.prefix(8))"
+        let workDirectory = outputDirectory.appendingPathComponent("work-\(runStamp)", isDirectory: true)
+        #expect(!fileManager.fileExists(atPath: workDirectory.path))
+        try fileManager.createDirectory(at: workDirectory, withIntermediateDirectories: false)
+        let storeRoot = workDirectory.appendingPathComponent("store", isDirectory: true)
+        let templatesRoot = workDirectory.appendingPathComponent("templates", isDirectory: true)
+        let store = SessionStore(baseURL: storeRoot)
+        let storeSessionsURL = await store.sessionsURL
+        let storeRecoveryURL = await store.recoveryURL
+        for url in [storeSessionsURL, storeRecoveryURL] {
+            try #require(isInside(resolvedPath(url), outputPath))
+            try refuseUnsafe(url)
+        }
+
+        // MARK: Models (read only)
+
+        #expect(fileManager.fileExists(atPath: whisperFolder.path), "WhisperKit folder is missing: \(whisperFolder.path)")
+        let sortformerInstalled = ExperimentalSortformerDiarizationBackend.hasInstalledModels(
+            in: modelRoot.appendingPathComponent("SortformerAB", isDirectory: true)
+        )
+        let vbxInstalled = LocalDiarizationService.modelsAreInstalled(in: modelRoot)
+        #expect(
+            AppModel.modelInstallState(
+                whisperFolderExists: fileManager.fileExists(atPath: whisperFolder.path),
+                diarizationInstalledFlag: true,
+                vbxInstalled: vbxInstalled,
+                sortformerInstalled: sortformerInstalled
+            ) == .ready,
+            "Whisper, VBx and Sortformer models must all be installed under \(modelRoot.path)"
+        )
+
+        // MARK: Model wired to the throwaway store
+
+        let capture = RefusingAudioCapture()
+        let coachingProvider = RefusingCoachingProvider()
+        let coachingFactoryCalls = FactoryCallCounter()
+        if matchAppDiagnostics {
+            // Registration domain: in this process's memory only. AppModel reads these
+            // as its initial values; its didSet (which would persist) never runs.
+            UserDefaults.standard.register(defaults: [
+                "EarsDiagnosticsEnabled": true,
+                "EarsDiarizationDebugAudioEnabled": true,
+            ])
+        }
+        let model = AppModel(
+            sessionStore: store,
+            contextTemplateStore: CallContextTemplateStore(baseURL: templatesRoot),
+            automaticallyBootstrap: false,
+            coachingProviderFactory: { _ in
+                coachingFactoryCalls.increment()
+                return coachingProvider
+            },
+            capture: capture,
+            hasMicrophonePermission: { true }
+        )
+        // Transcript folder sync reads EarsTranscriptSyncFolderPath from this test
+        // process's own defaults domain, never the app's; it must be unset.
+        try #require(model.transcriptSyncFolderPath == nil, "transcript folder sync is configured in this process")
+        try #require(
+            model.preferredDiarizationEngine == .sortformerHybrid,
+            "the default engine (Sortformer hybrid) must be in effect, found \(model.preferredDiarizationEngine)"
+        )
+        try #require(model.coachingMode == .disabled)
+        try #require(model.recoveringSessionID == nil)
+        if matchAppDiagnostics {
+            try #require(
+                model.diagnosticsEnabled && model.retainAllCapturedAudio,
+                "EARS_RETRANSCRIBE_DIAGNOSTICS=1 but this process's persistent defaults turn a diagnostic setting off"
+            )
+        }
+        model.modelFolder = whisperFolder
+
+        // MARK: Copy the retained tracks into the store's recovery folder
+
+        let sessionID = UUID()
+        let session = TranscriptSession(
+            id: sessionID,
+            startedAt: Date(timeIntervalSince1970: originalStartedAt),
+            status: .recording,
+            captureTopology: .automatic
+        )
+        let copyStart = clock.now
+        let urls = try await store.audioURLs(for: sessionID)
+        try #require(isInside(resolvedPath(urls.microphone), outputPath))
+        try #require(isInside(resolvedPath(urls.system), outputPath))
+        try fileManager.copyItem(at: originalMicrophone, to: urls.microphone)
+        try fileManager.copyItem(at: originalSystem, to: urls.system)
+        timings["copyAudio"] = seconds(clock.now - copyStart)
+        var tracks: [TrackReport] = []
+        for (source, original, copy) in [("microphone", microphoneBefore, urls.microphone), ("system", systemBefore, urls.system)] {
+            let copied = try FileFingerprint(copy)
+            #expect(copied.size == original.size, "\(source) copy size differs from the original")
+            let file = try AVAudioFile(forReading: copy)
+            tracks.append(TrackReport(
+                source: source,
+                original: original,
+                copyPath: copy.path,
+                durationSeconds: Double(file.length) / file.fileFormat.sampleRate,
+                sampleRate: file.fileFormat.sampleRate,
+                channels: Int(file.fileFormat.channelCount)
+            ))
+        }
+
+        // The record a new automatic recording writes before capture starts, marked as
+        // having heard sound, as ingest() does on the first audible chunk.
+        let record = RecoveryRecord(
+            session: session,
+            microphoneAudioPath: urls.microphone.path,
+            systemAudioPath: urls.system.path,
+            updatedAt: Date(),
+            audioActivityState: .meaningful,
+            microphoneCaptureState: .complete
+        )
+        try await store.writeRecovery(record)
+        try await model.refreshLibrary()
+        let loaded = try #require(model.recoveries.first { $0.session.id == sessionID }, "the recovery did not load")
+        try #require(model.canRecover(loaded))
+
+        // MARK: Recover
+
+        let recoveryStart = clock.now
+        model.recover(loaded)
+        guard model.recoveringSessionID == sessionID else {
+            throw RetranscriptionError.recoveryDidNotStart("\(stateLabel(model.state)); \(model.statusMessage)")
+        }
+        let deadline = clock.now.advanced(by: .seconds(timeoutMinutes * 60))
+        var lastReport = clock.now
+        while model.recoveringSessionID == sessionID {
+            if clock.now >= deadline { throw RetranscriptionError.recoveryTimedOut(timeoutMinutes) }
+            if clock.now - lastReport >= .seconds(60) {
+                lastReport = clock.now
+                print("RETRANSCRIBE_PROGRESS elapsed=\(Int(seconds(clock.now - recoveryStart)))s state=\(stateLabel(model.state))")
+            }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        timings["recover"] = seconds(clock.now - recoveryStart)
+
+        let finalState = model.state
+        let saved = try await store.session(id: sessionID)
+        let result: String
+        switch finalState {
+        case .ready where saved != nil: result = "success"
+        default: result = "failure"
+        }
+
+        // MARK: Outputs
+
+        let transcript = saved.map { TranscriptFormatter.format($0) } ?? ""
+        let sessionFile = storeSessionsURL.appendingPathComponent("\(sessionID.uuidString).json")
+        if saved != nil {
+            // Byte-for-byte what SessionStore wrote.
+            let target = outputDirectory.appendingPathComponent("session.json")
+            try? fileManager.removeItem(at: target)
+            try fileManager.copyItem(at: sessionFile, to: target)
+            try Data(transcript.utf8).write(to: outputDirectory.appendingPathComponent("transcript.txt"), options: .atomic)
+        }
+        let retainedAfter = [
+            await store.retainedMicrophoneAudioURL(for: sessionID),
+            await store.retainedSystemAudioURL(for: sessionID),
+            urls.microphone,
+            urls.system,
+        ]
+            .filter { fileManager.fileExists(atPath: $0.path) }
+            .map(\.path)
+
+        let segments = saved?.segments ?? []
+        var segmentsBySource: [String: Int] = [:]
+        var speakerIDs: [String: Set<String>] = [:]
+        var unassigned: [String: Int] = [:]
+        for segment in segments {
+            segmentsBySource[segment.source.rawValue, default: 0] += 1
+            if let speakerID = segment.speakerAssignment?.speakerID {
+                speakerIDs[segment.source.rawValue, default: []].insert(speakerID)
+            } else {
+                unassigned[segment.source.rawValue, default: 0] += 1
+            }
+        }
+        var stageReport: StageReport?
+        if stageEnabled, result == "success", let saved, let originalSession {
+            let stageStart = clock.now
+            stageReport = await stageReplacement(
+                recovered: saved,
+                original: originalSession,
+                recoveryStore: store,
+                stageDirectory: stageDirectory,
+                keepPipelineNames: keepPipelineNames,
+                appSyncFolder: appSyncFolder
+            )
+            timings["stage"] = seconds(clock.now - stageStart)
+        }
+        timings["total"] = seconds(clock.now - runStart)
+
+        let run = RetranscriptionRun(
+            revision: environment["EARS_RETRANSCRIBE_REVISION"] ?? "unknown",
+            label: environment["EARS_RETRANSCRIBE_LABEL"],
+            tool: "Tests/EarsTests/SessionRetranscriptionTests.swift",
+            pipeline: "AppModel.recover (whole-file recovery pass, echo filter, per-track diarization)",
+            result: result,
+            appState: stateLabel(finalState),
+            statusMessage: model.statusMessage,
+            finalizationWarning: model.finalizationWarnings[sessionID],
+            backgroundFinalizationError: model.backgroundFinalizationErrors[sessionID],
+            libraryError: model.libraryError,
+            sessionID: sessionID.uuidString,
+            originalSessionID: originalSessionID.uuidString,
+            originalSessionFile: originalSessionJSON.path,
+            originalStartedAt: originalStartedAt,
+            originalEndedAt: originalEndedAt,
+            savedStartedAt: saved?.startedAt.timeIntervalSince1970 ?? 0,
+            savedEndedAt: saved?.endedAt?.timeIntervalSince1970,
+            captureTopology: (saved?.captureTopology ?? session.captureTopology).rawValue,
+            preferredDiarizationEngine: model.preferredDiarizationEngine.rawValue,
+            sessionDiarizationEngine: saved?.diarizationEngine?.rawValue,
+            sortformerModelsInstalled: sortformerInstalled,
+            vbxModelsInstalled: vbxInstalled,
+            whisperModelFolder: whisperFolder.path,
+            modelRoot: modelRoot.path,
+            diagnosticsEnabled: model.diagnosticsEnabled,
+            retainAllCapturedAudio: model.retainAllCapturedAudio,
+            transcriptSyncFolderPath: model.transcriptSyncFolderPath,
+            coachingMode: "\(model.coachingMode)",
+            coachingProviderFactoryCalls: coachingFactoryCalls.count,
+            coachingProviderRequests: coachingProvider.requestCount,
+            captureStartCalls: capture.startCount,
+            googleAccountState: "\(model.googleAccount.state)",
+            tracks: tracks,
+            retainedAudioAfterRecovery: retainedAfter,
+            outputDirectory: outputDirectory.path,
+            workDirectory: workDirectory.path,
+            storeRoot: storeRoot.path,
+            runStartedAt: iso(runStartedAt),
+            runFinishedAt: iso(Date()),
+            timings: timings,
+            segmentCount: segments.count,
+            segmentsBySource: segmentsBySource,
+            lowConfidenceSegments: segments.filter { $0.confidence != .high }.count,
+            wordCount: segments.reduce(0) { $0 + $1.words.count },
+            transcriptLineCount: transcript.split(separator: "\n").count,
+            transcriptCharacterCount: transcript.count,
+            userEditsMatchFormattedTranscript: saved.map { $0.userEdits == transcript } ?? false,
+            speakerIDsBySource: speakerIDs.mapValues { $0.sorted() },
+            unassignedSegmentsBySource: unassigned,
+            speakerNameCount: saved?.speakerNames.count ?? 0,
+            matchedAppDiagnosticSettings: matchAppDiagnostics,
+            appDiagnosticsEnabled: appDiagnosticsEnabled,
+            appRetainAllCapturedAudio: appRetainAllCapturedAudio,
+            stage: stageReport
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(run).write(to: outputDirectory.appendingPathComponent("run.json"), options: .atomic)
+        print("RETRANSCRIBE_RESULT result=\(result) segments=\(segments.count) lines=\(run.transcriptLineCount) engine=\(run.sessionDiarizationEngine ?? "none") recover=\(Int(timings["recover"] ?? 0))s out=\(outputDirectory.path)")
+
+        // MARK: Checks
+
+        // The originals must be exactly as they were.
+        #expect(try FileFingerprint(originalMicrophone) == microphoneBefore)
+        #expect(try FileFingerprint(originalSystem) == systemBefore)
+        #expect(try FileFingerprint(originalSessionJSON) == originalSessionBefore)
+        #expect(capture.startCount == 0)
+        #expect(coachingFactoryCalls.count == 0)
+        #expect(coachingProvider.requestCount == 0)
+        #expect(model.transcriptSyncFolderPath == nil)
+
+        guard result == "success", let saved else {
+            throw RetranscriptionError.recoveryFailed(
+                "\(stateLabel(finalState)); \(model.statusMessage); record failure: \(model.recoveries.first { $0.session.id == sessionID }?.failureReason ?? "none")"
+            )
+        }
+        #expect(saved.status == .ready)
+        #expect(saved.captureTopology == .automatic)
+        #expect(!saved.segments.isEmpty)
+        #expect(!transcript.isEmpty)
+        if saved.diarizationEngine != .sortformerHybrid {
+            print("RETRANSCRIBE_WARNING session engine is \(saved.diarizationEngine?.rawValue ?? "none"), not Sortformer hybrid; see statusMessage in run.json")
+        }
+
+        if stageEnabled {
+            let stage = try #require(stageReport, "staging did not run")
+            let shares = stage.votes
+                .map { "\($0.newSpeakerID)=\($0.method == "overlap" ? String(format: "%.3f", $0.share ?? 0) : $0.method)" }
+                .joined(separator: ",")
+            print("RETRANSCRIBE_STAGE result=\(stage.result) shares=\(shares) drive=\(stage.driveFilename ?? "none") files=\(stage.libraryFiles.map(\.path)) out=\(stageDirectory.path)")
+            guard stage.result == "staged" else {
+                throw RetranscriptionError.stagingFailed(stage.failures.joined(separator: "; "))
+            }
+            #expect(stage.verification?.allPassed == true)
+        }
+    }
+}
