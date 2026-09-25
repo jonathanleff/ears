@@ -15,11 +15,17 @@ import Testing
 // after; README.md ("Re-transcribing a retained session") describes both modes and
 // how to apply a staged replacement.
 //
+// A recovery is not a full finalization: there is no live decoder, so nothing is
+// stitched in where the whole-file pass left a gap (LocalTranscriptionService.stitch).
+// run.json lists the saved text the recovery has no counterpart for
+// (savedTextOutsideRecovery), which a staged replacement drops.
+//
 // The recovery record carries the microphone start delay the original capture
 // measured, as a real recording's record does from its first checkpoint, so echo
-// removal searches the same window the session's own finalization did. A session
-// saved before the delay was recorded has none, and finalization then searched
-// both directions too.
+// removal searches the same window the session's own finalization did. An automatic
+// session saved before the delay was recorded has none, and finalization then
+// searched both directions too. A session recorded in Call or In person mode had no
+// echo removed at finalization; the recovery removes it.
 //
 // It is skipped unless EARS_RETRANSCRIBE_SESSION or EARS_RETRANSCRIBE_OUT is set, and
 // then fails unless both are:
@@ -186,6 +192,18 @@ private struct TrackReport: Codable {
     var channels: Int
 }
 
+/// A stretch of the saved transcript with no counterpart in the recovery.
+private struct SavedPassage: Codable, Equatable {
+    var source: String
+    var startOffset: Double
+    var endOffset: Double
+    var speakerID: String?
+    /// The name the saved session gave the speaker, if any.
+    var speakerName: String?
+    var wordCount: Int
+    var text: String
+}
+
 private struct RetranscriptionRun: Codable {
     var revision: String
     var label: String?
@@ -240,6 +258,12 @@ private struct RetranscriptionRun: Codable {
     var speakerIDsBySource: [String: [String]]
     var unassignedSegmentsBySource: [String: Int]
     var speakerNameCount: Int
+    /// Saved text the recovery has no counterpart for (savedTextOutsideRecovery):
+    /// live text the original finalization kept, which a recovery cannot produce, and
+    /// saved text the current build no longer produces. A staged replacement drops it.
+    var savedTextOutsideRecovery: [SavedPassage]
+    var savedWordsOutsideRecovery: Int
+    var savedSecondsOutsideRecovery: Double
     /// EARS_RETRANSCRIBE_DIAGNOSTICS: the test's AppModel started with both settings on.
     var matchedAppDiagnosticSettings: Bool
     /// What the user's app has set (read only from com.jonathan.ears), for comparison.
@@ -456,6 +480,32 @@ private func overlapVotes(new newSpans: [WordSpan], old oldSpans: [WordSpan]) ->
         }
     }
     return votes
+}
+
+/// Saved text the recovery has no counterpart for: the fragments of the saved segments
+/// that finalization's own stitching rule (TranscriptReconciler) would keep next to the
+/// recovered segments, as it keeps live text next to the whole-file pass. A recovery
+/// runs only the whole-file pass, so live text the original finalization kept where
+/// its whole-file pass left a gap lands here, and so does saved text the current build
+/// no longer produces, such as removed speaker echo or a dropped hallucination. The
+/// replacement staging builds has none of it.
+private func savedTextOutsideRecovery(original: TranscriptSession, recovered: TranscriptSession) -> [SavedPassage] {
+    let recoveredIDs = Set(recovered.segments.map(\.id))
+    return TranscriptReconciler()
+        .reconcile(stabilized: original.segments, authoritative: recovered.segments)
+        .filter { !recoveredIDs.contains($0.id) }
+        .map { fragment in
+            let speakerID = fragment.speakerAssignment?.speakerID
+            return SavedPassage(
+                source: fragment.source.rawValue,
+                startOffset: fragment.startOffset,
+                endOffset: fragment.endOffset,
+                speakerID: speakerID,
+                speakerName: speakerID.flatMap { original.speakerNames[$0] },
+                wordCount: fragment.text.split(whereSeparator: \.isWhitespace).count,
+                text: fragment.text
+            )
+        }
 }
 
 private func listTree(_ root: URL) -> [StagedFile] {
@@ -1141,6 +1191,7 @@ struct SessionRetranscriptionTests {
                 unassigned[segment.source.rawValue, default: 0] += 1
             }
         }
+        let outsideRecovery = saved.map { savedTextOutsideRecovery(original: originalSession, recovered: $0) } ?? []
         var stageReport: StageReport?
         if stageEnabled, result == "success", let saved {
             let stageStart = clock.now
@@ -1161,7 +1212,7 @@ struct SessionRetranscriptionTests {
             revision: environment["EARS_RETRANSCRIBE_REVISION"] ?? "unknown",
             label: environment["EARS_RETRANSCRIBE_LABEL"],
             tool: "Tests/EarsTests/SessionRetranscriptionTests.swift",
-            pipeline: "AppModel.recover (whole-file recovery pass, echo filter, per-track diarization)",
+            pipeline: "AppModel.recover (whole-file recovery pass, echo filter, per-track diarization; no live pass, so no live/whole-file stitching)",
             result: result,
             appState: stateLabel(finalState),
             statusMessage: model.statusMessage,
@@ -1209,6 +1260,9 @@ struct SessionRetranscriptionTests {
             speakerIDsBySource: speakerIDs.mapValues { $0.sorted() },
             unassignedSegmentsBySource: unassigned,
             speakerNameCount: saved?.speakerNames.count ?? 0,
+            savedTextOutsideRecovery: outsideRecovery,
+            savedWordsOutsideRecovery: outsideRecovery.reduce(0) { $0 + $1.wordCount },
+            savedSecondsOutsideRecovery: outsideRecovery.reduce(0) { $0 + ($1.endOffset - $1.startOffset) },
             matchedAppDiagnosticSettings: matchAppDiagnostics,
             appDiagnosticsEnabled: appDiagnosticsEnabled,
             appRetainAllCapturedAudio: appRetainAllCapturedAudio,
@@ -1218,6 +1272,11 @@ struct SessionRetranscriptionTests {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(run).write(to: outputDirectory.appendingPathComponent("run.json"), options: .atomic)
         print("RETRANSCRIBE_RESULT result=\(result) segments=\(segments.count) lines=\(run.transcriptLineCount) engine=\(run.sessionDiarizationEngine ?? "none") recover=\(Int(timings["recover"] ?? 0))s out=\(outputDirectory.path)")
+        // Counts only: the passages' words stay in run.json.
+        if !outsideRecovery.isEmpty {
+            let outsideSeconds = String(format: "%.1f", run.savedSecondsOutsideRecovery)
+            print("RETRANSCRIBE_NOTE \(outsideRecovery.count) passages of the saved transcript (\(run.savedWordsOutsideRecovery) words, \(outsideSeconds) s) have no counterpart in the recovery, which has no live pass: live text the original finalization kept, or text this build no longer produces.\(stageEnabled ? " A staged replacement does not have them." : "") See savedTextOutsideRecovery in run.json.")
+        }
 
         // MARK: Checks
 
@@ -1653,6 +1712,62 @@ struct RetranscriptionToolTests {
         #expect(staged.captureTopology == .automatic)
         #expect(staged.expectedSpeakerCount == 2)
         #expect(staged.speakerNames == ["room-1": "Dana", "room-2": "Lee"])
+    }
+
+    // A recovery has no live pass. A short reply only the live decoder caught, which
+    // the original finalization kept in a gap of its whole-file pass, has no
+    // counterpart in the recovery. Staging still passes every check, and its
+    // replacement does not have the reply, so the run must list it.
+    @Test func savedTextWithNoCounterpartInTheRecoveryIsListed() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var original = Synthetic.original()
+        let liveReply = Synthetic.segment(.others, "okay that works for me", at: 12, speaker: "remote-1")
+        original.segments.append(liveReply)
+        original.userEdits = TranscriptFormatter.format(original)
+        let recovered = Synthetic.recovered(from: original, microphoneStartDelay: original.microphoneStartDelay)
+
+        let outside = savedTextOutsideRecovery(original: original, recovered: recovered)
+
+        // Words the recovery transcribed differently at the same times ("noon" for
+        // "lunch", "one" for "a") are covered by it; only the reply is listed.
+        #expect(outside == [SavedPassage(
+            source: "others",
+            startOffset: liveReply.startOffset,
+            endOffset: liveReply.endOffset,
+            speakerID: "remote-1",
+            speakerName: "Sam",
+            wordCount: 5,
+            text: "okay that works for me"
+        )])
+
+        let report = await Synthetic.stage(recovered: recovered, original: original, in: root)
+        #expect(report.result == "staged", "\(report.failures)")
+        let staged = try #require(try await Synthetic.staged(original.id, in: root))
+        #expect(!(staged.userEdits ?? "").contains("okay that works for me"))
+    }
+
+    // Only the part of a saved segment outside the recovery's coverage is listed, by
+    // the rule finalization uses for live text: the recovery's segments count with
+    // TranscriptReconciler.coverageTolerance on each side, so "and", which starts
+    // 0.08 s after the recovered segment ends, is covered and the words after it are
+    // not.
+    @Test func onlyTheUncoveredPartOfASavedSegmentIsListed() {
+        var original = Synthetic.original()
+        original.segments[1] = Synthetic.segment(
+            .others, "sounds good I will share the tracker in a minute and then send the notes around", at: 6, speaker: "remote-1"
+        )
+        let recovered = Synthetic.recovered(from: original, microphoneStartDelay: original.microphoneStartDelay)
+        let recoveredEnd = recovered.segments[1].endOffset
+        #expect(abs(recoveredEnd - 9.92) < 1e-9)
+
+        let outside = savedTextOutsideRecovery(original: original, recovered: recovered)
+
+        #expect(outside.map(\.text) == ["then send the notes around"])
+        #expect(outside.first?.source == "others")
+        #expect(outside.first.map { $0.startOffset > recoveredEnd + TranscriptReconciler.coverageTolerance } == true)
+        #expect(outside.first?.wordCount == 5)
+        #expect(savedTextOutsideRecovery(original: recovered, recovered: recovered).isEmpty)
     }
 
     // A recovery that ran without the delay searched the wrong window, and its

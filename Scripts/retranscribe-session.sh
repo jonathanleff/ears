@@ -1,7 +1,10 @@
 #!/bin/zsh
 # Re-transcribes a saved Ears session from its two retained tracks with the app's own
 # recovery pipeline, inside a throwaway library under the output directory, and checks
-# that the Ears library and the synced transcript folders did not change. With --stage
+# that the Ears library and the synced transcript folders did not change. A recovery
+# runs the whole-file pass without the live decoder, so live text the session's own
+# finalization kept has no counterpart; run.json lists it as savedTextOutsideRecovery,
+# and a staged replacement does not have it. With --stage
 # it also stages a replacement for the saved session under <output-dir>/stage, which
 # is applied by hand (see "Re-transcribing a retained session" in README.md).
 #
@@ -164,6 +167,9 @@ set -e
 snapshot after
 
 echo "test exit status: $TEST_STATUS"
+# Repeated here so they are not lost in the test log: saved text the recovery has
+# no counterpart for, and a topology change. They carry counts only, no meeting text.
+grep -E '^RETRANSCRIBE_(STAGE_)?NOTE ' "$OUT/test.log" || true
 if ! grep -q "RETRANSCRIBE_RESULT" "$OUT/test.log"; then
   echo "the re-transcription test did not run; see $OUT/test.log"
   (( TEST_STATUS != 0 )) || TEST_STATUS=1
