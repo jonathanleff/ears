@@ -553,13 +553,31 @@ final class TranscriptLayoutManager: NSLayoutManager {
     /// Each highlight colour in use and its selected shade.
     var selectedFills: [(highlight: NSColor, selected: NSColor)] = []
     /// What `drawBackground` is drawing, so a fill looks only at the text on
-    /// screen however large the selection.
-    private var drawing: (origin: NSPoint, characters: NSRange)?
+    /// screen however large the selection, and the selection it is drawing.
+    private var drawing: (origin: NSPoint, characters: NSRange, selection: [NSRange])?
 
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
-        drawing = (origin, characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil))
+        drawing = (
+            origin,
+            characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil),
+            selectedFills.isEmpty ? [] : selectedRangesForDrawing()
+        )
         defer { drawing = nil }
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+    }
+
+    /// The text view's selection, read on the main actor that owns it.
+    ///
+    /// A layout manager is not isolated to the main actor, but AppKit draws
+    /// views on the main thread, and the transcript's text view does not draw
+    /// concurrently, so `drawBackground` always runs there. Should it ever run
+    /// elsewhere, the selection is drawn in the system's colour throughout
+    /// rather than reading the view from the wrong thread.
+    private func selectedRangesForDrawing() -> [NSRange] {
+        guard Thread.isMainThread, let textView = firstTextView else { return [] }
+        return MainActor.assumeIsolated {
+            textView.selectedRanges.map(\.rangeValue)
+        }
     }
 
     /// TextKit fills the selection over highlighted text in place of the
@@ -575,7 +593,6 @@ final class TranscriptLayoutManager: NSLayoutManager {
         guard !selectedFills.isEmpty, rectCount > 0, charRange.length > 0,
               // A highlight's own fill.
               !selectedFills.contains(where: { $0.highlight === color }),
-              let textView = firstTextView,
               let drawing,
               let filled = charRange.intersection(drawing.characters) else { return }
         let bounds = UnsafeBufferPointer(start: rectArray, count: rectCount)
@@ -583,8 +600,8 @@ final class TranscriptLayoutManager: NSLayoutManager {
         // before the next.
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
-        for value in textView.selectedRanges {
-            guard let selected = value.rangeValue.intersection(filled), selected.length > 0 else { continue }
+        for range in drawing.selection {
+            guard let selected = range.intersection(filled), selected.length > 0 else { continue }
             var index = selected.location
             while index < NSMaxRange(selected) {
                 var run = NSRange()

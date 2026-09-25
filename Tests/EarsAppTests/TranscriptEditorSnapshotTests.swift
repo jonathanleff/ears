@@ -288,6 +288,7 @@ private func luminanceContrast(_ lhs: NSColor, _ rhs: NSColor) -> Double {
     }
 }
 
+@MainActor
 private func findSearchField(in view: NSView?) -> NSSearchField? {
     guard let view else { return nil }
     if let field = view as? NSSearchField { return field }
