@@ -318,8 +318,9 @@ public enum SpeakerAttributor {
     /// How far a Whisper segment that no range touches may lie from the nearest
     /// range on its track and still take that range's speaker.
     public static let nearestRangeReach: TimeInterval = 1
-    /// How much farther every other speaker's nearest range must be before the
-    /// nearest one is taken; closer than this, the segment stays unknown.
+    /// How much farther every other speaker's nearest range must be before an
+    /// uncovered edge run or segment takes the nearest one's speaker; closer
+    /// than this, it stays unknown.
     public static let nearestRangeMargin: TimeInterval = 0.3
 
     /// Attributes speakers to the segments captured on `diarizedSource`; every
@@ -409,7 +410,7 @@ public enum SpeakerAttributor {
             )
         }
         bridgeUncoveredWords(&attributed, tentative: tentative)
-        absorbUncoveredEdgeRuns(&attributed, tentative: tentative)
+        absorbUncoveredEdgeRuns(&attributed, ranges: ranges, tentative: tentative)
         if attributed.allSatisfy({ $0.assignment.speakerID == nil }),
            let speakerID = nearestSpeaker(to: sourceWords, in: ranges) {
             for index in attributed.indices {
@@ -596,20 +597,31 @@ public enum SpeakerAttributor {
     }
 
     /// Gives a short uncovered run at the start or end of a Whisper segment the
-    /// speaker of the words beside it. No range covers the absorbed words, so
-    /// they stay low confidence. An uncovered run between two speakers is not
-    /// at an edge and stays unknown.
-    private static func absorbUncoveredEdgeRuns(_ words: inout [AttributedWord], tentative: Bool) {
+    /// speaker of the words beside it, when that speaker's range is also the
+    /// clearly nearest to the run: every other speaker's nearest range must be
+    /// at least `nearestRangeMargin` farther. A backchannel that Whisper appends
+    /// to another speaker's segment lies next to its own speaker's range, so it
+    /// stays unknown instead of joining the wrong line. No range covers the
+    /// absorbed words, so they stay low confidence. An uncovered run between two
+    /// speakers is not at an edge and stays unknown.
+    private static func absorbUncoveredEdgeRuns(
+        _ words: inout [AttributedWord],
+        ranges: [DiarizationRange],
+        tentative: Bool
+    ) {
         guard let firstCovered = words.firstIndex(where: { $0.assignment.speakerID != nil }),
               let lastCovered = words.lastIndex(where: { $0.assignment.speakerID != nil }) else { return }
         func absorb(_ run: Range<Int>, into neighbor: Int) {
             guard let first = run.first, let last = run.last,
                   let speakerID = words[neighbor].assignment.speakerID else { return }
+            let start = words[first].word.startOffset
+            let end = words[last].word.endOffset
             let gap = neighbor > last
-                ? words[neighbor].word.startOffset - words[last].word.endOffset
-                : words[first].word.startOffset - words[neighbor].word.endOffset
-            guard words[last].word.endOffset - words[first].word.startOffset <= edgeRunSpan,
-                  gap <= edgeRunGap else { return }
+                ? words[neighbor].word.startOffset - end
+                : start - words[neighbor].word.endOffset
+            guard end - start <= edgeRunSpan,
+                  gap <= edgeRunGap,
+                  clearlyNearestRange(from: start, to: end, in: ranges)?.speakerID == speakerID else { return }
             for index in run {
                 words[index].assignment = SpeakerAssignment(
                     speakerID: speakerID,
@@ -627,17 +639,32 @@ public enum SpeakerAttributor {
     /// other speaker's nearest range is at least `nearestRangeMargin` farther.
     private static func nearestSpeaker(to words: [TranscriptWord], in ranges: [DiarizationRange]) -> String? {
         guard let start = words.map(\.startOffset).min(),
-              let end = words.map(\.endOffset).max() else { return nil }
+              let end = words.map(\.endOffset).max(),
+              let nearest = clearlyNearestRange(from: start, to: end, in: ranges),
+              nearest.distance <= nearestRangeReach else { return nil }
+        return nearest.speakerID
+    }
+
+    /// The speaker whose range lies nearest `start...end`, and how far it is,
+    /// when every other speaker's nearest range is at least
+    /// `nearestRangeMargin` farther. Two speakers about as near give nil.
+    private static func clearlyNearestRange(
+        from start: TimeInterval,
+        to end: TimeInterval,
+        in ranges: [DiarizationRange]
+    ) -> (speakerID: String, distance: TimeInterval)? {
         var distances: [String: TimeInterval] = [:]
         for range in ranges {
             let distance = max(0, range.startOffset - end, start - range.endOffset)
             distances[range.speakerID] = min(distances[range.speakerID] ?? .infinity, distance)
         }
-        let ranked = distances.sorted { $0.value < $1.value }
-        guard let nearest = ranked.first, nearest.value <= nearestRangeReach else { return nil }
+        let ranked = distances.sorted { lhs, rhs in
+            lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value < rhs.value
+        }
+        guard let nearest = ranked.first else { return nil }
         if let runnerUp = ranked.dropFirst().first, runnerUp.value - nearest.value < nearestRangeMargin {
             return nil
         }
-        return nearest.key
+        return (nearest.key, nearest.value)
     }
 }

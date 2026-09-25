@@ -441,6 +441,46 @@ func uncoveredLastWordJoinsItsSegmentWithDoubt(source: AudioSource) {
     #expect(aligned[0].speakerAssignment?.isUnknown == true)
 }
 
+// An edge word joins its segment only when its segment's speaker is also the
+// clearly nearest range. A backchannel Whisper appended to another speaker's
+// line, right before the backchannel speaker's range, stays unknown instead of
+// joining that line, and so does an edge word another speaker's range is about
+// as near. The covered words keep their confidence.
+@Test(arguments: [AudioSource.others, .me])
+func uncoveredEdgeWordNearAnotherSpeakerStaysUnknown(source: AudioSource) {
+    // Words at 10.0, 10.4, ... 11.6 s; "yeah" runs 11.6-11.92 s.
+    let backchannel = spoken(source, "we can ship it yeah", at: 10)
+    let backchannelRanges = [
+        // Ends 0.35 s before "yeah".
+        DiarizationRange(speakerID: "remote-1", startOffset: 9.9, endOffset: 11.25, qualityScore: 0.9),
+        // Starts 0.01 s after it.
+        DiarizationRange(speakerID: "remote-2", startOffset: 11.93, endOffset: 12.4, qualityScore: 0.9),
+    ]
+
+    let appended = SpeakerAttributor.align([backchannel], tracks: [source: backchannelRanges])
+
+    #expect(appended.map(\.text) == ["we can ship it", "yeah"])
+    #expect(appended.map(\.speakerAssignment?.speakerID) == ["remote-1", nil])
+    #expect(appended.map(\.speakerAssignment?.confidence) == [.high, .low])
+    #expect(appended.map(\.speakerAssignment?.isUnknown) == [false, true])
+
+    // Words at 20.0, 20.4 and 20.8 s; "so" runs 20.0-20.32 s.
+    let opening = spoken(source, "so we go", at: 20)
+    let openingRanges = [
+        // Ends 0.1 s before "so".
+        DiarizationRange(speakerID: "remote-2", startOffset: 19, endOffset: 19.9, qualityScore: 0.9),
+        // Starts 0.08 s after it and covers the rest of the segment.
+        DiarizationRange(speakerID: "remote-1", startOffset: 20.4, endOffset: 21.2, qualityScore: 0.9),
+    ]
+
+    let contested = SpeakerAttributor.align([opening], tracks: [source: openingRanges])
+
+    #expect(contested.map(\.text) == ["so", "we go"])
+    #expect(contested.map(\.speakerAssignment?.speakerID) == [nil, "remote-1"])
+    #expect(contested.map(\.speakerAssignment?.isUnknown) == [true, false])
+    #expect(contested[1].speakerAssignment?.confidence == .high)
+}
+
 // Absorption changes only uncovered words. An edge word another speaker covers
 // keeps that speaker, and takes the uncovered word before it.
 @Test func coveredEdgeWordKeepsItsSpeaker() {
