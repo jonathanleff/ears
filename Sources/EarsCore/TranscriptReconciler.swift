@@ -6,7 +6,8 @@ import Foundation
 /// The rule is replacement, not merging: wherever the authoritative pass
 /// produced text, it is the only text kept for that span. Live hypotheses are
 /// retained solely for audio the authoritative pass did not cover, such as the
-/// pauses between its segments or a candidate it rejected. Word-level alignment
+/// pauses between its segments or a candidate it rejected, and only where
+/// another decode has not already placed the same word. Word-level alignment
 /// of the two passes was tried before and interleaved their wording whenever
 /// they disagreed ("Overlapping hypotheses interleaved the same words.").
 public struct TranscriptReconciler: Sendable {
@@ -16,6 +17,21 @@ public struct TranscriptReconciler: Sendable {
     /// a live word straddling a boundary is the same word the authoritative pass
     /// already transcribed, not new speech.
     public static let coverageTolerance: TimeInterval = 0.35
+
+    /// A live word outside authoritative coverage is still dropped when another
+    /// decode placed a word with the same normalized spelling this close to it,
+    /// or overlapping it. Whisper stretches a word's start back across the pause
+    /// before it, so a live copy of the first word of the next authoritative
+    /// segment ends on that word while its midpoint sits in the pause ("so So").
+    /// Where the whole-file pass lost a window, overlapping live decode windows
+    /// re-emit the same words. Words of one live segment are never compared with
+    /// each other, so a stutter inside one decode survives.
+    public static let duplicateWordTolerance: TimeInterval = 0.3
+
+    /// Only the last this-many seconds of a word are compared for duplicates.
+    /// The stretched start of a long word must not reach back to an earlier,
+    /// separate utterance of the same word.
+    public static let spokenWordSpan: TimeInterval = 0.8
 
     private let tolerance: TimeInterval
 
@@ -42,7 +58,15 @@ public struct TranscriptReconciler: Sendable {
 
     private struct Token {
         let raw: String
-        let word: TranscriptWord?
+        let key: String
+        /// Decoder words spelling this token: usually one, several when
+        /// WhisperKit splits a token (" well" + "-known" for "well-known").
+        let words: [TranscriptWord]
+
+        var interval: ClosedRange<TimeInterval>? {
+            guard let first = words.first, let last = words.last else { return nil }
+            return first.startOffset...max(first.startOffset, last.endOffset)
+        }
     }
 
     private struct Fragment {
@@ -50,21 +74,48 @@ public struct TranscriptReconciler: Sendable {
         let sequence: Int
     }
 
+    /// A word already in the transcript, keyed by its normalized spelling.
+    private struct PlacedWord {
+        let interval: ClosedRange<TimeInterval>
+        /// Index of the live segment that placed it; nil for authoritative text.
+        let owner: Int?
+    }
+
     private func reconcileSource(_ live: [TranscriptSegment], _ whole: [TranscriptSegment]) -> [Fragment] {
         let whole = whole.sorted { $0.startOffset < $1.startOffset }
         var result = whole.enumerated().map { Fragment(segment: $0.element, sequence: $0.offset) }
-        guard !whole.isEmpty else {
-            return live.sorted { $0.startOffset < $1.startOffset }
-                .enumerated().map { Fragment(segment: $0.element, sequence: $0.offset) }
-        }
         let coverage = coverageIntervals(whole)
-        for segment in live.sorted(by: { $0.startOffset < $1.startOffset }) {
+        var placed: [String: [PlacedWord]] = [:]
+        for token in whole.flatMap(tokens) {
+            guard !token.key.isEmpty, let interval = token.interval else { continue }
+            placed[token.key, default: []].append(PlacedWord(interval: interval, owner: nil))
+        }
+        for (owner, segment) in live.sorted(by: { $0.startOffset < $1.startOffset }).enumerated() {
             let tokens = self.tokens(segment)
             let slots = tokenSlots(segment, count: tokens.count)
-            let keep = tokens.indices.map { index -> Bool in
-                let instant = tokens[index].word.map { ($0.startOffset + $0.endOffset) / 2 }
-                    ?? (slots[index] + slots[index + 1]) / 2
-                return !coverage.contains { $0.contains(instant) }
+            let timed = tokens.contains { $0.interval != nil }
+            var keep: [Bool] = []
+            for (index, token) in tokens.enumerated() {
+                guard timed else {
+                    let instant = (slots[index] + slots[index + 1]) / 2
+                    keep.append(!coverage.contains { $0.contains(instant) })
+                    continue
+                }
+                // A punctuation-only token with no decoder word of its own
+                // follows the word before it.
+                guard let interval = token.interval else {
+                    keep.append(keep.last ?? true)
+                    continue
+                }
+                let instant = (interval.lowerBound + interval.upperBound) / 2
+                keep.append(
+                    !coverage.contains { $0.contains(instant) }
+                        && !isDuplicate(token.key, interval, owner: owner, in: placed)
+                )
+            }
+            for (index, token) in tokens.enumerated() where keep[index] {
+                guard !token.key.isEmpty, let interval = token.interval else { continue }
+                placed[token.key, default: []].append(PlacedWord(interval: interval, owner: owner))
             }
             result += fragments(segment, tokens: tokens, keep: keep, slots: slots, sequence: result.count)
         }
@@ -85,15 +136,74 @@ public struct TranscriptReconciler: Sendable {
         return intervals
     }
 
+    /// Whether a word spelled `key` from another decode, the authoritative text
+    /// or an earlier live segment, lies within `duplicateWordTolerance` of the
+    /// live word at `interval` or overlaps it.
+    private func isDuplicate(
+        _ key: String,
+        _ interval: ClosedRange<TimeInterval>,
+        owner: Int,
+        in placed: [String: [PlacedWord]]
+    ) -> Bool {
+        guard !key.isEmpty, let candidates = placed[key] else { return false }
+        let live = spoken(interval)
+        return candidates.contains { word in
+            guard word.owner != owner else { return false }
+            // An authoritative word that ends before the live word is spoken
+            // is a separate utterance: a short reply that only the live pass
+            // caught ("Is that okay?" "Okay.").
+            if word.owner == nil, word.interval.upperBound < live.lowerBound { return false }
+            let other = spoken(word.interval)
+            let gap = max(other.lowerBound, live.lowerBound) - min(other.upperBound, live.upperBound)
+            return gap <= Self.duplicateWordTolerance
+        }
+    }
+
+    /// The last `spokenWordSpan` of a word. Whisper absorbs the silence before
+    /// a word into its start, so a long word was spoken at its end.
+    private func spoken(_ interval: ClosedRange<TimeInterval>) -> ClosedRange<TimeInterval> {
+        max(interval.lowerBound, interval.upperBound - Self.spokenWordSpan)...interval.upperBound
+    }
+
+    /// Whitespace tokens of the segment text, each paired with the decoder
+    /// words that spell it. WhisperKit's words do not always split where the
+    /// text does (" well" + "-known" for "well-known"), so words are consumed
+    /// until their normalized spellings concatenate to the token's. When the two
+    /// cannot be aligned, no token carries timing and callers fall back to
+    /// evenly spaced estimates.
     private func tokens(_ segment: TranscriptSegment) -> [Token] {
         let raw = segment.text.split(whereSeparator: \.isWhitespace).map(String.init)
-        let words = segment.words.flatMap { word in
-            word.text.split(whereSeparator: \.isWhitespace).map { (normalize(String($0)), word) }
+        let untimed = raw.map { Token(raw: $0, key: normalize($0), words: []) }
+        let pieces = segment.words.flatMap { word in
+            word.text.split(whereSeparator: \.isWhitespace).map { (key: normalize(String($0)), word: word) }
         }
-        let wordsMatch = raw.map(normalize) == words.map { $0.0 }
-        return raw.enumerated().map { index, text in
-            Token(raw: text, word: wordsMatch ? words[index].1 : nil)
+        guard !pieces.isEmpty else { return untimed }
+        var result: [Token] = []
+        var next = 0
+        for text in raw {
+            let key = normalize(text)
+            var spelled = ""
+            var words: [TranscriptWord] = []
+            if key.isEmpty {
+                while next < pieces.count, pieces[next].key.isEmpty {
+                    words.append(pieces[next].word)
+                    next += 1
+                }
+            } else {
+                while next < pieces.count, spelled.count < key.count {
+                    spelled += pieces[next].key
+                    words.append(pieces[next].word)
+                    next += 1
+                    guard key.hasPrefix(spelled) else { return untimed }
+                }
+                guard spelled == key else { return untimed }
+            }
+            result.append(Token(raw: text, key: key, words: words.reduce(into: []) { unique, word in
+                if unique.last != word { unique.append(word) }
+            }))
         }
+        guard pieces[next...].allSatisfy({ $0.key.isEmpty }) else { return untimed }
+        return result
     }
 
     private func normalize(_ text: String) -> String {
@@ -132,7 +242,7 @@ public struct TranscriptReconciler: Sendable {
             var segment = original
             segment.id = UUID()
             segment.text = retained.map(\.raw).joined(separator: " ")
-            segment.words = retained.compactMap(\.word).reduce(into: []) { words, word in
+            segment.words = retained.flatMap(\.words).reduce(into: []) { words, word in
                 if words.last != word { words.append(word) }
             }
             if let first = segment.words.first, let last = segment.words.last {
