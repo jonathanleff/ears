@@ -38,12 +38,7 @@ private func finalized(
     wholeFile: [TranscriptSegment],
     timelines: [AudioSource: AudioActivityTimeline]
 ) -> [String] {
-    let reconciled = TranscriptReconciler().reconcile(stabilized: live, authoritative: wholeFile)
-    return LocalTranscriptionService.removingGapFillWithoutActivity(
-        from: reconciled,
-        authoritative: wholeFile,
-        timelines: timelines
-    ).map(\.text)
+    LocalTranscriptionService.stitch(live: live, authoritative: wholeFile, timelines: timelines).map(\.text)
 }
 
 @Test func liveGapFillOnSilenceIsDroppedAndSpeechIsKept() {

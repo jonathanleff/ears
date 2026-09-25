@@ -240,15 +240,12 @@ actor LocalTranscriptionService {
                 systemURL: systemAudioURL
             )
             latencies["authoritative-pass"] = ProcessInfo.processInfo.systemUptime - authoritativeStart
-            let reconciled = transcriptReconciler.reconcile(
-                stabilized: live,
-                authoritative: authoritative.segments
-            )
             return TranscriptionFinalization(
-                segments: Self.removingGapFillWithoutActivity(
-                    from: reconciled,
+                segments: Self.stitch(
+                    live: live,
                     authoritative: authoritative.segments,
-                    timelines: authoritative.activityTimelines
+                    timelines: authoritative.activityTimelines,
+                    reconciler: transcriptReconciler
                 ),
                 usedAuthoritativePass: true,
                 warning: nil,
@@ -371,6 +368,23 @@ actor LocalTranscriptionService {
         }
         guard readableSourceCount > 0 else { throw LocalTranscriptionError.noRecoveryAudio }
         return (recovered.sorted { $0.startOffset < $1.startOffset }, timelines)
+    }
+
+    /// The finalized transcript when the whole-file pass succeeded: live hypotheses
+    /// reconciled against the whole-file text, then any live text the reconciler kept
+    /// on audio without measured activity removed. The order matters: the activity
+    /// check must see the fragments the reconciler kept, not whole live segments.
+    nonisolated static func stitch(
+        live: [TranscriptSegment],
+        authoritative: [TranscriptSegment],
+        timelines: [AudioSource: AudioActivityTimeline],
+        reconciler: TranscriptReconciler = TranscriptReconciler()
+    ) -> [TranscriptSegment] {
+        removingGapFillWithoutActivity(
+            from: reconciler.reconcile(stabilized: live, authoritative: authoritative),
+            authoritative: authoritative,
+            timelines: timelines
+        )
     }
 
     /// Removes live text that the reconciler kept in the whole-file pass's gaps when
