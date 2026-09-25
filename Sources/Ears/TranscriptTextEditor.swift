@@ -57,7 +57,14 @@ struct TranscriptTextEditor: NSViewRepresentable {
 /// Every committed edit goes to `onEdit`. Text arriving from the model replaces
 /// what is shown only when it differs from what the two last agreed on, so the
 /// editor's own edits coming back cannot loop, and never while an input method
-/// is composing: that text waits until the composition ends.
+/// is composing: that text waits until the composition ends, and what the
+/// composition committed is merged into it where the two touch different text.
+///
+/// Undo covers the user's own edits since the session was opened or the model
+/// last changed its text. The model changes the text when a speaker is renamed
+/// or the Speaker labels switch is used, and it changes the session's speaker
+/// names with it; undoing only the text would bring back labels that no
+/// speaker has any more.
 @MainActor
 final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     /// How long typing may pause before highlights are recomputed from the text.
@@ -174,6 +181,11 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
             pendingExternalText = nil
         } else if textView.hasMarkedText() {
             pendingExternalText = text
+        } else if textView.string != syncedText {
+            // A composition has just ended and is not reported yet. Merge
+            // with it once it is, outside this view update.
+            pendingExternalText = text
+            compositionEnded()
         } else {
             applyExternalText(text)
             needsHighlightRefresh = true
@@ -214,8 +226,13 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         lastEdit = nil
     }
 
-    /// Replaces only the part of the text that changed, as one undoable step,
-    /// so the user's earlier edits in this session stay undoable after it.
+    /// Shows the model's text, replacing only the part that changed so the
+    /// caret and selection stay near where they were, and starts a fresh undo
+    /// history.
+    ///
+    /// The change is not undoable: it goes with a change to the session's
+    /// speaker names that undo cannot reach (see the type's documentation).
+    /// Earlier steps go too, since they record ranges of the text before it.
     private func applyExternalText(_ newText: String) {
         let current = textStorage.string as NSString
         let change = Self.changedRanges(from: current, to: newText as NSString)
@@ -235,21 +252,22 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
             return NSValue(range: adjusted)
         }
 
+        // Going through shouldChangeText and didChangeText, which need the
+        // view editable, tells the view's find, spelling and accessibility
+        // support about the change.
         let wasEditable = textView.isEditable
-        textView.breakUndoCoalescing()
         textView.isEditable = true
         isApplyingExternalText = true
         let styled = NSAttributedString(string: replacement, attributes: baseAttributes)
         if textView.shouldChangeText(in: change.old, replacementString: replacement) {
             textStorage.replaceCharacters(in: change.old, with: styled)
             textView.didChangeText()
-            undoManager.setActionName("Transcript Update")
         } else {
             textStorage.replaceCharacters(in: change.old, with: styled)
-            undoManager.removeAllActions()
         }
         isApplyingExternalText = false
         textView.isEditable = wasEditable
+        undoManager.removeAllActions()
         textView.breakUndoCoalescing()
         textView.selectedRanges = selection
         syncedText = newText
@@ -257,9 +275,53 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         lastEdit = nil
     }
 
+    /// `theirs` with the change that turned `base` into `ours` applied to it
+    /// as well, or nil when the two changes cannot both be kept.
+    ///
+    /// The texts are compared line by line, so both must keep `base`'s lines.
+    /// A line changed on one side only takes that side's version. A line both
+    /// changed keeps both when the changes are separate spans of it, as when
+    /// one side relabels a line and the other types in its words; otherwise
+    /// there is no merge.
+    nonisolated static func merging(_ ours: String, into theirs: String, base: String) -> String? {
+        let baseLines = base.components(separatedBy: "\n")
+        let ourLines = ours.components(separatedBy: "\n")
+        let theirLines = theirs.components(separatedBy: "\n")
+        guard ourLines.count == baseLines.count, theirLines.count == baseLines.count else { return nil }
+        var merged: [String] = []
+        merged.reserveCapacity(baseLines.count)
+        for index in baseLines.indices {
+            let (baseLine, ourLine, theirLine) = (baseLines[index], ourLines[index], theirLines[index])
+            if ourLine == baseLine {
+                merged.append(theirLine)
+                continue
+            }
+            if theirLine == baseLine || theirLine == ourLine {
+                merged.append(ourLine)
+                continue
+            }
+            let baseText = baseLine as NSString
+            let ourText = ourLine as NSString
+            let theirText = theirLine as NSString
+            let ourChange = changedRanges(from: baseText, to: ourText)
+            let theirChange = changedRanges(from: baseText, to: theirText)
+            let typed = ourText.substring(with: ourChange.new)
+            if NSMaxRange(ourChange.old) <= theirChange.old.location {
+                merged.append(theirText.replacingCharacters(in: ourChange.old, with: typed))
+            } else if NSMaxRange(theirChange.old) <= ourChange.old.location {
+                let shift = theirChange.new.length - theirChange.old.length
+                let range = NSRange(location: ourChange.old.location + shift, length: ourChange.old.length)
+                merged.append(theirText.replacingCharacters(in: range, with: typed))
+            } else {
+                return nil
+            }
+        }
+        return merged.joined(separator: "\n")
+    }
+
     /// The smallest range of `old` that differs from `new`, and what replaces
     /// it, never splitting a composed character such as an emoji.
-    static func changedRanges(from old: NSString, to new: NSString) -> (old: NSRange, new: NSRange) {
+    nonisolated static func changedRanges(from old: NSString, to new: NSString) -> (old: NSRange, new: NSRange) {
         let oldLength = old.length
         let newLength = new.length
         let shorter = min(oldLength, newLength)
@@ -291,8 +353,22 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
 
     private func commitEditorText() {
         if let pending = pendingExternalText {
-            applyExternalText(pending)
-            refreshHighlights()
+            // The model's text waited for a composition. Keep what the user
+            // committed meanwhile where it merges cleanly, since the model's
+            // change cannot be undone to get it back. When it does not, as
+            // when the composition edited a label the model rewrote, the
+            // model's text wins and the committed characters are dropped.
+            let typed = textView.string
+            if typed != syncedText,
+               let merged = Self.merging(typed, into: pending, base: syncedText),
+               merged != pending {
+                applyExternalText(merged)
+                refreshHighlights()
+                onEdit(merged)
+            } else {
+                applyExternalText(pending)
+                refreshHighlights()
+            }
             return
         }
         let text = textView.string

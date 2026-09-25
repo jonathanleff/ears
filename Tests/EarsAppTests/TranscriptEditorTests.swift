@@ -168,35 +168,104 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
 }
 
 @MainActor
-@Test func externalChangesInOneSessionStayUndoable() {
+@Test func externalChangesStartAFreshUndoHistory() {
     let harness = EditorHarness()
     let end = (sampleTranscript as NSString).length
     harness.type(" Typed", at: end)
     let typed = sampleTranscript + " Typed"
     #expect(harness.log.texts == [typed])
 
-    // A rename runs with the editor locked, then publishes relabelled text.
-    let renamed = renamingLabel("Casey", to: "Quinn", in: typed)
+    // Undo waits while the editor is locked, as while a rename runs.
     harness.update(text: typed, isEditable: false)
+    #expect(!harness.editor.undoManager.canUndo)
+    harness.editor.undoManager.undo()
+    #expect(harness.text == typed)
+
+    // The rename publishes relabelled text. Undoing it would bring back a
+    // label no speaker has, so it cannot be undone, nor can the typing
+    // before it.
+    let renamed = renamingLabel("Casey", to: "Quinn", in: typed)
     harness.update(text: renamed)
     #expect(harness.text == renamed)
     #expect(!harness.editor.textView.isEditable)
-    #expect(harness.log.texts == [typed])
-    // Undo waits while the editor is locked.
-    #expect(!harness.editor.undoManager.canUndo)
-    harness.editor.undoManager.undo()
-    #expect(harness.text == renamed)
     harness.update(text: renamed, isEditable: true)
-    #expect(harness.editor.undoManager.canUndo)
+    #expect(!harness.editor.undoManager.canUndo)
+    #expect(!harness.editor.undoManager.canRedo)
+    harness.editor.undoManager.undo()
     #expect(harness.text == renamed)
+    #expect(harness.log.texts == [typed])
 
-    // Undo walks back through the rename to the user's own typing.
+    // Typing after it is undoable as far as the relabelled text.
+    harness.type(" More", at: (renamed as NSString).length)
+    #expect(harness.log.texts.last == renamed + " More")
     harness.editor.undoManager.undo()
-    #expect(harness.text == typed)
-    #expect(harness.log.texts.last == typed)
-    harness.editor.undoManager.undo()
-    #expect(harness.text == sampleTranscript)
-    #expect(harness.log.texts.last == sampleTranscript)
+    #expect(harness.text == renamed)
+    #expect(harness.log.texts.last == renamed)
+    #expect(!harness.editor.undoManager.canUndo)
+}
+
+@MainActor
+@Test func undoAfterARenameKeepsTheLabelsTheSpeakersHave() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    var session = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(
+            source: .others, startOffset: 1, endOffset: 3, text: "first synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        ),
+        TranscriptSegment(
+            source: .others, startOffset: 4, endOffset: 6, text: "second synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+        ),
+    ])
+    session.speakerNames = ["remote-1": "Alex"]
+    try await store.save(session)
+    let model = AppModel(sessionStore: store, automaticallyBootstrap: false)
+    model.selectHistory(session)
+
+    // The editor wired to the model as the transcript window wires it.
+    let harness = EditorHarness(text: model.editedTranscript)
+    func render() {
+        harness.update(
+            text: model.editedTranscript,
+            documentID: model.currentSession?.id,
+            isEditable: model.canEditTranscript
+        )
+    }
+    harness.editor.onEdit = { model.setTranscriptFromEditor($0) }
+    render()
+    #expect(harness.text.contains("Alex: first synthetic remark"))
+
+    harness.type(" typed", at: (harness.text as NSString).length)
+    #expect(model.editedTranscript.hasSuffix("second synthetic remark typed"))
+
+    model.renameSpeaker("remote-1", to: "Sam")
+    render()
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text == model.editedTranscript)
+    #expect(harness.text.contains("Sam: first synthetic remark"))
+
+    // Pressing Undo a few times, as to take back typos, leaves the rename.
+    for _ in 0..<3 { harness.editor.undoManager.undo() }
+    render()
+    #expect(harness.text.contains("Sam: first synthetic remark"))
+    #expect(!model.editedTranscript.contains("Alex"))
+    #expect(model.currentSession?.speakerNames["remote-1"] == "Sam")
+
+    // So the labels switch and a later rename still find every line.
+    model.renameSpeaker("remote-1", to: "Robin")
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text.contains("Robin: first synthetic remark"))
+    #expect(!harness.text.contains("Sam:"))
+    model.setDiarizationEnabled(false)
+    try await eventually { !model.isUpdatingDiarization }
+    render()
+    #expect(!harness.text.contains("Robin"))
+    #expect(!harness.text.contains("Alex"))
+    #expect(try await store.session(id: session.id)?.userEdits == harness.text)
 }
 
 @MainActor
@@ -259,15 +328,95 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     #expect(harness.editor.textView.hasMarkedText())
     #expect(harness.text == sampleTranscript + " ka")
 
+    // The committed text is kept with the rename, and saved: the rename
+    // cannot be undone to get it back.
     harness.editor.textView.insertText(" か", replacementRange: NSRange(location: NSNotFound, length: 0))
     harness.endEvent()
     #expect(!harness.editor.textView.hasMarkedText())
-    try await eventually { harness.text == renamed }
+    try await eventually { harness.text == renamed + " か" }
+    #expect(harness.log.texts == [renamed + " か"])
+    harness.update(text: renamed + " か")
+    #expect(harness.text == renamed + " か")
+    #expect(!harness.editor.undoManager.canUndo)
+}
+
+@MainActor
+@Test func aCompositionThatClashesWithWaitingTextGivesWay() async throws {
+    let harness = EditorHarness()
+    let text = sampleTranscript as NSString
+    // Composing inside Casey's label, which a rename then rewrites.
+    let label = text.range(of: "Casey")
+    harness.editor.textView.window?.makeFirstResponder(harness.editor.textView)
+    harness.editor.textView.setSelectedRange(NSRange(location: label.location + 2, length: 0))
+    harness.editor.textView.setMarkedText(
+        "ka",
+        selectedRange: NSRange(location: 2, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0)
+    )
+    let renamed = renamingLabel("Casey", to: "Quinn", in: sampleTranscript)
+    harness.update(text: renamed)
+    harness.editor.textView.insertText("か", replacementRange: NSRange(location: NSNotFound, length: 0))
     harness.endEvent()
-    // The composed text is one undo away.
-    harness.editor.undoManager.undo()
-    #expect(harness.text == sampleTranscript + " か")
-    #expect(harness.log.texts.last == sampleTranscript + " か")
+    try await eventually { harness.text == renamed }
+    #expect(harness.log.texts.isEmpty)
+}
+
+@MainActor
+@Test func textArrivingAsACompositionEndsWaitsToMergeWithIt() async throws {
+    let harness = EditorHarness()
+    let end = (sampleTranscript as NSString).length
+    harness.editor.textView.window?.makeFirstResponder(harness.editor.textView)
+    harness.editor.textView.setSelectedRange(NSRange(location: end, length: 0))
+    harness.editor.textView.setMarkedText(
+        " ka",
+        selectedRange: NSRange(location: 3, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0)
+    )
+    let renamed = renamingLabel("Casey", to: "Quinn", in: sampleTranscript)
+    harness.update(text: renamed)
+    harness.editor.textView.insertText(" か", replacementRange: NSRange(location: NSNotFound, length: 0))
+    // Newer model text lands before the committed composition is reported.
+    let relabelled = renamingLabel("Robin", to: "Rowan", in: renamed)
+    harness.editor.update(
+        text: relabelled,
+        documentID: harness.documentID,
+        isEditable: true,
+        speakerNames: sampleNames,
+        highlights: []
+    )
+    #expect(harness.log.texts.isEmpty)
+    harness.endEvent()
+    try await eventually { harness.text == relabelled + " か" }
+    #expect(harness.log.texts == [relabelled + " か"])
+}
+
+@Test func mergingKeepsTypingAndRelabellingThatTouchDifferentText() {
+    let base = "[00:01] Casey: one\n[00:04] Robin: two\n[00:09] Casey: three"
+    let relabelled = "[00:01] Quinn: one\n[00:04] Robin: two\n[00:09] Quinn: three"
+    let merge = TranscriptEditorCoordinator.merging
+
+    // Typing in a line the other side left alone, or in the words of a line
+    // it relabelled.
+    #expect(merge("[00:01] Casey: one\n[00:04] Robin: two!\n[00:09] Casey: three", relabelled, base)
+        == "[00:01] Quinn: one\n[00:04] Robin: two!\n[00:09] Quinn: three")
+    #expect(merge("[00:01] Casey: one more\n[00:04] Robin: two\n[00:09] Casey: three", relabelled, base)
+        == "[00:01] Quinn: one more\n[00:04] Robin: two\n[00:09] Quinn: three")
+    // A change before the relabelled span is not shifted; one after it is.
+    #expect(merge("[00:02] Casey: one", "[00:01] Samantha: one", "[00:01] Casey: one")
+        == "[00:02] Samantha: one")
+    #expect(merge("[00:01] Casey: once", "[00:01] Samantha: one", "[00:01] Casey: one")
+        == "[00:01] Samantha: once")
+    // No change on our side, or the same change on both, is theirs.
+    #expect(merge(base, relabelled, base) == relabelled)
+    #expect(merge(relabelled, relabelled, base) == relabelled)
+    // Composed characters stay whole.
+    #expect(merge("[00:01] Casey: one 😀", "[00:01] Quinn: one", "[00:01] Casey: one")
+        == "[00:01] Quinn: one 😀")
+
+    // Changes to the same span, or to the number of lines, do not merge.
+    #expect(merge("[00:01] Cas: one\n[00:04] Robin: two\n[00:09] Casey: three", relabelled, base) == nil)
+    #expect(merge(base + "\nfour", relabelled, base) == nil)
+    #expect(merge("[00:01] Casey: one", relabelled, base) == nil)
 }
 
 @MainActor
