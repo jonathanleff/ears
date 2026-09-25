@@ -266,7 +266,13 @@ public enum SessionSpeakerAttribution {
         var segments = segments
         var rangesBySource = tracks.mapValues(\.ranges)
         var echoSpeakerCount = 0
+        var foreignSpeech: [AudioSource: SpeakerAttributor.ForeignSpeech] = [:]
         if let echo, let offset = echo.trackOffset, let microphoneRanges = rangesBySource[.me] {
+            // The microphone picked up the speakers, so an uncovered
+            // microphone word near a local voice may be a remote reply.
+            var microphoneForeignSpeech = SpeakerAttributor.ForeignSpeech(
+                spans: RemoteEchoFilter.systemSpeech(in: segments, trackOffset: offset)
+            )
             let echoIDs = RemoteEchoFilter.echoSpeakerIDs(in: microphoneRanges, echoIntervals: echo.echoIntervals)
             if !echoIDs.isEmpty {
                 let echoRanges = microphoneRanges.filter { echoIDs.contains($0.speakerID) }
@@ -279,7 +285,9 @@ public enum SessionSpeakerAttribution {
                 )
                 rangesBySource[.me] = keptRanges
                 echoSpeakerCount = echoIDs.count
+                microphoneForeignSpeech.ranges = echoRanges
             }
+            foreignSpeech[.me] = microphoneForeignSpeech
         }
         let canonical = SpeakerIDRegistry.canonicalizeTracks(
             rangesBySource,
@@ -287,7 +295,12 @@ public enum SessionSpeakerAttribution {
             soleMicrophoneSpeakerIsMe: topology == .automatic
         )
         let tentativeSources = Set(tracks.compactMap { source, track in track.isAuthoritative ? nil : source })
-        var aligned = SpeakerAttributor.align(segments, tracks: canonical, tentativeSources: tentativeSources)
+        var aligned = SpeakerAttributor.align(
+            segments,
+            tracks: canonical,
+            tentativeSources: tentativeSources,
+            foreignSpeech: foreignSpeech
+        )
         if !tentativeSources.isEmpty {
             aligned = SpeakerAttributor.markAssignmentsLowConfidence(aligned, sources: tentativeSources)
         }
@@ -328,6 +341,30 @@ public enum SpeakerAttributor {
     /// than this, it stays unknown.
     public static let nearestRangeMargin: TimeInterval = 0.3
 
+    /// Speech on a track from voices that none of the track's own ranges
+    /// name. On a call where the microphone picked up the speakers, this is
+    /// the dropped echo speaker's ranges and the spans where the system track
+    /// carried speech, on the microphone's timeline. The edge-run and
+    /// nearest-range rules count `ranges` as another speaker's and leave a
+    /// word whose midpoint falls in `spans` unknown, so a remote reply the
+    /// microphone heard does not join a local voice's line.
+    public struct ForeignSpeech: Sendable, Equatable {
+        public var ranges: [DiarizationRange]
+        public var spans: [ClosedRange<TimeInterval>]
+
+        public init(ranges: [DiarizationRange] = [], spans: [ClosedRange<TimeInterval>] = []) {
+            self.ranges = ranges
+            self.spans = spans
+        }
+
+        func isHeard(during words: some Sequence<TranscriptWord>) -> Bool {
+            words.contains { word in
+                let midpoint = (word.startOffset + word.endOffset) / 2
+                return spans.contains { $0.contains(midpoint) }
+            }
+        }
+    }
+
     /// Attributes speakers to the segments captured on `diarizedSource`; every
     /// other segment passes through untouched. Remote calls diarize the system
     /// track (`.others`); in-person meetings diarize the microphone (`.me`).
@@ -345,12 +382,18 @@ public enum SpeakerAttributor {
     public static func align(
         _ segments: [TranscriptSegment],
         tracks: [AudioSource: [DiarizationRange]],
-        tentativeSources: Set<AudioSource> = []
+        tentativeSources: Set<AudioSource> = [],
+        foreignSpeech: [AudioSource: ForeignSpeech] = [:]
     ) -> [TranscriptSegment] {
         let diarizedSources = Set(tracks.keys)
         var aligned = segments.flatMap { segment in
             guard let ranges = tracks[segment.source] else { return [segment] }
-            return alignSegment(segment, to: ranges, tentative: tentativeSources.contains(segment.source))
+            return alignSegment(
+                segment,
+                to: ranges,
+                tentative: tentativeSources.contains(segment.source),
+                foreignSpeech: foreignSpeech[segment.source] ?? ForeignSpeech()
+            )
         }
         .sorted { lhs, rhs in
             if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
@@ -387,7 +430,8 @@ public enum SpeakerAttributor {
     private static func alignSegment(
         _ segment: TranscriptSegment,
         to ranges: [DiarizationRange],
-        tentative: Bool
+        tentative: Bool,
+        foreignSpeech: ForeignSpeech
     ) -> [TranscriptSegment] {
         let hasWordTimings = !segment.words.isEmpty
         let sourceWords = hasWordTimings
@@ -415,9 +459,9 @@ public enum SpeakerAttributor {
             )
         }
         bridgeUncoveredWords(&attributed, tentative: tentative)
-        absorbUncoveredEdgeRuns(&attributed, ranges: ranges, tentative: tentative)
+        absorbUncoveredEdgeRuns(&attributed, ranges: ranges, foreignSpeech: foreignSpeech, tentative: tentative)
         if attributed.allSatisfy({ $0.assignment.speakerID == nil }),
-           let speakerID = nearestSpeaker(to: sourceWords, in: ranges) {
+           let speakerID = nearestSpeaker(to: sourceWords, in: ranges, foreignSpeech: foreignSpeech) {
             for index in attributed.indices {
                 attributed[index].assignment = SpeakerAssignment(
                     speakerID: speakerID,
@@ -603,15 +647,17 @@ public enum SpeakerAttributor {
 
     /// Gives a short uncovered run at the start or end of a Whisper segment the
     /// speaker of the words beside it, when that speaker's range is also the
-    /// clearly nearest to the run: every other speaker's nearest range must be
-    /// at least `nearestRangeMargin` farther. A backchannel that Whisper appends
-    /// to another speaker's segment lies next to its own speaker's range, so it
-    /// stays unknown instead of joining the wrong line. No range covers the
-    /// absorbed words, so they stay low confidence. An uncovered run between two
-    /// speakers is not at an edge and stays unknown.
+    /// clearly nearest to the run: every other speaker's nearest range, and
+    /// every range of `foreignSpeech`, must be at least `nearestRangeMargin`
+    /// farther. A backchannel that Whisper appends to another speaker's segment
+    /// lies next to its own speaker's range, so it stays unknown instead of
+    /// joining the wrong line, and so does a run heard during `foreignSpeech`.
+    /// No range covers the absorbed words, so they stay low confidence. An
+    /// uncovered run between two speakers is not at an edge and stays unknown.
     private static func absorbUncoveredEdgeRuns(
         _ words: inout [AttributedWord],
         ranges: [DiarizationRange],
+        foreignSpeech: ForeignSpeech,
         tentative: Bool
     ) {
         guard let firstCovered = words.firstIndex(where: { $0.assignment.speakerID != nil }),
@@ -626,7 +672,9 @@ public enum SpeakerAttributor {
                 : start - words[neighbor].word.endOffset
             guard end - start <= edgeRunSpan,
                   gap <= edgeRunGap,
-                  clearlyNearestRange(from: start, to: end, in: ranges)?.speakerID == speakerID else { return }
+                  !foreignSpeech.isHeard(during: words[run].map(\.word)),
+                  clearlyNearestRange(from: start, to: end, in: ranges, rivals: foreignSpeech.ranges)?.speakerID
+                    == speakerID else { return }
             for index in run {
                 words[index].assignment = SpeakerAssignment(
                     speakerID: speakerID,
@@ -641,13 +689,20 @@ public enum SpeakerAttributor {
 
     /// The speaker of the range nearest a Whisper segment that no range
     /// touches, when the segment spans at most `nearestRangeSpan`, that range
-    /// lies within `nearestRangeReach` of it and every other speaker's nearest
-    /// range is at least `nearestRangeMargin` farther.
-    private static func nearestSpeaker(to words: [TranscriptWord], in ranges: [DiarizationRange]) -> String? {
+    /// lies within `nearestRangeReach` of it, every other speaker's nearest
+    /// range and every range of `foreignSpeech` is at least
+    /// `nearestRangeMargin` farther, and no word was heard during
+    /// `foreignSpeech`.
+    private static func nearestSpeaker(
+        to words: [TranscriptWord],
+        in ranges: [DiarizationRange],
+        foreignSpeech: ForeignSpeech
+    ) -> String? {
         guard let start = words.map(\.startOffset).min(),
               let end = words.map(\.endOffset).max(),
               end - start <= nearestRangeSpan,
-              let nearest = clearlyNearestRange(from: start, to: end, in: ranges),
+              !foreignSpeech.isHeard(during: words),
+              let nearest = clearlyNearestRange(from: start, to: end, in: ranges, rivals: foreignSpeech.ranges),
               nearest.distance <= nearestRangeReach else { return nil }
         return nearest.speakerID
     }
@@ -655,23 +710,30 @@ public enum SpeakerAttributor {
     /// The speaker whose range lies nearest `start...end`, and how far it is,
     /// when every other speaker's nearest range is at least
     /// `nearestRangeMargin` farther. Two speakers about as near give nil.
+    /// `rivals` count as another speaker's ranges but are never the answer,
+    /// so a rival that is nearest, or within the margin, also gives nil.
     private static func clearlyNearestRange(
         from start: TimeInterval,
         to end: TimeInterval,
-        in ranges: [DiarizationRange]
+        in ranges: [DiarizationRange],
+        rivals: [DiarizationRange]
     ) -> (speakerID: String, distance: TimeInterval)? {
+        func distance(to range: DiarizationRange) -> TimeInterval {
+            max(0, range.startOffset - end, start - range.endOffset)
+        }
         var distances: [String: TimeInterval] = [:]
         for range in ranges {
-            let distance = max(0, range.startOffset - end, start - range.endOffset)
-            distances[range.speakerID] = min(distances[range.speakerID] ?? .infinity, distance)
+            distances[range.speakerID] = min(distances[range.speakerID] ?? .infinity, distance(to: range))
         }
         let ranked = distances.sorted { lhs, rhs in
             lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value < rhs.value
         }
         guard let nearest = ranked.first else { return nil }
-        if let runnerUp = ranked.dropFirst().first, runnerUp.value - nearest.value < nearestRangeMargin {
-            return nil
-        }
+        let runnerUp = min(
+            ranked.dropFirst().first?.value ?? .infinity,
+            rivals.map(distance(to:)).min() ?? .infinity
+        )
+        guard runnerUp - nearest.value >= nearestRangeMargin else { return nil }
         return (nearest.key, nearest.value)
     }
 }

@@ -26,6 +26,8 @@ A word that no range covers takes a speaker only from what surrounds it:
 
 The last three rules label words with doubt, because no range covers them. Every other uncovered word is `Unknown Speaker`. Consecutive lines on one track with the same speaker, or both `Unknown Speaker`, merge when at most 1 s apart. A line is marked `?` when any of its words is uncertain, and every line from a track whose speaker analysis failed is marked.
 
+On a call where the microphone picked up the speakers (the echo filter found a delay), a short remote reply such as "okay" or "sounds good" can reach the microphone and survive the echo filter, which removes only runs of at least three matched words. No microphone range belongs to the remote speaker, so on the microphone the edge-run and nearest-range rules also weigh a dropped echo speaker's ranges as another speaker's, and leave unknown any word whose midpoint falls where the system track carried speech: each system segment shifted by the delay and padded by 0.3 s, as in the echo-speaker pass. Such a reply reads `Unknown Speaker?` instead of joining the user's line as `Me?`. Covered words and the two bridge rules are unchanged.
+
 ## Repeatable fixture and integration test
 
 Generate a 16 kHz mono fixture from two installed macOS system voices. It includes alternating turns, a short interjection, and an overlapping turn:

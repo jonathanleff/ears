@@ -637,6 +637,72 @@ func longUntouchedSegmentStaysUnknown(source: AudioSource) {
     #expect(legacy.map(\.speakerAssignment?.isUnknown) == [false, true])
 }
 
+/// A microphone line whose last word, "okay" (21.2-21.52 s), no range covers,
+/// and a one-word segment, "mhm" (23.0-23.32 s), that no range touches. The
+/// local voice's ranges end 0.15 s before "okay" and 0.2 s before "mhm".
+private func microphoneLineAndAside(
+    foreignSpeech: SpeakerAttributor.ForeignSpeech
+) -> [TranscriptSegment] {
+    let line = spoken(.me, "does that work okay", at: 20)
+    let aside = spoken(.me, "mhm", at: 23)
+    let ranges = [
+        DiarizationRange(speakerID: "me", startOffset: 19.9, endOffset: 21.05, qualityScore: 0.9),
+        DiarizationRange(speakerID: "me", startOffset: 22, endOffset: 22.8, qualityScore: 0.9),
+    ]
+    return SpeakerAttributor.align([line, aside], tracks: [.me: ranges], foreignSpeech: [.me: foreignSpeech])
+}
+
+// A microphone speaker dropped as echo still competes for the words beside
+// its ranges. An uncovered word an echo range is nearer to than the local
+// voice's range stays unknown, and a segment nearest an echo range never takes
+// the echo speaker. Echo ranges far away change nothing.
+@Test func uncoveredMicrophoneWordsNearAForeignRangeStayUnknown() {
+    let near = microphoneLineAndAside(foreignSpeech: SpeakerAttributor.ForeignSpeech(ranges: [
+        // Covers the start of "okay".
+        DiarizationRange(speakerID: "echo", startOffset: 21.15, endOffset: 21.34, qualityScore: 0.9),
+        // Starts 0.08 s after "mhm".
+        DiarizationRange(speakerID: "echo", startOffset: 23.4, endOffset: 24, qualityScore: 0.9),
+    ]))
+
+    #expect(near.map(\.text) == ["does that work", "okay", "mhm"])
+    #expect(near.map(\.speakerAssignment?.speakerID) == ["me", nil, nil])
+    #expect(near.map(\.speakerAssignment?.isUnknown) == [false, true, true])
+    #expect(near[0].speakerAssignment?.confidence == .high)
+
+    let far = microphoneLineAndAside(foreignSpeech: SpeakerAttributor.ForeignSpeech(ranges: [
+        DiarizationRange(speakerID: "echo", startOffset: 5, endOffset: 8, qualityScore: 0.9),
+    ]))
+
+    #expect(far.map(\.text) == ["does that work okay", "mhm"])
+    #expect(far.map(\.speakerAssignment?.speakerID) == ["me", "me"])
+    #expect(far.map(\.speakerAssignment?.confidence) == [.low, .low])
+}
+
+// On a call where the microphone picked up the speakers, an uncovered
+// microphone word heard while the system track carried speech may be a remote
+// reply, so it stays unknown however near the local voice's range is. A covered
+// word at the same time keeps its speaker, and outside system speech the
+// uncovered words join the local voice as before.
+@Test func uncoveredMicrophoneWordsHeardDuringForeignSpeechStayUnknown() {
+    let heard = microphoneLineAndAside(foreignSpeech: SpeakerAttributor.ForeignSpeech(spans: [
+        // A remote "okay" 0.3 s earlier on system audio, shifted and padded.
+        20.9...21.82,
+        22.7...23.62,
+    ]))
+
+    #expect(heard.map(\.text) == ["does that work", "okay", "mhm"])
+    #expect(heard.map(\.speakerAssignment?.speakerID) == ["me", nil, nil])
+    #expect(heard.map(\.speakerAssignment?.isUnknown) == [false, true, true])
+    // "work" (20.8-21.12 s) is covered and falls in the first span.
+    #expect(heard[0].speakerAssignment?.confidence == .high)
+
+    let silent = microphoneLineAndAside(foreignSpeech: SpeakerAttributor.ForeignSpeech(spans: [5...8]))
+
+    #expect(silent.map(\.text) == ["does that work okay", "mhm"])
+    #expect(silent.map(\.speakerAssignment?.speakerID) == ["me", "me"])
+    #expect(silent.map(\.speakerAssignment?.confidence) == [.low, .low])
+}
+
 // An automatic session absorbs edge words on both tracks. The microphone's
 // sole voice reads "Me?" instead of "Unknown Speaker?", and absorbed words on
 // a track whose diarization was not authoritative stay tentative.

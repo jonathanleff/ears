@@ -243,9 +243,7 @@ public enum RemoteEchoFilter {
         trackOffset: TimeInterval
     ) -> [TranscriptSegment] {
         guard !echoRanges.isEmpty else { return segments }
-        let systemSpeech = merged(segments.filter { $0.source == .others }.map { segment in
-            (segment.startOffset + trackOffset - systemSpeechPadding)...(max(segment.startOffset, segment.endOffset) + trackOffset + systemSpeechPadding)
-        })
+        let systemSpeech = Self.systemSpeech(in: segments, trackOffset: trackOffset)
         func isEcho(_ instant: TimeInterval) -> Bool {
             echoRanges.contains { $0.startOffset <= instant && instant <= $0.endOffset }
                 && !keptRanges.contains { $0.startOffset <= instant && instant <= $0.endOffset }
@@ -267,6 +265,19 @@ public enum RemoteEchoFilter {
             guard removed.contains(true) else { return [segment] }
             return rebuild(segment, keeping: runs(of: false, in: removed))
         }
+    }
+
+    /// When the system track carried speech, on the microphone's timeline:
+    /// each system segment shifted by `trackOffset` and padded by
+    /// `systemSpeechPadding`, merged. Where the microphone picks up the
+    /// speakers, any of this can reach it as echo.
+    public static func systemSpeech(
+        in segments: [TranscriptSegment],
+        trackOffset: TimeInterval
+    ) -> [ClosedRange<TimeInterval>] {
+        merged(segments.filter { $0.source == .others }.map { segment in
+            (segment.startOffset + trackOffset - systemSpeechPadding)...(max(segment.startOffset, segment.endOffset) + trackOffset + systemSpeechPadding)
+        })
     }
 
     // MARK: - Delay estimation
