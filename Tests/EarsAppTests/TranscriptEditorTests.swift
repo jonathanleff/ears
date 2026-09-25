@@ -277,10 +277,122 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     let relabelled = renamingLabel("Robin", to: "Robyn Q", in: sampleTranscript)
     harness.update(text: relabelled)
     let selection = harness.editor.textView.selectedRange()
-    let selected = (harness.text as NSString).substring(with: selection)
-    // One longer label sits above the selection, so it moves by two characters at most.
-    #expect(abs(selection.location - saturdayLocation) <= 2)
-    #expect(selected.count == 8)
+    // One label two characters longer sits above the selection.
+    #expect(selection.location == saturdayLocation + 2)
+    #expect((harness.text as NSString).substring(with: selection) == "Saturday")
+}
+
+/// The line at the top of the editor's visible text, where the line holding
+/// the selection sits in the view, and the selected text.
+@MainActor
+private func viewedPlace(in editor: TranscriptEditorCoordinator) throws -> (topLine: Int, selectionTop: CGFloat, selected: String) {
+    let textView = editor.textView
+    let layoutManager = try #require(textView.layoutManager)
+    let textContainer = try #require(textView.textContainer)
+    let text = textView.string as NSString
+    let visible = textView.visibleRect
+    let origin = textView.textContainerOrigin
+    let topGlyph = layoutManager.glyphIndex(for: NSPoint(x: 0, y: visible.minY - origin.y), in: textContainer)
+    let topIndex = layoutManager.characterIndexForGlyph(at: topGlyph)
+    let topLine = text.substring(to: topIndex).reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
+    let selection = textView.selectedRange()
+    let selectionGlyph = layoutManager.glyphIndexForCharacter(at: selection.location)
+    let fragment = layoutManager.lineFragmentRect(forGlyphAt: selectionGlyph, effectiveRange: nil)
+    return (topLine, fragment.minY + origin.y - visible.minY, text.substring(with: selection))
+}
+
+@MainActor
+@Test func renamesAndTheLabelsSwitchKeepTheCaretAndScrollOnTheSameLine() throws {
+    // Long enough that a label change on every line above the caret moves it
+    // by thousands of characters, and a long name wraps those lines.
+    let names = ["Robin", "Casey", "Samantha", "Sam"]
+    let lines = (0..<600).map { index in
+        "[\(TranscriptFormatter.timestamp(TimeInterval(index * 3)))] \(names[index % 4]): synthetic line \(index) about the garden"
+    }
+    let long = lines.joined(separator: "\n")
+    let harness = EditorHarness(text: long)
+    let textView = harness.editor.textView
+    let text = long as NSString
+    // "401" in Casey's line 401, a few lines down the view.
+    let word = text.range(of: "401", range: text.range(of: "Casey: synthetic line 401 about"))
+    harness.window.makeFirstResponder(textView)
+    textView.setSelectedRange(word)
+    textView.scrollRangeToVisible(NSRange(location: text.range(of: "line 404 about").location, length: 1))
+    harness.endEvent()
+    var before = try viewedPlace(in: harness.editor)
+    #expect(before.selected == "401")
+    #expect(before.topLine > 300 && before.topLine < 401)
+
+    func replace(with newText: String, speakerNames: [String], _ comment: Comment) throws -> (topLine: Int, selectionTop: CGFloat, selected: String) {
+        harness.update(text: newText, speakerNames: speakerNames)
+        #expect(harness.text == newText, comment)
+        let now = harness.text as NSString
+        let line = now.substring(with: now.lineRange(for: textView.selectedRange()))
+        #expect(line.contains("synthetic line 401 about"), comment)
+        let after = try viewedPlace(in: harness.editor)
+        #expect(after.selected == "401", comment)
+        return after
+    }
+
+    // Another speaker, with 101 lines above the caret, gets a name long
+    // enough to wrap them. The caret's line stays put on screen.
+    let longName = "Robin Quartermaine-Fitzgerald"
+    let renamed = renamingLabel("Robin", to: longName, in: long)
+    var after = try replace(with: renamed, speakerNames: [longName, "Casey", "Samantha", "Sam"], "renaming another speaker")
+    #expect(abs(after.selectionTop - before.selectionTop) < 1, "\(before) \(after)")
+
+    // So it does when the caret's own speaker is renamed...
+    let renamedAgain = renamingLabel("Casey", to: "Quinn", in: renamed)
+    after = try replace(with: renamedAgain, speakerNames: [longName, "Quinn", "Samantha", "Sam"], "renaming the caret's speaker")
+    #expect(abs(after.selectionTop - before.selectionTop) < 1, "\(before) \(after)")
+
+    // ...and when the Speaker labels switch puts the source's label on
+    // every line.
+    var unlabelled = renamedAgain
+    for name in [longName, "Quinn", "Samantha", "Sam"] {
+        unlabelled = renamingLabel(name, to: "Others", in: unlabelled)
+    }
+    #expect(!unlabelled.contains("Quinn"))
+    after = try replace(with: unlabelled, speakerNames: [], "hiding speaker labels")
+    #expect(abs(after.selectionTop - before.selectionTop) < 1, "\(before) \(after)")
+
+    // With the caret scrolled out of view, the line at the top stays.
+    let now = harness.text as NSString
+    textView.scrollRangeToVisible(NSRange(location: now.range(of: "line 200 about").location, length: 1))
+    harness.endEvent()
+    before = try viewedPlace(in: harness.editor)
+    #expect(before.topLine < 200)
+    let relabelled = renamingLabel("Others", to: longName, in: unlabelled)
+    after = try replace(with: relabelled, speakerNames: [longName], "showing speaker labels")
+    #expect(after.topLine == before.topLine, "\(before) \(after)")
+    #expect(harness.log.texts.isEmpty)
+}
+
+@Test func textPlacementKeepsPlacesOnTheirLinesAndWords() {
+    let old = "[00:01] Robin: one\n[00:04] Casey: two\n[00:09] Robin: three" as NSString
+    let new = "[00:01] Robyn Q: one\n[00:04] Casey: two\n[00:09] Robyn Q: three" as NSString
+    let placement = TextPlacement(from: old, to: new)
+    func place(_ word: String, in text: NSString, from start: Int = 0) -> Int {
+        text.range(of: word, range: NSRange(location: start, length: text.length - start)).location
+    }
+    // Words after a changed label move with it, on their own line...
+    #expect(placement.place(place("one", in: old)) == place("one", in: new))
+    #expect(placement.place(place("two", in: old)) == place("two", in: new))
+    #expect(placement.place(place("three", in: old)) == place("three", in: new))
+    #expect(placement.place(old.length) == new.length)
+    // ...places before the change in a line stay...
+    #expect(placement.place(0) == 0)
+    #expect(placement.place(place("Rob", in: old, from: 20)) == place("Rob", in: new, from: 22))
+    // ...and a place inside a changed label stays inside the new one.
+    let insideOld = place("Robin", in: old) + 4
+    let newLabel = (new as NSString).range(of: "Robyn Q")
+    #expect(NSLocationInRange(placement.place(insideOld), newLabel))
+
+    // With lines added or removed, a place moves across the one span that
+    // changed.
+    let joined = TextPlacement(from: "a\nb\nc" as NSString, to: "a b\nc" as NSString)
+    #expect(joined.place(4) == 4)
+    #expect(joined.place(0) == 0)
 }
 
 @MainActor

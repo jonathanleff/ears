@@ -234,9 +234,11 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         lastEdit = nil
     }
 
-    /// Shows the model's text, replacing only the part that changed so the
-    /// caret and selection stay near where they were, and starts a fresh undo
-    /// history.
+    /// Shows the model's text, replacing only the part that changed, and
+    /// starts a fresh undo history. The caret and selection stay on the same
+    /// lines and words however many labels above them changed length, and the
+    /// caret's line stays where it was on screen; with the caret out of view,
+    /// the top line does.
     ///
     /// The change is not undoable: it goes with a change to the session's
     /// speaker names that undo cannot reach (see the type's documentation).
@@ -245,20 +247,13 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         let current = textStorage.string as NSString
         let change = Self.changedRanges(from: current, to: newText as NSString)
         let replacement = (newText as NSString).substring(with: change.new)
-        let delta = change.new.length - change.old.length
-        let newLength = current.length + delta
+        let placement = TextPlacement(from: current, to: newText as NSString)
         let selection = textView.selectedRanges.map(\.rangeValue).map { range -> NSValue in
-            let adjusted: NSRange
-            if NSMaxRange(range) <= change.old.location {
-                adjusted = range
-            } else if range.location >= NSMaxRange(change.old) {
-                adjusted = NSRange(location: range.location + delta, length: range.length)
-            } else {
-                let location = min(range.location, newLength)
-                adjusted = NSRange(location: location, length: min(range.length, newLength - location))
-            }
-            return NSValue(range: adjusted)
+            let start = placement.place(range.location)
+            let end = max(start, placement.place(NSMaxRange(range)))
+            return NSValue(range: NSRange(location: start, length: end - start))
         }
+        let anchor = visibleAnchor()
 
         // Going through shouldChangeText and didChangeText, which need the
         // view editable, tells the view's find, spelling and accessibility
@@ -278,9 +273,52 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         undoManager.removeAllActions()
         textView.breakUndoCoalescing()
         textView.selectedRanges = selection
+        if let anchor {
+            scroll(toAnchor: placement.place(anchor.index), offset: anchor.offset)
+        }
         syncedText = newText
         pendingExternalText = nil
         lastEdit = nil
+    }
+
+    /// A character on screen to keep in place, and how far the top of the
+    /// view sits below the top of its line: the caret, or the start of the
+    /// selection, while its line is in view, and otherwise the first visible
+    /// character.
+    private func visibleAnchor() -> (index: Int, offset: CGFloat)? {
+        let visible = textView.visibleRect
+        guard textStorage.length > 0, !visible.isEmpty,
+              let layoutManager = textView.layoutManager,
+              let textContainer = textView.textContainer else { return nil }
+        let origin = textView.textContainerOrigin
+        let selected = textView.selectedRange().location
+        if selected != NSNotFound, selected <= textStorage.length {
+            let glyph = layoutManager.glyphIndexForCharacter(at: min(selected, textStorage.length - 1))
+            let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                .offsetBy(dx: origin.x, dy: origin.y)
+            if line.minY >= visible.minY, line.maxY <= visible.maxY {
+                return (selected, visible.minY - line.minY)
+            }
+        }
+        let top = visible.minY - origin.y
+        let glyph = layoutManager.glyphIndex(for: NSPoint(x: 0, y: top), in: textContainer)
+        let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        return (layoutManager.characterIndexForGlyph(at: glyph), top - line.minY)
+    }
+
+    /// Scrolls so the line holding the character at `index` is where
+    /// `visibleAnchor` found its character's line.
+    private func scroll(toAnchor index: Int, offset: CGFloat) {
+        guard textStorage.length > 0, let layoutManager = textView.layoutManager else { return }
+        let index = min(index, textStorage.length - 1)
+        // Long transcripts lay out only what is shown and estimate the rest.
+        // Laying out the text above makes the line's place exact, so later
+        // layout further down cannot move it.
+        layoutManager.ensureLayout(forCharacterRange: NSRange(location: 0, length: index + 1))
+        let glyph = layoutManager.glyphIndexForCharacter(at: index)
+        let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let top = line.minY + textView.textContainerOrigin.y + offset
+        textView.scroll(NSPoint(x: textView.visibleRect.minX, y: max(0, top)))
     }
 
     /// `theirs` with the change that turned `base` into `ours` applied to it
@@ -542,6 +580,82 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         guard textView.validateUserInterfaceItem(item) else { return false }
         textView.performTextFinderAction(item)
         return true
+    }
+}
+
+/// Carries places in a text, such as the ends of a selection, across a
+/// change to the whole of it.
+///
+/// A rename or the Speaker labels switch rewrites a label on many lines, so
+/// the text before a place can grow or shrink by far more than one line's
+/// worth. When both texts have the same lines, as they do after those
+/// changes, a place keeps its line and its place in the line's words: it
+/// moves with a change earlier in its line, and one inside the change goes
+/// the same distance into what replaced it, or to its end. When the lines
+/// differ it is placed across the one span that changed in the whole text.
+struct TextPlacement {
+    private let old: NSString
+    private let new: NSString
+    /// Where each line starts in `old` and `new`, when they have as many.
+    private let lineStarts: (old: [Int], new: [Int])?
+    private let change: (old: NSRange, new: NSRange)
+
+    init(from old: NSString, to new: NSString) {
+        self.old = old
+        self.new = new
+        let oldStarts = Self.lineStarts(of: old)
+        let newStarts = Self.lineStarts(of: new)
+        lineStarts = oldStarts.count == newStarts.count ? (oldStarts, newStarts) : nil
+        change = TranscriptEditorCoordinator.changedRanges(from: old, to: new)
+    }
+
+    /// Where `location` in the old text is in the new.
+    func place(_ location: Int) -> Int {
+        let location = min(max(location, 0), old.length)
+        guard let lineStarts else { return Self.place(location, across: change) }
+        let line = Self.line(containing: location, starts: lineStarts.old)
+        let oldLine = Self.range(ofLine: line, starts: lineStarts.old, length: old.length)
+        let newLine = Self.range(ofLine: line, starts: lineStarts.new, length: new.length)
+        let lineChange = TranscriptEditorCoordinator.changedRanges(
+            from: old.substring(with: oldLine) as NSString,
+            to: new.substring(with: newLine) as NSString
+        )
+        return newLine.location + Self.place(location - oldLine.location, across: lineChange)
+    }
+
+    private static func place(_ location: Int, across change: (old: NSRange, new: NSRange)) -> Int {
+        if location <= change.old.location { return location }
+        if location >= NSMaxRange(change.old) { return location + change.new.length - change.old.length }
+        return change.new.location + min(location - change.old.location, change.new.length)
+    }
+
+    private static func lineStarts(of text: NSString) -> [Int] {
+        var starts = [0]
+        var searchRange = NSRange(location: 0, length: text.length)
+        while true {
+            let newline = text.range(of: "\n", options: .literal, range: searchRange)
+            guard newline.location != NSNotFound else { break }
+            starts.append(NSMaxRange(newline))
+            searchRange = NSRange(location: NSMaxRange(newline), length: text.length - NSMaxRange(newline))
+        }
+        return starts
+    }
+
+    /// The last line starting at or before `location`.
+    private static func line(containing location: Int, starts: [Int]) -> Int {
+        var low = 0
+        var high = starts.count - 1
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if starts[middle] <= location { low = middle } else { high = middle - 1 }
+        }
+        return low
+    }
+
+    /// A line's text, without the newline that ends it.
+    private static func range(ofLine line: Int, starts: [Int], length: Int) -> NSRange {
+        let end = line + 1 < starts.count ? starts[line + 1] - 1 : length
+        return NSRange(location: starts[line], length: end - starts[line])
     }
 }
 
