@@ -180,6 +180,8 @@ public extension TranscriptSession {
     static let inPersonCoachingUnavailableReason = "Coaching is unavailable for in-person meetings."
     static let sharedMicrophoneCoachingUnavailableReason =
         "Several people spoke on the microphone. Rename yourself to Me to enable coaching."
+    static let unanalysedMicrophoneCoachingUnavailableReason =
+        "Speaker analysis failed on the microphone, so coaching cannot tell which lines are yours."
 
     /// Why coaching cannot tell which speaker is the user, or `nil` when it can.
     /// Coaching treats "Me" as the user. An automatic session's microphone is
@@ -193,6 +195,10 @@ public extension TranscriptSession {
             return Self.inPersonCoachingUnavailableReason
         case .automatic:
             guard status == .ready else { return nil }
+            // A failed microphone analysis leaves its lines anonymous "Speaker".
+            if segments.contains(where: { $0.source == .me && $0.speakerAssignment?.isTentative == true }) {
+                return Self.unanalysedMicrophoneCoachingUnavailableReason
+            }
             let microphoneSpeakers = Set(segments.compactMap { segment in
                 segment.source == .me ? segment.speakerAssignment?.speakerID : nil
             })

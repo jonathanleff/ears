@@ -104,15 +104,17 @@ public enum RemoteEchoFilter {
             }
         }
 
-        /// Folds in echo removed by an earlier pass over the same session, so
-        /// re-running the pipeline on an already filtered transcript still
-        /// recognizes the echo cluster.
+        /// Falls back to echo removed by an earlier pass over the same session,
+        /// so re-running the pipeline on an already filtered transcript still
+        /// recognizes the echo cluster. When this pass found echo itself, the
+        /// transcript was not filtered before and the earlier record is ignored
+        /// rather than counted twice.
         public func including(_ earlier: SpeakerEchoRecord?) -> Result {
-            guard let earlier else { return self }
+            guard let earlier, trackOffset == nil else { return self }
             var combined = self
-            combined.trackOffset = trackOffset ?? earlier.trackOffset
-            combined.echoIntervals = RemoteEchoFilter.merged(echoIntervals + earlier.intervals)
-            combined.removedWordCount += earlier.removedWordCount
+            combined.trackOffset = earlier.trackOffset
+            combined.echoIntervals = earlier.intervals
+            combined.removedWordCount = earlier.removedWordCount
             return combined
         }
     }

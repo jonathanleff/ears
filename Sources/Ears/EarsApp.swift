@@ -653,7 +653,9 @@ private struct MainWindow: View {
                                     .monospacedDigit()
                                 Text(TranscriptFormatter.displayName(
                                     for: segment,
-                                    diarizedSources: model.currentSession?.captureTopology.diarizedSources ?? [.others]
+                                    diarizationEnabled: true,
+                                    diarizedSources: model.currentSession?.captureTopology.diarizedSources ?? [.others],
+                                    microphoneLabel: model.currentSession.map(TranscriptFormatter.microphoneFallbackLabel(for:))
                                 ))
                                     .fontWeight(.semibold)
                                     .foregroundStyle(segment.speakerAssignment?.isTentative == true ? .secondary : .primary)

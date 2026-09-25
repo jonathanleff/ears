@@ -308,4 +308,30 @@ private func echoedOpening() -> [TranscriptSegment] {
 
     shared.speakerNames["room-2"] = "Me"
     #expect(shared.coachingUnavailableReason == nil)
+
+    // A failed microphone analysis leaves nobody labeled Me.
+    let unanalysed = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .me, startOffset: 0, endOffset: 1, text: "Words", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: nil, confidence: .low, isTentative: true)
+            ),
+        ],
+        captureTopology: .automatic
+    )
+    #expect(unanalysed.coachingUnavailableReason == TranscriptSession.unanalysedMicrophoneCoachingUnavailableReason)
+}
+
+// A saved record stands in only when the transcript was already filtered; a pass that
+// finds echo itself is not counted twice.
+@Test func savedEchoRecordIsIgnoredWhenThisPassFoundEcho() {
+    let earlier = SpeakerEchoRecord(trackOffset: 0.3, intervals: [10...16], removedWordCount: 14)
+    let fresh = RemoteEchoFilter.filter(echoedOpening())
+
+    let combined = fresh.including(earlier)
+
+    #expect(combined == fresh)
+    #expect(combined.removedWordCount == 14)
+    #expect(RemoteEchoFilter.Result(segments: []).including(earlier).record == earlier)
 }
