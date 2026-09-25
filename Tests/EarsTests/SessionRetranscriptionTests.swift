@@ -78,8 +78,10 @@ import Testing
 // SessionStore under the output directory, because completeRecovery and retention move
 // or delete recovery audio. Their size and modification date are checked afterwards.
 // The output directory may not sit inside the Ears library, the session's folder, this
-// checkout, ~/Library/CloudStorage, a Google Drive folder, the app's synced transcript
-// folder, or any "Ears transcripts" folder, and it is checked before it is created.
+// checkout, iCloud Drive (~/Library/Mobile Documents), ~/Library/CloudStorage, a Google
+// Drive folder or /Volumes/GoogleDrive* volume, the app's synced transcript folder, any
+// "Ears transcripts" folder, or a folder a File Provider syncs, which covers Desktop and
+// Documents when they sync to iCloud. It is checked before it is created and again after.
 // Capture and coaching are refused, and folder sync must be off in this process. The
 // app's preferences (com.jonathan.ears) are only read.
 
@@ -767,6 +769,52 @@ private func isInside(_ path: String, _ root: String) -> Bool {
     path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
 }
 
+/// Set on the root of every folder a File Provider syncs: iCloud Drive, Desktop and
+/// Documents when they sync to iCloud, and each ~/Library/CloudStorage account.
+private let fileProviderDomainAttribute = "com.apple.file-provider-domain-id"
+
+/// Folders under `home` that sync to a cloud service wherever they are.
+private func syncedRoots(home: URL) -> [URL] {
+    [
+        home.appendingPathComponent("Library/CloudStorage", isDirectory: true),
+        home.appendingPathComponent("Library/Mobile Documents", isDirectory: true),
+        home.appendingPathComponent("Google Drive", isDirectory: true),
+        home.appendingPathComponent("My Drive", isDirectory: true),
+    ]
+}
+
+/// Why `url` may not hold the tool's output, or nil when it may. `forbiddenRoots` are
+/// resolved paths. The path, resolved, is also refused on a Google Drive volume, in an
+/// "Ears transcripts" folder, or when it or an existing ancestor carries
+/// `syncAttribute`. The attribute is only read.
+private func unsafeOutputReason(
+    _ url: URL,
+    forbiddenRoots: [String],
+    syncAttribute: String = fileProviderDomainAttribute
+) -> String? {
+    let path = resolvedPath(url)
+    for root in forbiddenRoots where isInside(path, root) {
+        return "\(path) is inside \(root)"
+    }
+    let components = (path as NSString).pathComponents
+    // Google Drive for desktop mounted each account as /Volumes/GoogleDrive or
+    // /Volumes/GoogleDrive-<id> before it moved to ~/Library/CloudStorage.
+    if components.count > 2, components[1] == "Volumes", components[2].hasPrefix("GoogleDrive") {
+        return "\(path) is on a Google Drive volume"
+    }
+    if url.standardizedFileURL.pathComponents.contains("Ears transcripts") || components.contains("Ears transcripts") {
+        return "\(path) is inside an \"Ears transcripts\" folder"
+    }
+    var ancestor = path
+    while true {
+        if getxattr(ancestor, syncAttribute, nil, 0, 0, 0) >= 0 {
+            return "\(path) is inside \(ancestor), which a File Provider syncs (iCloud Drive or a cloud storage account)"
+        }
+        if ancestor == "/" || ancestor.isEmpty { return nil }
+        ancestor = (ancestor as NSString).deletingLastPathComponent
+    }
+}
+
 private func stateLabel(_ state: AppSessionState) -> String {
     switch state {
     case .idle: "idle"
@@ -872,24 +920,12 @@ struct SessionRetranscriptionTests {
         // This file sits at Tests/EarsTests/ in the checkout.
         let checkoutRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        let forbiddenRoots = ([
-            appRoot,
-            libraryRoot,
-            sessionsDirectory,
-            checkoutRoot,
-            home.appendingPathComponent("Library/CloudStorage", isDirectory: true),
-            home.appendingPathComponent("Google Drive", isDirectory: true),
-            home.appendingPathComponent("My Drive", isDirectory: true),
-            URL(fileURLWithPath: "/Volumes/GoogleDrive", isDirectory: true),
-        ] + (appSyncFolder.map { [$0] } ?? [])).map(resolvedPath)
+        let forbiddenRoots = ([appRoot, libraryRoot, sessionsDirectory, checkoutRoot]
+            + syncedRoots(home: home)
+            + (appSyncFolder.map { [$0] } ?? [])).map(resolvedPath)
         func refuseUnsafe(_ url: URL) throws {
-            let path = resolvedPath(url)
-            for root in forbiddenRoots where isInside(path, root) {
-                throw RetranscriptionError.unsafeOutput("\(path) is inside \(root)")
-            }
-            if url.standardizedFileURL.pathComponents.contains("Ears transcripts")
-                || (path as NSString).pathComponents.contains("Ears transcripts") {
-                throw RetranscriptionError.unsafeOutput("\(path) is inside an \"Ears transcripts\" folder")
+            if let reason = unsafeOutputReason(url, forbiddenRoots: forbiddenRoots) {
+                throw RetranscriptionError.unsafeOutput(reason)
             }
         }
         try refuseUnsafe(outputDirectory)
@@ -1568,5 +1604,112 @@ struct RetranscriptionToolTests {
 
         #expect(report.result == "failed")
         #expect(report.verification?.microphoneStartDelayIsOriginal == false)
+    }
+}
+
+// The output holds meeting text and copies of both tracks, so it must never land in a
+// folder that uploads it.
+struct RetranscriptionOutputSafetyTests {
+    @Test func outputIsRefusedInsideSyncedFolders() throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let roots = syncedRoots(home: home).map(resolvedPath)
+        // A stand-in for the File Provider attribute, so the test never marks a real
+        // folder as synced.
+        let marker = "com.example.ears-retranscribe-test.synced"
+        func reason(_ url: URL) -> String? { unsafeOutputReason(url, forbiddenRoots: roots, syncAttribute: marker) }
+
+        #expect(reason(home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/retx")) != nil)
+        #expect(reason(home.appendingPathComponent("Library/CloudStorage/GoogleDrive-someone@example.com/My Drive/retx")) != nil)
+        #expect(reason(home.appendingPathComponent("My Drive/retx")) != nil)
+        #expect(reason(URL(fileURLWithPath: "/Volumes/GoogleDrive-123/My Drive/retx")) != nil)
+        #expect(reason(URL(fileURLWithPath: "/Volumes/GoogleDrive/retx")) != nil)
+        #expect(reason(root.appendingPathComponent("notes/Ears transcripts/retx")) != nil)
+
+        // A File Provider marks only the root of what it syncs, as with Documents synced
+        // to iCloud; everything below it is refused, existing or not.
+        let documents = home.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: documents.appendingPathComponent("projects"), withIntermediateDirectories: true)
+        #expect(reason(documents.appendingPathComponent("projects/retx")) == nil)
+        let value = Array("domain".utf8)
+        #expect(value.withUnsafeBytes { setxattr(documents.path, marker, $0.baseAddress, $0.count, 0, 0) } == 0)
+        #expect(reason(documents) != nil)
+        #expect(reason(documents.appendingPathComponent("projects/retx"))?.contains(resolvedPath(documents)) == true)
+        // Reached through a symbolic link, as iCloud Drive's Desktop and Documents are.
+        let link = root.appendingPathComponent("link-to-documents")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: documents)
+        #expect(reason(link.appendingPathComponent("retx")) != nil)
+
+        #expect(reason(home.appendingPathComponent("Downloads/retx")) == nil)
+        #expect(reason(root.appendingPathComponent("scratch/retx")) == nil)
+    }
+
+    // The wrapper runs the same checks before it creates the output directory.
+    // --check-only exits before creating anything, so a regression here can never
+    // write into a synced folder.
+    @Test func wrapperRefusesSyncedOutputBeforeCreatingIt() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Outside the output: the wrapper also refuses the session's own folder.
+        let sessions = root.appendingPathComponent("library/Sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let sessionFile = sessions.appendingPathComponent("\(UUID().uuidString).json")
+        try Data("{}".utf8).write(to: sessionFile)
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Scripts/retranscribe-session.sh")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        // Waits for the script without holding a thread; its output is a line or two,
+        // well within the pipe's buffer, and is read once it has exited.
+        func check(_ output: String) async throws -> (status: Int32, output: String) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            process.arguments = [script.path, "--check-only", sessionFile.path, output]
+            process.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                process.terminationHandler = { _ in continuation.resume() }
+                do {
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    continuation.resume(throwing: error)
+                }
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+        }
+
+        let unique = "ears-retranscribe-check-\(UUID().uuidString)"
+        var refused = [
+            home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/\(unique)").path,
+            home.appendingPathComponent("Library/CloudStorage/\(unique)").path,
+            "/Volumes/GoogleDrive-\(unique)/My Drive/retx",
+            root.appendingPathComponent("Ears transcripts/retx").path,
+            sessions.appendingPathComponent("retx").path,
+        ]
+        // Desktop and Documents count only on a Mac that syncs them to iCloud.
+        for folder in ["Documents", "Desktop"] {
+            let url = home.appendingPathComponent(folder, isDirectory: true)
+            if getxattr(url.path, fileProviderDomainAttribute, nil, 0, 0, 0) >= 0 {
+                refused.append(url.appendingPathComponent(unique).path)
+            }
+        }
+        let roots = (syncedRoots(home: home) + [sessions]).map(resolvedPath)
+        for output in refused {
+            let result = try await check(output)
+            #expect(result.status == 2, "\(output): \(result.output)")
+            #expect(result.output.contains("refusing output"), "\(output): \(result.output)")
+            #expect(!FileManager.default.fileExists(atPath: output))
+            #expect(unsafeOutputReason(URL(fileURLWithPath: output), forbiddenRoots: roots) != nil, "\(output)")
+        }
+
+        let accepted = root.appendingPathComponent("out").path
+        let result = try await check(accepted)
+        #expect(result.status == 0, "\(result.output)")
+        #expect(result.output.contains("output location accepted"))
+        #expect(!FileManager.default.fileExists(atPath: accepted))
     }
 }

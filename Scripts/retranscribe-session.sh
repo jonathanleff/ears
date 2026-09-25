@@ -5,12 +5,14 @@
 # it also stages a replacement for the saved session under <output-dir>/stage, which
 # is applied by hand (see "Re-transcribing a retained session" in README.md).
 #
-#   Scripts/retranscribe-session.sh [--stage] [--diagnostics] <session-uuid | path/to/<uuid>.json> <output-dir>
+#   Scripts/retranscribe-session.sh [--stage] [--diagnostics] [--check-only] <session-uuid | path/to/<uuid>.json> <output-dir>
 #
 #   --stage        stage the replacement (EARS_RETRANSCRIBE_STAGE=1)
 #   --diagnostics  run with "Save local transcription diagnostics" and "Retain all
 #                  captured audio" on, so the replacement carries fresh diagnostics
 #                  (EARS_RETRANSCRIBE_DIAGNOSTICS=1)
+#   --check-only   check the session and the output location, then exit without
+#                  creating anything or running the test
 #
 # Optional environment, passed through to the test (Tests/EarsTests/SessionRetranscriptionTests.swift):
 #   EARS_RETRANSCRIBE_LIBRARY          library a session UUID is looked up in
@@ -20,24 +22,32 @@
 #   EARS_RETRANSCRIBE_LABEL            free-form label copied into run.json
 #   EARS_RETRANSCRIBE_STAGE_KEEP_NAMES new speaker IDs that keep the pipeline's name
 #
-# The output directory receives run.json, session.json, transcript.txt, test.log and
-# safety/ (before and after listings of the library and synced folders). It holds
-# meeting text: keep it out of the checkout and out of any synced folder; this script
-# and the test both refuse such locations.
+# The output directory receives run.json, session.json, transcript.txt, test.log,
+# safety/ (before and after listings of the library and synced folders) and work-*/
+# (copies of both tracks). It holds meeting text and audio: keep it out of the checkout
+# and out of any synced folder. This script and the test both refuse the Ears library,
+# the session's folder, the checkout, iCloud Drive (~/Library/Mobile Documents),
+# ~/Library/CloudStorage, Google Drive folders and /Volumes/GoogleDrive* volumes, the
+# app's synced transcript folder, any "Ears transcripts" folder, and anything inside a
+# folder a File Provider syncs, which covers Desktop and Documents when they sync to
+# iCloud. A sync tool that is none of these (a Dropbox folder outside
+# ~/Library/CloudStorage, say) is not detected.
 set -euo pipefail
 
 usage() {
-  echo "usage: Scripts/retranscribe-session.sh [--stage] [--diagnostics] <session-uuid | path/to/<uuid>.json> <output-dir>" >&2
+  echo "usage: Scripts/retranscribe-session.sh [--stage] [--diagnostics] [--check-only] <session-uuid | path/to/<uuid>.json> <output-dir>" >&2
   exit 2
 }
 
 STAGE=${EARS_RETRANSCRIBE_STAGE:-0}
 DIAGNOSTICS=${EARS_RETRANSCRIBE_DIAGNOSTICS:-0}
+CHECK_ONLY=0
 positional=()
 while (( $# )); do
   case "$1" in
     --stage) STAGE=1 ;;
     --diagnostics) DIAGNOSTICS=1 ;;
+    --check-only) CHECK_ONLY=1 ;;
     -h|--help) usage ;;
     --) shift; positional+=("$@"); break ;;
     -*) echo "unknown option: $1" >&2; usage ;;
@@ -68,16 +78,36 @@ SESSION_DIR=${SESSION_FILE:h}
 # The test repeats these checks after resolving every path.
 OUT_ABS=${OUT:A}
 for root in "$APP_ROOT" "$LIBRARY" "$SESSION_DIR" "$REPO" "$HOME/Library/CloudStorage" \
-            "$HOME/Google Drive" "$HOME/My Drive" "/Volumes/GoogleDrive" ${SYNC_FOLDER:+"$SYNC_FOLDER"}; do
+            "$HOME/Library/Mobile Documents" "$HOME/Google Drive" "$HOME/My Drive" \
+            ${SYNC_FOLDER:+"$SYNC_FOLDER"}; do
   if [[ "$OUT_ABS/" == "${root:A}/"* ]]; then
     echo "refusing output inside $root: $OUT" >&2; exit 2
   fi
 done
+# Google Drive for desktop mounted each account as /Volumes/GoogleDrive or
+# /Volumes/GoogleDrive-<id> before it moved to ~/Library/CloudStorage.
+if [[ "$OUT_ABS/" == /Volumes/GoogleDrive*/* ]]; then
+  echo "refusing output inside a Google Drive volume: $OUT" >&2; exit 2
+fi
 if [[ "$OUT_ABS/" == *"/Ears transcripts/"* ]]; then
   echo "refusing output inside an \"Ears transcripts\" folder: $OUT" >&2; exit 2
 fi
+# A folder a File Provider syncs carries this attribute on its root: iCloud Drive,
+# Desktop and Documents when they sync to iCloud, and each CloudStorage account.
+dir=$OUT_ABS
+while :; do
+  if [[ -e "$dir" ]] && xattr -p com.apple.file-provider-domain-id "$dir" >/dev/null 2>&1; then
+    echo "refusing output inside $dir, which a File Provider syncs (iCloud Drive or a cloud storage account): $OUT" >&2; exit 2
+  fi
+  [[ "$dir" == / ]] && break
+  dir=${dir:h}
+done
 if [[ "$STAGE" == 1 && -e "$OUT/stage" ]]; then
   echo "refusing to stage over an existing $OUT/stage; use a fresh output directory" >&2; exit 2
+fi
+if (( CHECK_ONLY )); then
+  echo "output location accepted: $OUT_ABS (nothing was created)"
+  exit 0
 fi
 
 mkdir -p "$OUT/safety"
