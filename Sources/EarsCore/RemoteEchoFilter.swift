@@ -1,30 +1,61 @@
 import Foundation
 
+/// What the echo filter removed from a session's microphone transcript, saved
+/// with the session so a later re-diarization of the retained tracks can still
+/// recognize the echo cluster after the echoed words are gone.
+public struct SpeakerEchoRecord: Codable, Hashable, Sendable {
+    /// Microphone time minus system time for the same sound.
+    public var trackOffset: TimeInterval
+    /// Microphone-timeline spans whose words were removed as echo.
+    public var intervals: [ClosedRange<TimeInterval>]
+    public var removedWordCount: Int
+
+    public init(trackOffset: TimeInterval, intervals: [ClosedRange<TimeInterval>], removedWordCount: Int) {
+        self.trackOffset = trackOffset
+        self.intervals = intervals
+        self.removedWordCount = removedWordCount
+    }
+}
+
 /// Removes remote participants' speech that the microphone picked up from the
 /// laptop or conference speakers.
 ///
 /// The microphone is captured raw, so on a speakers-on call every remote
 /// sentence reaches Whisper twice: cleanly on the system-audio track and again,
 /// quieter and reverberant, on the microphone. The system track is the
-/// reference: a run of microphone words that repeats the system transcript at a
-/// consistent delay is echo, not a person in the room. Nothing here reads
-/// audio; it works from the two transcripts and their word timings.
+/// reference: a run of microphone words that repeats the system transcript, in
+/// order and at a consistent delay, is echo rather than a person in the room.
+/// Nothing here reads audio; it works from the two transcripts and their word
+/// timings.
 ///
-/// The two tracks are timestamped from their own first buffers, so the delay is
-/// estimated from the transcripts before any word is judged. When no consistent
-/// delay exists (headphones, a conference speaker with its own echo
-/// cancellation, or a room-only meeting) nothing is removed.
+/// Deleting a real person's words is the worst outcome, so every rule errs
+/// toward keeping speech. A short echoed phrase ("sounds good") is left in
+/// place rather than risk removing the same phrase said in the room.
+///
+/// The tracks are timestamped from their own first buffers. When the capture
+/// recorded how much later the microphone started (`microphoneStartDelay`), echo
+/// can only arrive at a small positive acoustic delay after that correction, so
+/// a microphone that leads the system track (the remote side playing your own
+/// voice back) is never treated as echo. Without it, the delay is estimated in
+/// both directions. When no consistent delay exists (headphones, a speakerphone
+/// with its own echo cancellation, or a room-only meeting) nothing is removed.
 public enum RemoteEchoFilter {
-    /// Largest microphone-minus-system delay considered: capture start skew plus
-    /// output and acoustic latency.
+    /// Largest microphone-minus-system delay considered when the capture start
+    /// gap is unknown: start skew plus output and acoustic latency.
     public static let maximumTrackOffset: TimeInterval = 2
+    /// With a known start gap: how far the echo may lead the corrected system
+    /// time (host-clock jitter between the two first buffers) …
+    public static let startDelayTolerance: TimeInterval = 0.15
+    /// … and how far it may trail it (output buffering, Bluetooth, room).
+    public static let maximumAcousticDelay: TimeInterval = 1
     public static let offsetBinWidth: TimeInterval = 0.1
     /// Matched words needed before a delay counts as echo rather than coincidence.
     public static let minimumOffsetVotes = 6
     /// Share of all candidate delays that must agree. Coincidental repeats of a
-    /// word spread across the whole ±2 s window; echo piles up in one place.
+    /// word spread across the whole window; echo piles up in one place.
     public static let minimumOffsetVoteShare = 0.4
-    /// Only words this long vote on the delay, so "the" and "and" cannot fake one.
+    /// Words this long are distinctive: only they vote on the delay, and a run
+    /// needs some of them, so "the", "and" and "that" cannot fake echo.
     public static let minimumOffsetTokenLength = 5
     /// Whisper word timings jitter between the clean and the echoed decode.
     public static let matchTolerance: TimeInterval = 0.8
@@ -32,11 +63,19 @@ public enum RemoteEchoFilter {
     /// Whisper mishears some of it.
     public static let maximumFilledGap = 2
     public static let minimumEchoRunMatches = 3
-    /// A segment whose words mostly repeat the system track is echo as a whole.
-    public static let segmentEchoShare = 0.6
-    /// A microphone speaker whose speaking time is mostly echo is a remote
-    /// participant heard through the speakers.
-    public static let echoSpeakerShare = 0.5
+    public static let minimumEchoRunDistinctiveMatches = 2
+    /// A segment without word timings cannot be cut, so it is removed only when
+    /// nearly all of it repeats the system track.
+    public static let untimedSegmentEchoShare = 0.75
+    /// A microphone speaker whose speaking time is overwhelmingly echo is a
+    /// remote participant heard through the speakers.
+    public static let echoSpeakerShare = 0.8
+    /// Padding around system-audio speech when removing an echo speaker's
+    /// remaining words.
+    public static let systemSpeechPadding: TimeInterval = 0.3
+    /// Share of an untimed segment's span that must be echo speech before the
+    /// echo-speaker pass removes it.
+    public static let untimedEchoSpeakerCoverage = 0.8
 
     public struct Result: Sendable, Equatable {
         public var segments: [TranscriptSegment]
@@ -57,6 +96,27 @@ public enum RemoteEchoFilter {
             self.trackOffset = trackOffset
             self.removedWordCount = removedWordCount
         }
+
+        /// What to save with the session, when echo was found.
+        public var record: SpeakerEchoRecord? {
+            trackOffset.map {
+                SpeakerEchoRecord(trackOffset: $0, intervals: echoIntervals, removedWordCount: removedWordCount)
+            }
+        }
+
+        /// Falls back to echo removed by an earlier pass over the same session,
+        /// so re-running the pipeline on an already filtered transcript still
+        /// recognizes the echo cluster. When this pass found echo itself, the
+        /// transcript was not filtered before and the earlier record is ignored
+        /// rather than counted twice.
+        public func including(_ earlier: SpeakerEchoRecord?) -> Result {
+            guard let earlier, trackOffset == nil else { return self }
+            var combined = self
+            combined.trackOffset = earlier.trackOffset
+            combined.echoIntervals = earlier.intervals
+            combined.removedWordCount = earlier.removedWordCount
+            return combined
+        }
     }
 
     struct Token {
@@ -64,7 +124,9 @@ public enum RemoteEchoFilter {
         var time: TimeInterval
     }
 
-    public static func filter(_ segments: [TranscriptSegment]) -> Result {
+    /// - Parameter microphoneStartDelay: how many seconds after the system track
+    ///   the microphone track's first sample was captured, when known.
+    public static func filter(_ segments: [TranscriptSegment], microphoneStartDelay: TimeInterval? = nil) -> Result {
         let systemTokens = segments
             .filter { $0.source == .others }
             .flatMap { words(of: $0).words }
@@ -77,34 +139,43 @@ public enum RemoteEchoFilter {
             .flatMap { words(of: $0).words }
             .map { Token(normalized: normalize($0.text), time: midpoint($0)) }
             .filter { !$0.normalized.isEmpty }
-        guard let offset = estimateOffset(microphone: microphoneTokens, system: systemTokens) else {
+        guard let offset = estimateOffset(
+            microphone: microphoneTokens,
+            system: systemTokens,
+            window: offsetWindow(microphoneStartDelay: microphoneStartDelay)
+        ) else {
             return Result(segments: segments)
         }
 
+        var used = Set<Int>()
         var output: [TranscriptSegment] = []
         var intervals: [ClosedRange<TimeInterval>] = []
         var removedWordCount = 0
-        for segment in segments {
+        for segment in segments.sorted(by: { $0.startOffset < $1.startOffset }) {
             guard segment.source == .me else {
                 output.append(segment)
                 continue
             }
             let (segmentWords, synthesized) = words(of: segment)
-            let removed = echoMask(for: segmentWords, system: systemTokens, offset: offset)
-            guard removed.contains(true) else {
-                output.append(segment)
-                continue
-            }
+            let decision = echoDecision(for: segmentWords, system: systemTokens, offset: offset, used: used)
             if synthesized {
                 // Without real word timings a partial cut would invent boundaries.
-                guard !removed.contains(false) else {
+                guard decision.qualifies,
+                      Double(decision.matchedCount) / Double(max(1, decision.contentCount)) >= untimedSegmentEchoShare else {
                     output.append(segment)
                     continue
                 }
+                used.formUnion(decision.matchedSystemIndices)
                 intervals.append(segment.startOffset...max(segment.startOffset, segment.endOffset))
                 removedWordCount += segmentWords.count
                 continue
             }
+            let removed = decision.mask
+            guard removed.contains(true) else {
+                output.append(segment)
+                continue
+            }
+            used.formUnion(decision.removedSystemIndices)
             removedWordCount += removed.filter { $0 }.count
             intervals += runs(of: true, in: removed).map { run in
                 segmentWords[run.lowerBound].startOffset...max(
@@ -115,14 +186,30 @@ public enum RemoteEchoFilter {
             output += rebuild(segment, keeping: runs(of: false, in: removed))
         }
         return Result(
-            segments: output,
+            segments: output.sorted { lhs, rhs in
+                if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
+                return lhs.startOffset < rhs.startOffset
+            },
             echoIntervals: merged(intervals),
             trackOffset: offset,
             removedWordCount: removedWordCount
         )
     }
 
-    /// Microphone speakers whose speaking time is mostly echo.
+    /// The microphone-minus-system delays echo can physically have.
+    static func offsetWindow(microphoneStartDelay: TimeInterval?) -> ClosedRange<TimeInterval> {
+        guard let delay = microphoneStartDelay, delay.isFinite else {
+            return -maximumTrackOffset...maximumTrackOffset
+        }
+        // A sound played at system time t reaches the microphone after the
+        // acoustic delay, and the microphone clock reads that instant `delay`
+        // seconds lower than the system clock does.
+        return (-delay - startDelayTolerance)...(-delay + maximumAcousticDelay)
+    }
+
+    /// Microphone speakers whose speaking time is overwhelmingly echo. The only
+    /// microphone speaker is never one: with a single cluster the diarizer has
+    /// merged the local voice with any echo, and dropping it would drop the user.
     public static func echoSpeakerIDs(
         in microphoneRanges: [DiarizationRange],
         echoIntervals: [ClosedRange<TimeInterval>]
@@ -138,9 +225,10 @@ public enum RemoteEchoFilter {
             totals[range.speakerID, default: (0, 0)].duration += duration
             totals[range.speakerID, default: (0, 0)].echo += echo
         }
-        return Set(totals.compactMap { speakerID, total in
+        let echoIDs = Set(totals.compactMap { speakerID, total in
             total.duration > 0 && total.echo / total.duration >= echoSpeakerShare ? speakerID : nil
         })
+        return echoIDs.count < totals.count ? echoIDs : []
     }
 
     /// Drops microphone words that the diarizer placed in an echo speaker's
@@ -156,7 +244,7 @@ public enum RemoteEchoFilter {
     ) -> [TranscriptSegment] {
         guard !echoRanges.isEmpty else { return segments }
         let systemSpeech = merged(segments.filter { $0.source == .others }.map { segment in
-            (segment.startOffset + trackOffset - matchTolerance)...(max(segment.startOffset, segment.endOffset) + trackOffset + matchTolerance)
+            (segment.startOffset + trackOffset - systemSpeechPadding)...(max(segment.startOffset, segment.endOffset) + trackOffset + systemSpeechPadding)
         })
         func isEcho(_ instant: TimeInterval) -> Bool {
             echoRanges.contains { $0.startOffset <= instant && instant <= $0.endOffset }
@@ -166,7 +254,14 @@ public enum RemoteEchoFilter {
         return segments.flatMap { segment -> [TranscriptSegment] in
             guard segment.source == .me else { return [segment] }
             guard !segment.words.isEmpty else {
-                return isEcho((segment.startOffset + segment.endOffset) / 2) ? [] : [segment]
+                // Judge the whole span, not its midpoint: an untimed segment
+                // cannot be cut, so it goes only when nearly all of it is echo.
+                let samples = 20
+                let span = max(0, segment.endOffset - segment.startOffset)
+                let echoSamples = (0..<samples).filter { index in
+                    isEcho(segment.startOffset + span * (Double(index) + 0.5) / Double(samples))
+                }.count
+                return Double(echoSamples) / Double(samples) >= untimedEchoSpeakerCoverage ? [] : [segment]
             }
             let removed = segment.words.map { isEcho(midpoint($0)) }
             guard removed.contains(true) else { return [segment] }
@@ -176,11 +271,15 @@ public enum RemoteEchoFilter {
 
     // MARK: - Delay estimation
 
-    static func estimateOffset(microphone: [Token], system: [Token]) -> TimeInterval? {
+    static func estimateOffset(
+        microphone: [Token],
+        system: [Token],
+        window: ClosedRange<TimeInterval> = -maximumTrackOffset...maximumTrackOffset
+    ) -> TimeInterval? {
         var deltas: [TimeInterval] = []
         for token in microphone where token.normalized.count >= minimumOffsetTokenLength {
-            var index = lowerBound(system, time: token.time - maximumTrackOffset)
-            while index < system.count, system[index].time <= token.time + maximumTrackOffset {
+            var index = lowerBound(system, time: token.time - window.upperBound)
+            while index < system.count, system[index].time <= token.time - window.lowerBound {
                 if system[index].normalized == token.normalized {
                     deltas.append(token.time - system[index].time)
                 }
@@ -188,10 +287,10 @@ public enum RemoteEchoFilter {
             }
         }
         guard deltas.count >= minimumOffsetVotes else { return nil }
-        let binCount = Int((2 * maximumTrackOffset / offsetBinWidth).rounded()) + 1
+        let binCount = Int(((window.upperBound - window.lowerBound) / offsetBinWidth).rounded()) + 1
         var bins = [Int](repeating: 0, count: binCount)
         for delta in deltas {
-            let bin = Int(((delta + maximumTrackOffset) / offsetBinWidth).rounded())
+            let bin = Int(((delta - window.lowerBound) / offsetBinWidth).rounded())
             bins[min(binCount - 1, max(0, bin))] += 1
         }
         var bestCenter = 0
@@ -205,7 +304,7 @@ public enum RemoteEchoFilter {
         }
         guard bestVotes >= minimumOffsetVotes,
               Double(bestVotes) >= minimumOffsetVoteShare * Double(deltas.count) else { return nil }
-        let center = Double(bestCenter) * offsetBinWidth - maximumTrackOffset
+        let center = Double(bestCenter) * offsetBinWidth + window.lowerBound
         let peak = deltas.filter { abs($0 - center) <= 1.5 * offsetBinWidth }.sorted()
         guard !peak.isEmpty else { return nil }
         return peak.count.isMultiple(of: 2)
@@ -215,17 +314,63 @@ public enum RemoteEchoFilter {
 
     // MARK: - Word decisions
 
-    /// `true` for each word judged to be echo.
-    static func echoMask(for words: [TranscriptWord], system: [Token], offset: TimeInterval) -> [Bool] {
+    struct EchoDecision {
+        /// `true` for each word judged to be echo.
+        var mask: [Bool]
+        var contentCount: Int
+        var matchedCount: Int
+        /// Whether the matched words, taken as one run, carry enough evidence.
+        var qualifies: Bool
+        var matchedSystemIndices: [Int]
+        /// System tokens matched by the words in `mask`.
+        var removedSystemIndices: [Int]
+    }
+
+    /// Aligns a segment's words to the system transcript one-to-one and in order
+    /// at the estimated delay, then keeps only runs with enough evidence: at
+    /// least three matches, two of them distinctive words. Short function words
+    /// alone never remove anything, and unmatched words outside a run (a reply
+    /// after the echo, a backchannel) are never touched.
+    static func echoDecision(
+        for words: [TranscriptWord],
+        system: [Token],
+        offset: TimeInterval,
+        used: Set<Int>
+    ) -> EchoDecision {
         let normalized = words.map { normalize($0.text) }
         let content = normalized.indices.filter { !normalized[$0].isEmpty }
-        guard !content.isEmpty else { return words.map { _ in false } }
-        let matched = content.map { index in
-            matches(normalized[index], at: midpoint(words[index]) - offset, in: system)
+        guard !content.isEmpty else {
+            return EchoDecision(
+                mask: words.map { _ in false }, contentCount: 0, matchedCount: 0,
+                qualifies: false, matchedSystemIndices: [], removedSystemIndices: []
+            )
+        }
+        var matchedIndex = [Int?](repeating: nil, count: content.count)
+        var lastSystemIndex = -1
+        for (position, wordIndex) in content.enumerated() {
+            let systemTime = midpoint(words[wordIndex]) - offset
+            var index = max(lowerBound(system, time: systemTime - matchTolerance), lastSystemIndex + 1)
+            while index < system.count, system[index].time <= systemTime + matchTolerance {
+                if !used.contains(index), isSameWord(normalized[wordIndex], system[index].normalized) {
+                    matchedIndex[position] = index
+                    lastSystemIndex = index
+                    break
+                }
+                index += 1
+            }
+        }
+        let matched = matchedIndex.map { $0 != nil }
+        func isDistinctive(_ position: Int) -> Bool {
+            normalized[content[position]].count >= minimumOffsetTokenLength
+        }
+        func hasEvidence(_ positions: [Int]) -> Bool {
+            let hits = positions.filter { matched[$0] }
+            return hits.count >= minimumEchoRunMatches
+                && hits.filter(isDistinctive).count >= minimumEchoRunDistinctiveMatches
         }
 
         // Fill short misheard gaps between matched words, then keep only runs
-        // with enough real matches to rule out a coincidence.
+        // with enough real evidence to rule out a coincidence.
         var echo = matched
         var position = 0
         while position < content.count {
@@ -241,15 +386,8 @@ public enum RemoteEchoFilter {
             position = end
         }
         var removedContent = [Bool](repeating: false, count: content.count)
-        for run in runs(of: true, in: echo) {
-            let runMatches = run.filter { matched[$0] }.count
-            if runMatches >= minimumEchoRunMatches {
-                for index in run { removedContent[index] = true }
-            }
-        }
-        let matchedCount = matched.filter { $0 }.count
-        if Double(matchedCount) / Double(content.count) >= segmentEchoShare {
-            removedContent = removedContent.map { _ in true }
+        for run in runs(of: true, in: echo) where hasEvidence(Array(run)) {
+            for index in run { removedContent[index] = true }
         }
 
         // Punctuation-only words follow the nearest preceding content word.
@@ -265,16 +403,14 @@ public enum RemoteEchoFilter {
                     : removedContent[0]
             }
         }
-        return mask
-    }
-
-    static func matches(_ word: String, at systemTime: TimeInterval, in system: [Token]) -> Bool {
-        var index = lowerBound(system, time: systemTime - matchTolerance)
-        while index < system.count, system[index].time <= systemTime + matchTolerance {
-            if isSameWord(word, system[index].normalized) { return true }
-            index += 1
-        }
-        return false
+        return EchoDecision(
+            mask: mask,
+            contentCount: content.count,
+            matchedCount: matched.filter { $0 }.count,
+            qualifies: hasEvidence(Array(content.indices)),
+            matchedSystemIndices: matchedIndex.compactMap { $0 },
+            removedSystemIndices: content.indices.compactMap { removedContent[$0] ? matchedIndex[$0] : nil }
+        )
     }
 
     static func isSameWord(_ lhs: String, _ rhs: String) -> Bool {

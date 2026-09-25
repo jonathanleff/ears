@@ -477,16 +477,18 @@ private func finalize(_ model: AppModel, _ session: TranscriptSession, recovery:
 @Test func diarizedTracksFollowTopologyAndTranscribedSpeech() {
     let microphone = URL(fileURLWithPath: "/tmp/microphone.caf")
     let system = URL(fileURLWithPath: "/tmp/system.caf")
-    let room = TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: "Room", isFinal: true)
-    let remote = TranscriptSegment(source: .others, startOffset: 2, endOffset: 3, text: "Remote", isFinal: true)
+    let room = TranscriptSegment(source: .me, startOffset: 0, endOffset: 4, text: "Room", isFinal: true)
+    let remote = TranscriptSegment(source: .others, startOffset: 5, endOffset: 9, text: "Remote", isFinal: true)
+    let chime = TranscriptSegment(source: .others, startOffset: 10, endOffset: 10.5, text: "Ding", isFinal: true)
 
     #expect(AppModel.audioURL(for: .me, microphone: microphone, system: system) == microphone)
     #expect(AppModel.audioURL(for: .others, microphone: microphone, system: system) == system)
     // Legacy modes always analyse their one track, speech or not.
     #expect(AppModel.diarizationSources(for: .inPerson, segments: []) == [.me])
     #expect(AppModel.diarizationSources(for: .remoteCall, segments: []) == [.others])
-    // Automatic sessions analyse each track that carried speech.
+    // Automatic sessions analyse each track that carried enough speech.
     #expect(AppModel.diarizationSources(for: .automatic, segments: [room]) == [.me])
+    #expect(AppModel.diarizationSources(for: .automatic, segments: [room, chime]) == [.me])
     #expect(AppModel.diarizationSources(for: .automatic, segments: [room, remote]) == [.others, .me])
     #expect(AppModel.diarizationSources(for: .automatic, segments: []).isEmpty)
 }

@@ -426,6 +426,69 @@ import Testing
     #expect(!SessionStore.isReservedSpeakerName("Me", for: "me"))
 }
 
+// On a shared microphone the user can name their own room speaker Me, once per session.
+@Test func roomSpeakerMayBeNamedMeOnce() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .me, startOffset: 0, endOffset: 1, text: "Mine", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "room-1", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .me, startOffset: 2, endOffset: 3, text: "Theirs", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "room-2", confidence: .high)
+            ),
+        ],
+        speakerNames: ["room-1": "Speaker 1", "room-2": "Speaker 2"],
+        captureTopology: .automatic
+    )
+    try await store.save(session)
+
+    let renamed = try await store.renameSpeaker(sessionID: session.id, speakerID: "room-1", to: "Me")
+    #expect(renamed.userEdits == "[00:00] Me: Mine\n[00:02] Speaker 2: Theirs")
+    await #expect(throws: SessionStoreError.duplicateSpeakerName) {
+        try await store.renameSpeaker(sessionID: session.id, speakerID: "room-2", to: "me")
+    }
+    // Renaming away from "Me" rewrites only that speaker's lines.
+    let moved = try await store.renameSpeaker(sessionID: session.id, speakerID: "room-1", to: "Jonathan")
+    #expect(moved.userEdits == "[00:00] Jonathan: Mine\n[00:02] Speaker 2: Theirs")
+}
+
+// With speaker labels hidden a rename changes the name only; showing labels renders it.
+@Test func renamingWhileLabelsAreHiddenLeavesTheTranscriptAlone() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .me, startOffset: 0, endOffset: 1, text: "Mine", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "me", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .me, startOffset: 2, endOffset: 3, text: "Unknown", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: nil, confidence: .low, isUnknown: true)
+            ),
+        ],
+        speakerNames: ["me": "Me"],
+        captureTopology: .automatic
+    )
+    try await store.save(session)
+    let hidden = try await store.setDiarizationEnabled(false, for: session.id)
+    #expect(hidden.userEdits == "[00:00] Me: Mine\n[00:02] Me: Unknown")
+
+    let renamed = try await store.renameSpeaker(sessionID: session.id, speakerID: "me", to: "Jon")
+    #expect(renamed.userEdits == hidden.userEdits)
+
+    let shown = try await store.setDiarizationEnabled(true, for: session.id)
+    #expect(shown.userEdits == "[00:00] Jon: Mine\n[00:02] Unknown Speaker?: Unknown")
+}
+
 // TS-55-17: A rename atomically includes edits still pending in the ready-state editor.
 @Test func speakerRenameIncludesPendingBodyEdits() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

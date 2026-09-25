@@ -54,12 +54,15 @@ struct SpeakerAnalysis {
     /// `nil` when no track carried speech to analyse.
     var engine: DiarizationEngine?
     var trackOutcomes: [AudioSource: DiarizationOutcome]
+    /// Speaker echo removed from the microphone transcript, saved with the session.
+    var echo: SpeakerEchoRecord?
 
-    /// Tracks whose analysis failed or fell back, so their audio is kept for a re-run.
-    func failedSources(diarizationReady: Bool) -> Set<AudioSource> {
-        Set(trackOutcomes.compactMap { source, outcome in
-            (!outcome.finalization.isAuthoritative && diarizationReady) || outcome.sortformerFellBack ? source : nil
-        })
+    /// Whether any track's analysis failed or fell back. The session then keeps
+    /// every track it diarizes: re-running an automatic session needs both.
+    func hasFailure(diarizationReady: Bool) -> Bool {
+        trackOutcomes.values.contains { outcome in
+            (!outcome.finalization.isAuthoritative && diarizationReady) || outcome.sortformerFellBack
+        }
     }
 }
 
@@ -307,9 +310,10 @@ final class AppModel: ObservableObject {
     var coachingErrorMessage: String? { coachingCoordinator?.errorMessage ?? coachingPersistenceError }
     var coachingRecord: CoachingRecord? { currentSession?.coaching }
     var isInPersonSession: Bool { currentSession?.captureTopology == .inPerson }
+    var coachingUnavailableReason: String? { currentSession?.coachingUnavailableReason }
     var canEnableCoaching: Bool {
         currentSession != nil
-            && !isInPersonSession
+            && coachingUnavailableReason == nil
             && (state == .recording || state == .ready)
             && !isClearingCoaching
             && recoveringSessionID == nil
@@ -419,54 +423,56 @@ final class AppModel: ObservableObject {
         source == .me ? microphone : system
     }
 
-    /// Legacy topologies always analyse their one track. An automatic session
-    /// analyses a track only when it carried transcribed speech (after echo
-    /// removal), so a silent system track in a room meeting, or a microphone that
-    /// only heard the speakers, costs nothing and warns about nothing.
     nonisolated static func diarizationSources(
         for topology: CaptureTopology,
         segments: [TranscriptSegment]
     ) -> [AudioSource] {
-        [AudioSource.others, .me].filter { source in
-            topology.diarizes(source)
-                && (topology != .automatic || segments.contains { $0.source == source })
-        }
+        SessionSpeakerAttribution.diarizedSources(for: topology, segments: segments)
     }
 
-    /// The engine a session reports: Standard VBx if any track used it, since a
-    /// fallback is what a reader of the transcript needs to know about.
-    nonisolated static func sessionEngine(_ engines: [DiarizationEngine]) -> DiarizationEngine? {
-        guard !engines.isEmpty else { return nil }
+    /// The engine a session reports: Standard VBx if any track that produced
+    /// speakers used it, since a fallback is what a reader of the transcript
+    /// needs to know about. A track that found nobody does not count, unless
+    /// no track found anyone.
+    nonisolated static func sessionEngine(
+        _ outcomes: [(source: AudioSource, outcome: DiarizationOutcome)]
+    ) -> DiarizationEngine? {
+        guard !outcomes.isEmpty else { return nil }
+        let productive = outcomes.filter { !$0.outcome.finalization.ranges.isEmpty }
+        let engines = (productive.isEmpty ? outcomes : productive).map { $0.outcome.engine }
         return engines.contains(.fluidAudioVBx) ? .fluidAudioVBx : .sortformerHybrid
     }
 
+    nonisolated static func trackName(_ source: AudioSource) -> String {
+        source == .me ? "microphone" : "systemAudio"
+    }
+
     /// Joins per-track results into the one report the session saves. With two
-    /// tracks each warning names its track, since both use the same wording.
+    /// tracks each warning names its track, since both use the same wording. An
+    /// automatic session does not warn about a track that completed and found
+    /// nobody: that track was only analysed because it might have held speech.
     nonisolated static func combinedFinalization(
         _ outcomes: [(source: AudioSource, outcome: DiarizationOutcome)],
-        ranges: [DiarizationRange]
+        ranges: [DiarizationRange],
+        topology: CaptureTopology
     ) -> DiarizationFinalization {
         let warnings = outcomes.compactMap { source, outcome -> String? in
             guard let warning = outcome.finalization.warning else { return nil }
+            if topology == .automatic, outcome.finalization.isAuthoritative, outcome.finalization.ranges.isEmpty {
+                return nil
+            }
             guard outcomes.count > 1 else { return warning }
             return "\(source == .me ? "Microphone" : "System audio"): \(warning)"
         }
-        let timings = outcomes.compactMap { $0.outcome.finalization.timings }
+        let trackTimings = Dictionary(uniqueKeysWithValues: outcomes.compactMap { source, outcome in
+            outcome.finalization.timings.map { (trackName(source), $0) }
+        })
         return DiarizationFinalization(
             ranges: ranges,
             isAuthoritative: outcomes.allSatisfy { $0.outcome.finalization.isAuthoritative },
             warning: warnings.isEmpty ? nil : warnings.joined(separator: " "),
-            timings: timings.isEmpty ? nil : timings.dropFirst().reduce(timings[0]) { total, next in
-                DiarizationTimingReport(
-                    audioDuration: total.audioDuration + next.audioDuration,
-                    inference: total.inference + next.inference,
-                    embeddingWindowCount: total.embeddingWindowCount + next.embeddingWindowCount,
-                    embeddingExtraction: total.embeddingExtraction + next.embeddingExtraction,
-                    clustering: total.clustering + next.clustering,
-                    clusterCount: total.clusterCount + next.clusterCount,
-                    total: total.total + next.total
-                )
-            }
+            timings: outcomes.count == 1 ? outcomes[0].outcome.finalization.timings : nil,
+            trackTimings: topology == .automatic && !trackTimings.isEmpty ? trackTimings : nil
         )
     }
 
@@ -833,8 +839,8 @@ final class AppModel: ObservableObject {
     }
 
     func enableCoaching(for expectedSessionID: UUID, configuredModel expectedModel: String) {
-        guard !isInPersonSession else {
-            statusMessage = "Coaching is unavailable for in-person meetings."
+        if let reason = coachingUnavailableReason {
+            statusMessage = reason
             return
         }
         guard canEnableCoaching, let session = currentSession else {
@@ -933,10 +939,17 @@ final class AppModel: ObservableObject {
     }
 
     private func generatePostCallCoaching(for session: TranscriptSession) {
-        guard session.captureTopology != .inPerson else { return }
         let coordinator = retainedCoachingCoordinators[session.id]
             ?? (currentSession?.id == session.id ? coachingCoordinator : nil)
         guard let coordinator, coordinator.mode == .active else { return }
+        // Live coaching assumed the microphone was the user. If finalization found
+        // several people on it, the analysis would attribute the whole room to
+        // "Me", so it waits until the user names themselves.
+        if let reason = session.coachingUnavailableReason {
+            backgroundFinalizationErrors[session.id] = "\(title(for: session)): Post-call coaching skipped. \(reason)"
+            releaseRetainedCoaching(for: session.id)
+            return
+        }
         coordinator.generatePostCall(for: session)
         guard retainedCoachingCoordinators[session.id] === coordinator else { return }
         let generation = coordinator.postCallGeneration
@@ -1100,6 +1113,11 @@ final class AppModel: ObservableObject {
         state = permissionOrFailure(error)
         statusMessage = message
         stopTimer()
+        // Read before stopping, which resets the capture clocks: a load can fail before
+        // the first checkpoint, and recovering this audio needs the gap for the echo filter.
+        if activeRecovery?.session.microphoneStartDelay == nil {
+            activeRecovery?.session.microphoneStartDelay = capture.microphoneStartDelay
+        }
         do {
             try await capture.stop()
         } catch {
@@ -1114,6 +1132,8 @@ final class AppModel: ObservableObject {
     func stopRecording() {
         guard isRecording, var session = currentSession else { return }
         session.endedAt = Date()
+        // Read before stopping: stopping resets the capture clocks.
+        session.microphoneStartDelay = capture.microphoneStartDelay ?? activeRecovery?.session.microphoneStartDelay
         coachingCoordinator?.prepareForFinalization()
         state = .finalizing
         isStoppingCapture = true
@@ -1193,6 +1213,7 @@ final class AppModel: ObservableObject {
                 session.status = .ready
                 session.segments = segments
                 session.diarizationEngine = analysis.engine
+                session.speakerEcho = analysis.echo
                 populateDefaultSpeakerNames(in: &session)
                 let formatted = TranscriptFormatter.format(session)
                 let processed = try await postProcessor.process(formatted)
@@ -1238,11 +1259,10 @@ final class AppModel: ObservableObject {
                     microphoneURL: urls?.microphone,
                     systemURL: urls?.system
                 )
-                let failedSources = analysis.failedSources(diarizationReady: diarizationReady)
                 let retention = CaptureTopologyAdvisor.retention(
-                    diarizedSources: failedSources.isEmpty ? session.captureTopology.diarizedSources : failedSources,
+                    diarizedSources: session.captureTopology.diarizedSources,
                     hasTranscriptionWarning: finalization.warning != nil,
-                    hasDiarizationFailure: !failedSources.isEmpty,
+                    hasDiarizationFailure: analysis.hasFailure(diarizationReady: diarizationReady),
                     retainDebugAudio: retainDebugAudio,
                     microphoneCaptureComplete: recovery?.isMicrophoneCaptureComplete != false,
                     hasMismatch: mismatchWarning != nil
@@ -1296,6 +1316,11 @@ final class AppModel: ObservableObject {
                     failedRecovery.session = Self.preservingLatestCoaching(
                         in: failedRecovery.session, latest: latestSession(for: stoppedSession.id)
                     )
+                    // Stop read the capture's start gap; the record may predate the first
+                    // checkpoint, as when Stop comes while the model is still loading.
+                    if failedRecovery.session.microphoneStartDelay == nil {
+                        failedRecovery.session.microphoneStartDelay = stoppedSession.microphoneStartDelay
+                    }
                     failedRecovery.markRecoveryFailed(error.localizedDescription)
                     do {
                         try await store.writeRecovery(failedRecovery)
@@ -1654,11 +1679,13 @@ final class AppModel: ObservableObject {
                 if Self.shouldPresentRenamedSession(sessionID, currentSessionID: currentSession?.id) {
                     let latestEdits = editedTranscript
                     if latestEdits != currentEdits {
-                        let mergedEdits = Self.mergingSpeakerRename(
-                            into: latestEdits,
-                            oldName: oldName,
-                            newName: cleanedName
-                        )
+                        let mergedEdits = !session.diarizationEnabled || SessionStore.sharesFallbackLabel(oldName)
+                            ? TranscriptFormatter.renamingSpeaker(speakerID, to: cleanedName, in: latestEdits, for: session)
+                            : Self.mergingSpeakerRename(
+                                into: latestEdits,
+                                oldName: oldName,
+                                newName: cleanedName
+                            )
                         renamed = try await store.updateTranscript(
                             id: sessionID,
                             userEdits: mergedEdits
@@ -1883,6 +1910,7 @@ final class AppModel: ObservableObject {
                 session.status = .ready
                 session.segments = segments
                 session.diarizationEngine = analysis.engine
+                session.speakerEcho = analysis.echo
                 populateDefaultSpeakerNames(in: &session)
                 session.userEdits = TranscriptFormatter.format(session)
                 session.title = generatedTitle(for: session)
@@ -1906,11 +1934,10 @@ final class AppModel: ObservableObject {
                     microphoneURL: microphoneURL,
                     systemURL: systemURL
                 )
-                let failedSources = analysis.failedSources(diarizationReady: diarizationModelsReadyForSession)
                 let retention = CaptureTopologyAdvisor.retention(
-                    diarizedSources: failedSources.isEmpty ? session.captureTopology.diarizedSources : failedSources,
+                    diarizedSources: session.captureTopology.diarizedSources,
                     hasTranscriptionWarning: false,
-                    hasDiarizationFailure: !failedSources.isEmpty,
+                    hasDiarizationFailure: analysis.hasFailure(diarizationReady: diarizationModelsReadyForSession),
                     retainDebugAudio: retainAllCapturedAudio,
                     microphoneCaptureComplete: record.isMicrophoneCaptureComplete,
                     hasMismatch: mismatchWarning != nil
@@ -2127,7 +2154,8 @@ final class AppModel: ObservableObject {
         sortformerDiarizer: LocalDiarizationService? = nil
     ) async -> SpeakerAnalysis {
         let topology = session.captureTopology
-        let echo = RemoteEchoFilter.filter(transcribed)
+        let echo = RemoteEchoFilter.filter(transcribed, microphoneStartDelay: session.microphoneStartDelay)
+            .including(session.speakerEcho)
         if let offset = echo.trackOffset {
             print(String(
                 format: "ECHO_FILTER_METRICS removed_words=%d intervals=%d offset=%.2fs",
@@ -2169,9 +2197,10 @@ final class AppModel: ObservableObject {
         )
         return SpeakerAnalysis(
             segments: attribution.segments,
-            finalization: Self.combinedFinalization(outcomes, ranges: attribution.ranges),
-            engine: Self.sessionEngine(outcomes.map { $0.outcome.engine }),
-            trackOutcomes: Dictionary(uniqueKeysWithValues: outcomes.map { ($0.source, $0.outcome) })
+            finalization: Self.combinedFinalization(outcomes, ranges: attribution.ranges, topology: topology),
+            engine: Self.sessionEngine(outcomes),
+            trackOutcomes: Dictionary(uniqueKeysWithValues: outcomes.map { ($0.source, $0.outcome) }),
+            echo: echo.record
         )
     }
 
@@ -2316,7 +2345,8 @@ final class AppModel: ObservableObject {
             isAuthoritative: finalization.isAuthoritative,
             warning: finalization.warning,
             ranges: finalization.ranges,
-            timings: finalization.timings
+            timings: finalization.timings,
+            trackTimings: finalization.trackTimings
         )
         do {
             try await store.saveDiarizationDiagnostics(report, for: sessionID)
@@ -2341,6 +2371,10 @@ final class AppModel: ObservableObject {
     private func checkpointRecovery() async {
         guard state == .recording, var recovery = activeRecovery else { return }
         recovery.updatedAt = Date()
+        // Kept in the recovery record so an interrupted session still knows it.
+        if recovery.session.microphoneStartDelay == nil {
+            recovery.session.microphoneStartDelay = capture.microphoneStartDelay
+        }
         activeRecovery = recovery
         do {
             try await store.writeRecovery(recovery)

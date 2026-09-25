@@ -62,7 +62,8 @@ public enum TranscriptFormatter {
         speakerNames: [String: String] = [:],
         diarizedSources: Set<AudioSource>
     ) -> String {
-        segments
+        let microphoneLabel = microphoneFallbackLabel(for: segments, diarizedSources: diarizedSources)
+        return segments
             .sorted { lhs, rhs in
                 if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
                 return lhs.startOffset < rhs.startOffset
@@ -74,7 +75,8 @@ public enum TranscriptFormatter {
                     for: segment,
                     speakerNames: speakerNames,
                     diarizationEnabled: true,
-                    diarizedSources: diarizedSources
+                    diarizedSources: diarizedSources,
+                    microphoneLabel: microphoneLabel
                 )
                 return "[\(timestamp(segment.startOffset))] \(name): \(text)"
             }
@@ -82,7 +84,8 @@ public enum TranscriptFormatter {
     }
 
     public static func format(_ session: TranscriptSession) -> String {
-        session.segments
+        let microphoneLabel = microphoneFallbackLabel(for: session)
+        return session.segments
             .sorted { lhs, rhs in
                 if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
                 return lhs.startOffset < rhs.startOffset
@@ -94,7 +97,8 @@ public enum TranscriptFormatter {
                     for: segment,
                     speakerNames: session.speakerNames,
                     diarizationEnabled: session.diarizationEnabled,
-                    diarizedSources: session.captureTopology.diarizedSources
+                    diarizedSources: session.captureTopology.diarizedSources,
+                    microphoneLabel: microphoneLabel
                 )
                 return "[\(timestamp(segment.startOffset))] \(name): \(text)"
             }
@@ -128,6 +132,30 @@ public enum TranscriptFormatter {
         source == .me && diarizedSources == [.me] ? "Speaker" : source.displayName
     }
 
+    /// Label for a microphone line without a usable speaker, when the whole
+    /// session is known. An automatic session's microphone is "Me" only while it
+    /// is known to carry one voice. When it carried several people, or its
+    /// analysis failed so nobody knows, the line is an anonymous "Speaker", as in
+    /// a legacy in-person room, rather than calling everyone in the room "Me".
+    public static func microphoneFallbackLabel(
+        for segments: [TranscriptSegment],
+        diarizedSources: Set<AudioSource>
+    ) -> String {
+        let neutral = undiarizedLabel(for: .me, diarizedSources: [.me])
+        guard diarizedSources.contains(.me) else { return AudioSource.me.displayName }
+        guard diarizedSources != [.me] else { return neutral }
+        let othersOnMicrophone = segments.contains { segment in
+            guard segment.source == .me, let assignment = segment.speakerAssignment else { return false }
+            if assignment.isTentative { return true }
+            return assignment.speakerID.map { $0 != SpeakerIDRegistry.meSpeakerID } ?? false
+        }
+        return othersOnMicrophone ? neutral : AudioSource.me.displayName
+    }
+
+    public static func microphoneFallbackLabel(for session: TranscriptSession) -> String {
+        microphoneFallbackLabel(for: session.segments, diarizedSources: session.captureTopology.diarizedSources)
+    }
+
     public static func displayName(
         for segment: TranscriptSegment,
         speakerNames: [String: String] = [:],
@@ -142,13 +170,18 @@ public enum TranscriptFormatter {
         )
     }
 
+    /// - Parameter microphoneLabel: the session's `microphoneFallbackLabel`;
+    ///   omitted, the microphone label follows the topology alone.
     public static func displayName(
         for segment: TranscriptSegment,
         speakerNames: [String: String] = [:],
         diarizationEnabled: Bool,
-        diarizedSources: Set<AudioSource>
+        diarizedSources: Set<AudioSource>,
+        microphoneLabel: String? = nil
     ) -> String {
-        let baseLabel = undiarizedLabel(for: segment.source, diarizedSources: diarizedSources)
+        let baseLabel = segment.source == .me
+            ? microphoneLabel ?? undiarizedLabel(for: .me, diarizedSources: diarizedSources)
+            : undiarizedLabel(for: segment.source, diarizedSources: diarizedSources)
         let isDiarized = diarizedSources.contains(segment.source)
         if isDiarized, !diarizationEnabled { return baseLabel }
         guard isDiarized, let assignment = segment.speakerAssignment else {
@@ -188,26 +221,62 @@ public enum TranscriptFormatter {
         for session: TranscriptSession
     ) -> String {
         guard enabled != session.diarizationEnabled else { return transcript }
-        let segments = session.segments.sorted { lhs, rhs in
+        var updated = session
+        updated.diarizationEnabled = enabled
+        return relabeling(transcript, from: session, to: updated) { session.captureTopology.diarizes($0.source) }
+    }
+
+    /// Renames one speaker by rewriting only the lines of that speaker's
+    /// segments, found in order by timestamp and current label. Unlike
+    /// `replacingSpeakerName(in:oldName:newName:)` it cannot touch another line
+    /// that happens to show the same label, such as unassigned microphone lines
+    /// that also read "Me". With labels hidden nothing is rewritten; the new
+    /// name appears when they are shown again.
+    public static func renamingSpeaker(
+        _ speakerID: String,
+        to newName: String,
+        in transcript: String,
+        for session: TranscriptSession
+    ) -> String {
+        guard session.diarizationEnabled else { return transcript }
+        var updated = session
+        updated.speakerNames[speakerID] = newName
+        return relabeling(transcript, from: session, to: updated) { segment in
+            session.captureTopology.diarizes(segment.source) && segment.speakerAssignment?.speakerID == speakerID
+        }
+    }
+
+    /// Rewrites the label prefix of each selected segment's line from how
+    /// `current` renders it to how `replacement` does, leaving body edits alone.
+    private static func relabeling(
+        _ transcript: String,
+        from current: TranscriptSession,
+        to replacement: TranscriptSession,
+        where isSelected: (TranscriptSegment) -> Bool
+    ) -> String {
+        let segments = current.segments.sorted { lhs, rhs in
             if lhs.startOffset == rhs.startOffset { return lhs.source.rawValue < rhs.source.rawValue }
             return lhs.startOffset < rhs.startOffset
         }
-        let diarizedSources = session.captureTopology.diarizedSources
+        let diarizedSources = current.captureTopology.diarizedSources
+        let microphoneLabel = microphoneFallbackLabel(for: current)
         var lines = transcript.components(separatedBy: "\n")
         var searchIndex = 0
-        for segment in segments where diarizedSources.contains(segment.source) {
+        for segment in segments where isSelected(segment) {
             let timestampPrefix = "[\(timestamp(segment.startOffset))] "
             let currentName = displayName(
                 for: segment,
-                speakerNames: session.speakerNames,
-                diarizationEnabled: session.diarizationEnabled,
-                diarizedSources: diarizedSources
+                speakerNames: current.speakerNames,
+                diarizationEnabled: current.diarizationEnabled,
+                diarizedSources: diarizedSources,
+                microphoneLabel: microphoneLabel
             )
             let replacementName = displayName(
                 for: segment,
-                speakerNames: session.speakerNames,
-                diarizationEnabled: enabled,
-                diarizedSources: diarizedSources
+                speakerNames: replacement.speakerNames,
+                diarizationEnabled: replacement.diarizationEnabled,
+                diarizedSources: diarizedSources,
+                microphoneLabel: microphoneLabel
             )
             let currentPrefix = "\(timestampPrefix)\(currentName):"
             guard searchIndex < lines.count,

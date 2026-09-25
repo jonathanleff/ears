@@ -8,6 +8,8 @@ struct DiarizationFinalization: Sendable {
     var isAuthoritative: Bool
     var warning: String?
     var timings: DiarizationTimingReport? = nil
+    /// An automatic session's timings per analysed track, keyed by track name.
+    var trackTimings: [String: DiarizationTimingReport]? = nil
 }
 
 /// Whole-call speaker analysis over one retained audio track. Model preparation

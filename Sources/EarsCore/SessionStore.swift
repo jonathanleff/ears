@@ -37,10 +37,21 @@ public actor SessionStore {
             .caseInsensitiveCompare("Me") == .orderedSame
     }
 
-    /// "Me" is reserved for the microphone; an automatic session's sole
-    /// microphone speaker already is that person and may take it back.
+    /// "Me" is reserved for the microphone. An automatic session's microphone
+    /// speakers may take it: the sole voice already is that person, and when
+    /// several people shared the microphone one of them is. Duplicate-name
+    /// checks keep it to one speaker per session.
     public nonisolated static func isReservedSpeakerName(_ name: String, for speakerID: String) -> Bool {
-        speakerID != SpeakerIDRegistry.meSpeakerID && isReservedSpeakerName(name)
+        speakerID != SpeakerIDRegistry.meSpeakerID
+            && !speakerID.hasPrefix("\(SpeakerIDRegistry.roomPrefix)-")
+            && isReservedSpeakerName(name)
+    }
+
+    /// Labels that unassigned lines also show. A speaker whose current name is
+    /// one of these is renamed line by line, so the unassigned lines keep theirs.
+    public nonisolated static func sharesFallbackLabel(_ name: String) -> Bool {
+        [AudioSource.me.displayName, AudioSource.others.displayName, "Speaker", "Unknown Speaker"]
+            .contains { $0.caseInsensitiveCompare(name) == .orderedSame }
     }
 
     public func prepareDirectories() throws {
@@ -240,12 +251,21 @@ public actor SessionStore {
 
         let oldName = existing.speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
         let currentTranscript = currentUserEdits ?? existing.userEdits ?? TranscriptFormatter.format(existing)
+        if !existing.diarizationEnabled || Self.sharesFallbackLabel(oldName) {
+            existing.userEdits = TranscriptFormatter.renamingSpeaker(
+                speakerID,
+                to: cleanedName,
+                in: currentTranscript,
+                for: existing
+            )
+        } else {
+            existing.userEdits = TranscriptFormatter.replacingSpeakerName(
+                in: currentTranscript,
+                oldName: oldName,
+                newName: cleanedName
+            )
+        }
         existing.speakerNames[speakerID] = cleanedName
-        existing.userEdits = TranscriptFormatter.replacingSpeakerName(
-            in: currentTranscript,
-            oldName: oldName,
-            newName: cleanedName
-        )
         try save(existing)
         return existing
     }

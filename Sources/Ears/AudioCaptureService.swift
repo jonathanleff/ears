@@ -9,7 +9,7 @@ struct AudioChunk: Sendable {
 }
 
 struct SystemAudioTimestampClock {
-    private var startedAtHostTime: UInt64?
+    private(set) var startedAtHostTime: UInt64?
     private var lastTimestamp: TimeInterval = 0
 
     mutating func timestamp(for hostTime: UInt64) -> TimeInterval {
@@ -100,6 +100,9 @@ protocol AudioCapturing: Sendable {
         eventHandler: @escaping @Sendable (AudioCaptureDiagnosticEvent) -> Void
     ) async throws
     func stop() async throws
+    /// Seconds between the system track's first captured sample and the microphone's,
+    /// once both have arrived. `stop()` resets it, so read it before stopping.
+    var microphoneStartDelay: TimeInterval? { get }
 }
 
 extension AudioCaptureService: AudioCapturing {}
@@ -267,6 +270,19 @@ final class AudioCaptureService: @unchecked Sendable {
         try pendingCapture.stop()
         lock.withLock {
             if systemCapture === pendingCapture { systemCapture = nil }
+        }
+    }
+
+    /// Seconds between the system track's first captured sample and the
+    /// microphone's, once both have arrived. Each track is timestamped from its
+    /// own first buffer, and the system tap starts before the microphone engine,
+    /// so this is the gap the speaker-echo filter must correct for. Read it
+    /// before `stop()`, which resets both clocks.
+    var microphoneStartDelay: TimeInterval? {
+        lock.withLock {
+            guard let system = systemTimestampClock.startedAtHostTime,
+                  let microphone = microphoneStartedHostTime else { return nil }
+            return AVAudioTime.seconds(forHostTime: microphone) - AVAudioTime.seconds(forHostTime: system)
         }
     }
 

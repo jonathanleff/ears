@@ -175,3 +175,40 @@ public struct CoachingRecord: Codable, Hashable, Sendable {
         liveSuggestions = Array((liveSuggestions + suggestions).suffix(Self.maximumLiveSuggestionCount))
     }
 }
+
+public extension TranscriptSession {
+    static let inPersonCoachingUnavailableReason = "Coaching is unavailable for in-person meetings."
+    static let sharedMicrophoneCoachingUnavailableReason =
+        "Several people spoke on the microphone. Rename yourself to Me to enable coaching."
+    static let unanalysedMicrophoneCoachingUnavailableReason =
+        "Speaker analysis failed on the microphone, so coaching cannot tell which lines are yours."
+
+    /// Why coaching cannot tell which speaker is the user, or `nil` when it can.
+    /// Coaching treats "Me" as the user. An automatic session's microphone is
+    /// assumed to be the user while recording; once finalized, a microphone that
+    /// carried several people qualifies only after one of them is named "Me".
+    var coachingUnavailableReason: String? {
+        switch captureTopology {
+        case .remoteCall:
+            return nil
+        case .inPerson:
+            return Self.inPersonCoachingUnavailableReason
+        case .automatic:
+            guard status == .ready else { return nil }
+            // A failed microphone analysis leaves its lines anonymous "Speaker".
+            if segments.contains(where: { $0.source == .me && $0.speakerAssignment?.isTentative == true }) {
+                return Self.unanalysedMicrophoneCoachingUnavailableReason
+            }
+            let microphoneSpeakers = Set(segments.compactMap { segment in
+                segment.source == .me ? segment.speakerAssignment?.speakerID : nil
+            })
+            guard microphoneSpeakers.contains(where: { $0 != SpeakerIDRegistry.meSpeakerID }) else { return nil }
+            let userIsNamed = microphoneSpeakers.contains { speakerID in
+                speakerNames[speakerID].map {
+                    $0.caseInsensitiveCompare(AudioSource.me.displayName) == .orderedSame
+                } ?? false
+            }
+            return userIsNamed ? nil : Self.sharedMicrophoneCoachingUnavailableReason
+        }
+    }
+}

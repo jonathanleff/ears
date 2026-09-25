@@ -21,7 +21,10 @@ struct CoachingTranscriptMoment: Codable, Hashable, Sendable {
         from segments: [TranscriptSegment],
         speakerNames: [String: String]
     ) -> [CoachingTranscriptMoment] {
-        segments
+        // A microphone shared by several people leaves its unassigned lines
+        // anonymous rather than attributing them to the user.
+        let microphoneLabel = TranscriptFormatter.microphoneFallbackLabel(for: segments, diarizedSources: [.me, .others])
+        return segments
             .filter(\.isFinal)
             .sorted { lhs, rhs in
                 lhs.startOffset == rhs.startOffset ? lhs.source.rawValue < rhs.source.rawValue : lhs.startOffset < rhs.startOffset
@@ -34,7 +37,7 @@ struct CoachingTranscriptMoment: Codable, Hashable, Sendable {
                 if let speakerID = segment.speakerAssignment?.speakerID {
                     speakerName = speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
                 } else if segment.source == .me {
-                    speakerName = "Me"
+                    speakerName = microphoneLabel
                 } else {
                     speakerName = "Others"
                 }

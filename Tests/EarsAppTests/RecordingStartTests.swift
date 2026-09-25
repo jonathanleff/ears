@@ -9,21 +9,26 @@ private let preferenceKey = "EarsPreferredDiarizationEngine"
 /// Stands in for AudioCaptureService. It writes the two recovery files the real service
 /// creates, notes whether the recovery record already existed when capture started,
 /// and delivers the chunks a test hands it through the handler AppModel registered.
+/// Like the real service, it reports its microphone start delay only while capture runs.
 private final class FakeAudioCapture: AudioCapturing, @unchecked Sendable {
     private let lock = NSLock()
     private let startError: Error?
+    private let startDelay: TimeInterval?
     private var handler: (@Sendable (AudioChunk) -> Void)?
     private var starts = 0
     private var stops = 0
     private var recoveryExistedAtStart = false
+    private var isRunning = false
 
-    init(startError: Error? = nil) {
+    init(startError: Error? = nil, microphoneStartDelay: TimeInterval? = nil) {
         self.startError = startError
+        startDelay = microphoneStartDelay
     }
 
     var startCount: Int { lock.withLock { starts } }
     var stopCount: Int { lock.withLock { stops } }
     var recoveryRecordPrecededStart: Bool { lock.withLock { recoveryExistedAtStart } }
+    var microphoneStartDelay: TimeInterval? { lock.withLock { isRunning ? startDelay : nil } }
 
     func start(
         microphoneURL: URL,
@@ -41,13 +46,17 @@ private final class FakeAudioCapture: AudioCapturing, @unchecked Sendable {
         if let startError { throw startError }
         try Data("microphone".utf8).write(to: microphoneURL)
         try Data("system".utf8).write(to: systemURL)
-        lock.withLock { self.handler = handler }
+        lock.withLock {
+            self.handler = handler
+            isRunning = true
+        }
     }
 
     func stop() async throws {
         lock.withLock {
             handler = nil
             stops += 1
+            isRunning = false
         }
     }
 
@@ -128,8 +137,10 @@ private func makeRecordingModel(
         automaticallyBootstrap: false,
         finalizeTranscript: { transcriber, microphone, _ in
             finalizations.record(transcriber, modelLoaded: modelLoad.finished, microphone: microphone)
+            // Long enough for an automatic session to diarize the microphone
+            // (SessionSpeakerAttribution.minimumDiarizedSpeechSeconds).
             return TranscriptionFinalization(
-                segments: [TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: "Opening words", isFinal: true)],
+                segments: [TranscriptSegment(source: .me, startOffset: 0, endOffset: 4, text: "Opening words", isFinal: true)],
                 usedAuthoritativePass: true,
                 warning: nil,
                 latencies: [:]
@@ -138,7 +149,7 @@ private func makeRecordingModel(
         diarizationBackend: { StubDiarizationBackend() },
         sortformerDiarizationBackend: {
             StubDiarizationBackend(ranges: [
-                DiarizationRange(speakerID: "hybrid-0", startOffset: 0, endOffset: 1, qualityScore: 0.9),
+                DiarizationRange(speakerID: "hybrid-0", startOffset: 0, endOffset: 4, qualityScore: 0.9),
             ])
         },
         capture: capture,
@@ -238,7 +249,7 @@ private func deliverWhileLoading(_ chunk: AudioChunk, to model: AppModel, throug
     defer { try? FileManager.default.removeItem(at: root) }
     defer { UserDefaults.standard.removeObject(forKey: preferenceKey) }
     let store = SessionStore(baseURL: root)
-    let capture = FakeAudioCapture()
+    let capture = FakeAudioCapture(microphoneStartDelay: 0.25)
     let modelLoad = SuspendedModelLoad()
     let finalizations = FinalizationRecorder()
     let model = makeRecordingModel(store: store, capture: capture, modelLoad: modelLoad, finalizations: finalizations)
@@ -274,6 +285,8 @@ private func deliverWhileLoading(_ chunk: AudioChunk, to model: AppModel, throug
     #expect(saved.userEdits?.contains("Opening words") == true)
     // The engine comes from this recording's own preparation.
     #expect(saved.diarizationEngine == .sortformerHybrid)
+    // Stop read the capture's start gap for the echo filter before stopping it.
+    #expect(saved.microphoneStartDelay == 0.25)
 }
 
 @MainActor
@@ -282,7 +295,7 @@ private func deliverWhileLoading(_ chunk: AudioChunk, to model: AppModel, throug
     defer { try? FileManager.default.removeItem(at: root) }
     defer { UserDefaults.standard.removeObject(forKey: preferenceKey) }
     let store = SessionStore(baseURL: root)
-    let capture = FakeAudioCapture()
+    let capture = FakeAudioCapture(microphoneStartDelay: 0.25)
     let modelLoad = SuspendedModelLoad()
     let finalizations = FinalizationRecorder()
     let model = makeRecordingModel(store: store, capture: capture, modelLoad: modelLoad, finalizations: finalizations)
@@ -301,6 +314,8 @@ private func deliverWhileLoading(_ chunk: AudioChunk, to model: AppModel, throug
     #expect(finalizations.requests.isEmpty)
     let recovery = try #require(model.recoveries.first { $0.session.id == sessionID })
     #expect(recovery.failureReason == "Test model load failure")
+    // Recovering this audio later needs the capture's start gap for the echo filter.
+    #expect(recovery.session.microphoneStartDelay == 0.25)
     #expect(FileManager.default.fileExists(atPath: recovery.microphoneAudioPath))
     #expect(FileManager.default.fileExists(atPath: recovery.systemAudioPath))
     #expect(try await store.session(id: sessionID) == nil)
@@ -312,7 +327,7 @@ private func deliverWhileLoading(_ chunk: AudioChunk, to model: AppModel, throug
     defer { try? FileManager.default.removeItem(at: root) }
     defer { UserDefaults.standard.removeObject(forKey: preferenceKey) }
     let store = SessionStore(baseURL: root)
-    let capture = FakeAudioCapture()
+    let capture = FakeAudioCapture(microphoneStartDelay: 0.25)
     let modelLoad = SuspendedModelLoad()
     let finalizations = FinalizationRecorder()
     let model = makeRecordingModel(store: store, capture: capture, modelLoad: modelLoad, finalizations: finalizations)
@@ -336,6 +351,8 @@ private func deliverWhileLoading(_ chunk: AudioChunk, to model: AppModel, throug
     #expect(model.backgroundFinalizationErrors[sessionID]?.contains("Test model load failure") == true)
     let recovery = try #require(model.recoveries.first { $0.session.id == sessionID })
     #expect(recovery.failureReason == "Test model load failure")
+    // Recovering this audio later needs the capture's start gap for the echo filter.
+    #expect(recovery.session.microphoneStartDelay == 0.25)
     #expect(FileManager.default.fileExists(atPath: recovery.microphoneAudioPath))
     #expect(FileManager.default.fileExists(atPath: recovery.systemAudioPath))
     #expect(try await store.session(id: sessionID) == nil)
