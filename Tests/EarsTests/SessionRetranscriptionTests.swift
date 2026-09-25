@@ -65,9 +65,10 @@ import Testing
 //     voice has the fixed ID "me" in every automatic session, so a new "me" matched
 //     with the old "me" takes the saved session's name for it, which the user may have
 //     renamed, or the pipeline's "Me" when the saved session had none. Old microphone
-//     words without a speaker count as "me" when the saved session treated the
-//     microphone as the user alone (Call mode, or one voice found there). A new "me"
-//     needs the same share, so one that merged several named microphone voices fails;
+//     words without a speaker, read as Me or Unknown Speaker, count as "me" when the
+//     saved session treated the microphone as the user alone (Call mode, or one voice
+//     found there). A new "me" needs the same share, so one that merged several named
+//     microphone voices is staged only when one of them has it, under that name;
 //     if any speaker cannot be mapped, nothing is staged;
 //   * builds the replacement TranscriptSession: the recovery's segments, speaker analysis
 //     and echo record under the original's id, title, startedAt and endedAt; mapped
@@ -633,7 +634,8 @@ private func stageReplacement(
         }
         let total = buckets.values.reduce(0, +)
         // A saved session that treated its microphone as the user alone showed its
-        // microphone words without a speaker as Me, so they count for a new "me".
+        // microphone words without a speaker as Me, or as Unknown Speaker where
+        // speaker analysis left them unknown; all of them count for a new "me".
         var ranked = buckets
         var unassignedCountsAsMe: Bool?
         if speakerID == SpeakerIDRegistry.meSpeakerID {
@@ -1811,10 +1813,10 @@ struct RetranscriptionToolTests {
         }
     }
 
-    // Microphone words the saved session left without a speaker read "Me" when it
-    // treated the microphone as the user alone, so they count for a new "me". When it
-    // heard several people there they read "Speaker", and a "me" matched mostly with
-    // them is not staged.
+    // Microphone words the saved session left without a speaker read "Me", or "Unknown
+    // Speaker" where speaker analysis left them unknown, when it treated the microphone
+    // as the user alone; all of them count for a new "me". When it heard several people
+    // there they read "Speaker", and a "me" matched mostly with them is not staged.
     @Test func unassignedMicrophoneWordsCountAsMeOnlyWhenTheSavedMicrophoneWasTheUser() async throws {
         let firstLine = "let us walk through the launch checklist before lunch"
         let secondLine = "I can take the second half of the list today"
@@ -1830,18 +1832,22 @@ struct RetranscriptionToolTests {
             speakerNames: ["me": "Me", "remote-1": "Speaker 1"]
         )
 
-        // One voice on the microphone: nine words from "me", twelve with no speaker.
+        // One voice on the microphone: nine words from "me", twelve with no speaker, ten
+        // of them marked unknown.
+        var unknownLine = Synthetic.segment(.me, secondLine, at: 6)
+        unknownLine.speakerAssignment = SpeakerAssignment(speakerID: nil, confidence: .low, isUnknown: true)
         let oneVoice = Synthetic.session(
             [
                 Synthetic.segment(.me, firstLine, at: 1, speaker: "me"),
                 Synthetic.segment(.me, "right", at: 5),
-                Synthetic.segment(.me, secondLine, at: 6),
+                unknownLine,
                 Synthetic.segment(.me, "sure", at: 10.5),
                 Synthetic.segment(.others, remoteLine, at: 12, speaker: "remote-1"),
             ],
             speakerNames: ["me": "Alex", "remote-1": "Sam"]
         )
         #expect(TranscriptFormatter.microphoneFallbackLabel(for: oneVoice) == "Me")
+        #expect(oneVoice.userEdits?.contains("Unknown Speaker?: \(secondLine)") == true, "\(oneVoice.userEdits ?? "")")
         let root = try Synthetic.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let report = await Synthetic.stage(recovered: recovered, original: oneVoice, in: root)
