@@ -110,7 +110,8 @@ actor LocalTranscriptionService {
         isFinalizing = false
     }
 
-    /// Options shared by the live decodes and the whole-file pass.
+    /// Options for the live decodes, and the base that `recoveryDecodingOptions()` adjusts
+    /// for the whole-file pass.
     ///
     /// `promptTokens` stays unset, so call context never reaches Whisper: WhisperKit 1.1.0
     /// mis-decodes any prompt. `TimestampRulesFilter.sampleBegin(for:)` looks for the
@@ -131,6 +132,26 @@ actor LocalTranscriptionService {
             concurrentWorkerCount: 1,
             chunkingStrategy: .vad
         )
+    }
+
+    /// Options for the whole-file pass: the live options with WhisperKit's first-token
+    /// check switched off.
+    ///
+    /// WhisperKit abandons a window whose first sampled token (its opening timestamp)
+    /// scores below `firstTokenLogProbThreshold`, -1.5 by default, and resamples it at a
+    /// higher temperature. Voice-activity chunks of a long recording often start
+    /// mid-sentence and fail that check. The resampled text is garbled, and its window
+    /// average log probability, which WhisperKit copies onto every segment, falls below
+    /// the confidence policy's rejection floor, so every segment in the window was
+    /// dropped, and which windows were lost changed from run to run. Decoded greedily,
+    /// the same windows transcribe cleanly and the pass is repeatable. The first-token
+    /// check is not what keeps text off silence: `recover` rejects any segment without
+    /// measured audio activity under it. Temperature fallback stays for windows that
+    /// still fail the compression-ratio or average-log-probability checks.
+    nonisolated static func recoveryDecodingOptions() -> DecodingOptions {
+        var options = decodingOptions()
+        options.firstTokenLogProbThreshold = nil
+        return options
     }
 
     func setDiagnosticsEnabled(_ enabled: Bool) {
@@ -255,7 +276,7 @@ actor LocalTranscriptionService {
             let timeline = RecoveryAudioInspector.activityTimeline(at: url)
             let results = try await engine.transcribe(
                 audioPath: url.path,
-                decodeOptions: Self.decodingOptions()
+                decodeOptions: Self.recoveryDecodingOptions()
             )
             let processingLatency = ProcessInfo.processInfo.systemUptime - startedAt
             for segment in results.flatMap(\.segments) {
