@@ -55,7 +55,10 @@ import Testing
 //
 // Staging (EARS_RETRANSCRIBE_STAGE=1) never touches the real library or synced folder:
 //   * maps each new remote/room speaker to the name the user gave the old cluster, by
-//     word-time overlap on the same track (share >= 0.9, names unique; "me" keeps its name);
+//     word-time overlap on the same track (share >= 0.9, names unique). The sole
+//     microphone voice has the fixed ID "me" in every automatic session, so a new "me"
+//     takes the saved session's name for "me", which the user may have renamed, or
+//     the pipeline's "Me" when the saved session had none;
 //     if any speaker cannot be mapped, nothing is staged;
 //   * builds the replacement TranscriptSession: the recovery's segments, speaker analysis
 //     and echo record under the original's id, title, startedAt and endedAt; mapped
@@ -249,8 +252,10 @@ private struct SpeakerNameVote: Codable {
     var newSpeakerID: String
     var sources: [String]
     var pipelineName: String
-    /// "overlap" (mapped from the old session), "pipeline" (the microphone speaker keeps
-    /// the new pipeline's name) or "pipeline (EARS_RETRANSCRIBE_STAGE_KEEP_NAMES)".
+    /// "overlap" (mapped from the old session), "saved me" (the sole microphone voice
+    /// takes the saved session's name for "me"), "pipeline" (a new "me" the saved
+    /// session had no name for keeps the pipeline's) or "pipeline
+    /// (EARS_RETRANSCRIBE_STAGE_KEEP_NAMES)".
     var method: String
     var name: String?
     var winningOldSpeakerID: String?
@@ -277,6 +282,9 @@ private struct StageVerification: Codable {
     var startedAtIsOriginal: Bool
     var endedAtIsOriginal: Bool
     var speakerNamesAreMapping: Bool
+    /// A "me" in both sessions has the saved session's name for it, unless
+    /// EARS_RETRANSCRIBE_STAGE_KEEP_NAMES lists "me".
+    var meSpeakerKeepsSavedName: Bool
     var userEditsMatchFormatter: Bool
     var textFileMatchesUserEdits: Bool
     var segmentsAreRecovery: Bool
@@ -305,7 +313,7 @@ private struct StageVerification: Codable {
 
     var allPassed: Bool {
         decodesWithSessionStore && equalsStagedValue && idIsOriginal && titleIsOriginal
-            && startedAtIsOriginal && endedAtIsOriginal && speakerNamesAreMapping
+            && startedAtIsOriginal && endedAtIsOriginal && speakerNamesAreMapping && meSpeakerKeepsSavedName
             && userEditsMatchFormatter && textFileMatchesUserEdits && segmentsAreRecovery
             && engineIsRecovery && topologyIsRecovery && diarizationFlagsAreRecovery
             && speakerEchoIsRecovery && coachingIsOriginal && appliedCallContextIsOriginal
@@ -558,10 +566,16 @@ private func stageReplacement(
             newWordSeconds: newSecondsBySpeaker[speakerID] ?? 0,
             votesByOldSpeakerID: buckets
         )
-        if speakerID == SpeakerIDRegistry.meSpeakerID || keepPipelineNames.contains(speakerID) {
-            vote.method = speakerID == SpeakerIDRegistry.meSpeakerID ? "pipeline" : "pipeline (EARS_RETRANSCRIBE_STAGE_KEEP_NAMES)"
+        if keepPipelineNames.contains(speakerID) {
+            vote.method = "pipeline (EARS_RETRANSCRIBE_STAGE_KEEP_NAMES)"
             vote.name = pipelineName
             mapping[speakerID] = pipelineName
+        } else if speakerID == SpeakerIDRegistry.meSpeakerID {
+            // The same fixed ID names the sole microphone voice in both sessions.
+            let savedName = original.speakerNames[speakerID]
+            vote.method = savedName == nil ? "pipeline" : "saved me"
+            vote.name = savedName ?? pipelineName
+            mapping[speakerID] = savedName ?? pipelineName
         } else if let winner, total > 0 {
             let share = winner.value / total
             if winner.key == unassignedBucket {
@@ -692,6 +706,10 @@ private func stageReplacement(
             startedAtIsOriginal: decoded?.startedAt == original.startedAt,
             endedAtIsOriginal: decoded?.endedAt == original.endedAt,
             speakerNamesAreMapping: decoded?.speakerNames == mapping,
+            meSpeakerKeepsSavedName: keepPipelineNames.contains(SpeakerIDRegistry.meSpeakerID)
+                || original.speakerNames[SpeakerIDRegistry.meSpeakerID] == nil
+                || decoded?.speakerNames[SpeakerIDRegistry.meSpeakerID] == nil
+                || decoded?.speakerNames[SpeakerIDRegistry.meSpeakerID] == original.speakerNames[SpeakerIDRegistry.meSpeakerID],
             userEditsMatchFormatter: decoded.map { $0.userEdits == TranscriptFormatter.format($0) } ?? false,
             textFileMatchesUserEdits: (try? String(contentsOf: textFile, encoding: .utf8)) == decoded?.userEdits,
             segmentsAreRecovery: decoded?.segments == recovered.segments,
@@ -1402,6 +1420,64 @@ struct RetranscriptionToolTests {
         #expect(report.verification?.microphoneStartDelayIsOriginal == true)
         #expect(report.verification?.allPassed == true)
         #expect(try await Synthetic.staged(original.id, in: root)?.microphoneStartDelay == 0.35)
+    }
+
+    // The sole microphone voice is "me" in both sessions. A user who renamed it keeps
+    // that name, in the speaker list and on every line of the regenerated transcript.
+    @Test func stagedReplacementKeepsTheUsersNameForTheMicrophoneVoice() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = Synthetic.original(speakerNames: ["me": "Alex", "remote-1": "Sam"])
+        let recovered = Synthetic.recovered(from: original, microphoneStartDelay: original.microphoneStartDelay)
+        #expect(recovered.speakerNames["me"] == "Me")
+
+        let report = await Synthetic.stage(recovered: recovered, original: original, in: root)
+
+        #expect(report.result == "staged", "\(report.failures)")
+        #expect(report.mapping == ["me": "Alex", "remote-1": "Sam"])
+        #expect(report.votes.first { $0.newSpeakerID == "me" }?.method == "saved me")
+        #expect(report.verification?.meSpeakerKeepsSavedName == true)
+        let staged = try #require(try await Synthetic.staged(original.id, in: root))
+        #expect(staged.speakerNames == ["me": "Alex", "remote-1": "Sam"])
+        let text = try #require(staged.userEdits)
+        #expect(text.contains("Alex: let us walk through the launch checklist before noon"))
+        #expect(!text.contains("Me:"))
+
+        // Listed in EARS_RETRANSCRIBE_STAGE_KEEP_NAMES, it keeps the pipeline's name.
+        let keepRoot = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: keepRoot) }
+        let kept = await Synthetic.stage(recovered: recovered, original: original, in: keepRoot, keepPipelineNames: ["me"])
+        #expect(kept.result == "staged", "\(kept.failures)")
+        #expect(kept.mapping["me"] == "Me")
+    }
+
+    // A Call-mode session never analysed the microphone, so it has no name for "me";
+    // the new microphone voice keeps the pipeline's "Me".
+    @Test func microphoneVoiceKeepsMeWhenTheSavedSessionHadNoNameForIt() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var original = TranscriptSession(
+            title: "Vendor call",
+            startedAt: Synthetic.startedAt,
+            endedAt: Synthetic.startedAt.addingTimeInterval(600),
+            status: .ready,
+            segments: [
+                Synthetic.segment(.me, "let us walk through the launch checklist before lunch", at: 1),
+                Synthetic.segment(.others, "sounds good I will share the tracker in a minute", at: 6, speaker: "remote-1"),
+            ],
+            speakerNames: ["remote-1": "Sam"],
+            diarizationEngine: .fluidAudioVBx,
+            captureTopology: .remoteCall
+        )
+        original.userEdits = TranscriptFormatter.format(original)
+        let recovered = Synthetic.recovered(from: original, microphoneStartDelay: nil)
+
+        let report = await Synthetic.stage(recovered: recovered, original: original, in: root)
+
+        #expect(report.result == "staged", "\(report.failures)")
+        #expect(report.mapping == ["me": "Me", "remote-1": "Sam"])
+        #expect(report.votes.first { $0.newSpeakerID == "me" }?.method == "pipeline")
+        #expect(report.topologyChange != nil)
     }
 
     // Coaching, the applied call context and the speaker count come from the user or
