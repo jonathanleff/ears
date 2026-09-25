@@ -35,6 +35,16 @@ struct DiarizationOutcome {
     var sortformerFellBack: Bool
 }
 
+/// The speaker engines one recording or recovery prepared, read by its finalization.
+struct DiarizerPreparation: Sendable {
+    var engine: DiarizationEngine
+    /// At least one engine's models loaded, so a failed analysis is a real failure.
+    var modelsReady: Bool
+    /// Set when the preferred engine is unavailable, or the engine that will run has
+    /// no models.
+    var warning: String?
+}
+
 /// The speaker pass of one finalization across every track the session diarizes.
 struct SpeakerAnalysis {
     var segments: [TranscriptSegment]
@@ -58,6 +68,11 @@ private final class RecordingResources {
     let transcriber: LocalTranscriptionService
     let vbxDiarizer: LocalDiarizationService
     let sortformerDiarizer: LocalDiarizationService
+    /// Model loading and speaker-model preparation for the recording that last started
+    /// with these engines. Capture runs while it works, so that recording's
+    /// finalization waits for it, and a later start or recovery waits before touching
+    /// the engines again.
+    var preparation: Task<DiarizerPreparation, Error>?
 
     init(modelRoot: URL, backends: DiarizationBackendFactories) {
         transcriber = LocalTranscriptionService(modelDirectory: modelRoot)
@@ -143,7 +158,7 @@ final class AppModel: ObservableObject {
     private let contextTemplateStore: CallContextTemplateStore
     let tracker = FrontmostApplicationTracker()
     let googleAccount = GoogleAccountService()
-    private let capture = AudioCaptureService()
+    private let capture: any AudioCapturing
     private let hotkey = GlobalHotkey()
     private let postProcessor: any TranscriptPostProcessor = NoOpTranscriptPostProcessor()
     private var recordingResources: RecordingResources
@@ -151,10 +166,15 @@ final class AppModel: ObservableObject {
     private var vbxDiarizer: LocalDiarizationService { recordingResources.vbxDiarizer }
     private var sortformerDiarizer: LocalDiarizationService { recordingResources.sortformerDiarizer }
     private let finalizeTranscript: @MainActor (LocalTranscriptionService, URL?, URL?) async throws -> TranscriptionFinalization
+    private let loadTranscriptionModel: @MainActor (LocalTranscriptionService, URL) async throws -> Void
+    private let hasMicrophonePermission: @MainActor () -> Bool
     private var captureSessionID: UUID?
+    /// Live chunks captured before the recording's model finished loading, in capture
+    /// order. `nil` once they have been handed to the transcriber, and outside a recording.
+    private(set) var bufferedLiveChunks: [AudioChunk]?
     private var recordingResourceGeneration = 0
     private let modelRoot: URL
-    private var modelFolder: URL?
+    var modelFolder: URL?
     private var timer: Timer?
     private var meterTimer: Timer?
     private var meterTargets: [AudioSource: Float] = [.me: 0, .others: 0]
@@ -180,7 +200,8 @@ final class AppModel: ObservableObject {
     private var activeRecovery: RecoveryRecord?
     private var captureDiagnosticEvents: [AudioCaptureDiagnosticEvent] = []
     private var pendingCaptureFailure: String?
-    /// The engine actually prepared for the running or recovering session.
+    /// The engine `prepareDiarizersForSession` prepared for a recovering session. A
+    /// recording reads its own `DiarizerPreparation` from its resources instead.
     private var sessionDiarizationEngine: DiarizationEngine = .fluidAudioVBx
     private var diarizationModelsReadyForSession = false
     private let diarizationBackends: DiarizationBackendFactories
@@ -529,9 +550,17 @@ final class AppModel: ObservableObject {
         coachingProviderFactory: ((URL) -> any CoachingProviding)? = nil,
         finalizeTranscript: (@MainActor (LocalTranscriptionService, URL?, URL?) async throws -> TranscriptionFinalization)? = nil,
         diarizationBackend: (@Sendable () -> any SpeakerDiarizationBackend)? = nil,
-        sortformerDiarizationBackend: (@Sendable () -> any SpeakerDiarizationBackend)? = nil
+        sortformerDiarizationBackend: (@Sendable () -> any SpeakerDiarizationBackend)? = nil,
+        capture: (any AudioCapturing)? = nil,
+        loadTranscriptionModel: (@MainActor (LocalTranscriptionService, URL) async throws -> Void)? = nil,
+        hasMicrophonePermission: (@MainActor () -> Bool)? = nil
     ) {
         store = sessionStore
+        self.capture = capture ?? AudioCaptureService()
+        self.loadTranscriptionModel = loadTranscriptionModel ?? { transcriber, modelFolder in
+            try await transcriber.load(modelFolder: modelFolder)
+        }
+        self.hasMicrophonePermission = hasMicrophonePermission ?? { PermissionManager.hasMicrophonePermission }
         self.persistTranscriptEdits = persistTranscriptEdits ?? { id, text in
             try await sessionStore.updateTranscript(id: id, userEdits: text)
         }
@@ -671,28 +700,59 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Prepares the engine chosen in Settings for the session that is starting or
-    /// recovering. Standard VBx is always prepared as the fallback. Returns a warning
-    /// when the preferred engine is unavailable, or when the engine that will run has
-    /// no models.
+    /// Prepares the current engines' speaker analysis for the session that is
+    /// recovering. Returns a warning when the preferred engine is unavailable, or when
+    /// the engine that will run has no models.
     func prepareDiarizersForSession() async -> String? {
-        await vbxDiarizer.reset()
-        let vbxWarning = await vbxDiarizer.prepareModelsWithFallback()
+        let preparation = await prepareDiarizers(vbx: vbxDiarizer, sortformer: sortformerDiarizer)
+        sessionDiarizationEngine = preparation.engine
+        diarizationModelsReadyForSession = preparation.modelsReady
+        return preparation.warning
+    }
+
+    /// Prepares the engine chosen in Settings on the given diarizers. Standard VBx is
+    /// always prepared as the fallback.
+    private func prepareDiarizers(
+        vbx: LocalDiarizationService,
+        sortformer: LocalDiarizationService
+    ) async -> DiarizerPreparation {
+        let preference = preferredDiarizationEngine
+        await vbx.reset()
+        let vbxWarning = await vbx.prepareModelsWithFallback()
         var sortformerPrepared = false
         var sortformerWarning: String?
-        if preferredDiarizationEngine == .sortformerHybrid {
-            await sortformerDiarizer.reset()
-            sortformerPrepared = await sortformerDiarizer.prepareModelsWithFallback() == nil
+        if preference == .sortformerHybrid {
+            await sortformer.reset()
+            sortformerPrepared = await sortformer.prepareModelsWithFallback() == nil
             if !sortformerPrepared {
                 sortformerWarning = "Sortformer speaker analysis is unavailable; standard VBx analysis will be used."
             }
         }
-        sessionDiarizationEngine = Self.sessionDiarizationEngine(
-            preference: preferredDiarizationEngine,
-            sortformerPrepared: sortformerPrepared
+        let engine = Self.sessionDiarizationEngine(preference: preference, sortformerPrepared: sortformerPrepared)
+        return DiarizerPreparation(
+            engine: engine,
+            modelsReady: vbxWarning == nil || sortformerPrepared,
+            warning: sortformerWarning ?? (engine == .fluidAudioVBx ? vbxWarning : nil)
         )
-        diarizationModelsReadyForSession = vbxWarning == nil || sortformerPrepared
-        return sortformerWarning ?? (sessionDiarizationEngine == .fluidAudioVBx ? vbxWarning : nil)
+    }
+
+    /// Loads the model and speaker analysis on a recording's engines while its capture
+    /// runs, after any earlier preparation of the same engines has settled, and records
+    /// the task on them for the recording's finalization.
+    private func beginPreparation(
+        of resources: RecordingResources,
+        modelFolder: URL
+    ) -> Task<DiarizerPreparation, Error> {
+        let previous = resources.preparation
+        let preparation = Task {
+            _ = try? await previous?.value
+            try await loadTranscriptionModel(resources.transcriber, modelFolder)
+            await resources.transcriber.reset()
+            await resources.transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
+            return await prepareDiarizers(vbx: resources.vbxDiarizer, sortformer: resources.sortformerDiarizer)
+        }
+        resources.preparation = preparation
+        return preparation
     }
 
     func requestPermissions() {
@@ -908,7 +968,7 @@ final class AppModel: ObservableObject {
             state = .modelUnavailable("Download the local model before recording.")
             return
         }
-        guard PermissionManager.hasMicrophonePermission else {
+        guard hasMicrophonePermission() else {
             state = .permissionRequired("Microphone permission is required. System Audio Recording permission is also required by macOS.")
             requestPermissions()
             return
@@ -918,7 +978,8 @@ final class AppModel: ObservableObject {
         recordingResourceGeneration &+= 1
         state = .preparing
         pendingCaptureFailure = nil
-        statusMessage = "Loading local model…"
+        statusMessage = "Starting capture…"
+        let resources = recordingResources
         let contextReservation = reserveCallContextForStart()
         let appliedContext = contextReservation.appliedContext
         let session = TranscriptSession(
@@ -932,12 +993,12 @@ final class AppModel: ObservableObject {
         elapsed = 0
         resetMeters()
 
+        // Capture starts before the model loads, so nothing said while it loads is
+        // lost: the recovery files hold it for the whole-file pass, and live chunks
+        // wait in bufferedLiveChunks until the transcriber is ready.
         Task {
+            let preparation: Task<DiarizerPreparation, Error>
             do {
-                try await transcriber.load(modelFolder: modelFolder)
-                await transcriber.reset(context: appliedContext?.context)
-                await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
-                let diarizationPreparationWarning = await prepareDiarizersForSession()
                 let urls = try await store.audioURLs(for: session.id)
                 audioURLs = urls
                 let recovery = RecoveryRecord(
@@ -949,6 +1010,7 @@ final class AppModel: ObservableObject {
                 captureDiagnosticEvents = []
                 activeRecovery = recovery
                 try await store.writeRecovery(recovery)
+                bufferedLiveChunks = []
                 captureSessionID = session.id
                 try await capture.start(microphoneURL: urls.microphone, systemURL: urls.system) { [weak self] chunk in
                     Task { await self?.ingest(chunk, for: session.id) }
@@ -963,8 +1025,9 @@ final class AppModel: ObservableObject {
                 }
                 state = .recording
                 completeCallContextStart(contextReservation, succeeded: true)
-                statusMessage = diarizationPreparationWarning ?? "Recording system audio and microphone"
+                statusMessage = Self.loadingModelWhileRecordingMessage
                 startTimer()
+                preparation = beginPreparation(of: resources, modelFolder: modelFolder)
             } catch {
                 let startError = error
                 completeCallContextStart(contextReservation, succeeded: false)
@@ -976,6 +1039,7 @@ final class AppModel: ObservableObject {
                 }
                 pendingCaptureFailure = nil
                 captureSessionID = nil
+                bufferedLiveChunks = nil
                 isStoppingCapture = true
                 state = permissionOrFailure(startError)
                 if let stopError {
@@ -985,8 +1049,66 @@ final class AppModel: ObservableObject {
                 }
                 await persistRecoveryFailure(startError.localizedDescription)
                 isStoppingCapture = false
+                return
+            }
+            await startLiveTranscription(for: session.id, after: preparation, on: resources.transcriber)
+        }
+    }
+
+    /// Recording status while capture runs and the model is still loading.
+    static let loadingModelWhileRecordingMessage = "Recording; loading local model…"
+
+    /// Waits for the recording's model, then hands the transcriber the chunks captured
+    /// while it loaded, oldest first, before any chunk that arrives afterwards. If the
+    /// user stopped meanwhile, finalization waits for the model instead and the chunks
+    /// are dropped: the whole-file pass reads the same audio from the recovery files.
+    private func startLiveTranscription(
+        for sessionID: UUID,
+        after preparation: Task<DiarizerPreparation, Error>,
+        on transcriber: LocalTranscriptionService
+    ) async {
+        let diarizers: DiarizerPreparation
+        do {
+            diarizers = try await preparation.value
+        } catch {
+            await failRecordingAfterCaptureStarted(error, for: sessionID)
+            return
+        }
+        guard captureSessionID == sessionID, state == .recording else { return }
+        if let warning = diarizers.warning {
+            statusMessage = warning
+        } else if statusMessage == Self.loadingModelWhileRecordingMessage {
+            statusMessage = "Recording system audio and microphone"
+        }
+        while let chunks = bufferedLiveChunks, !chunks.isEmpty {
+            bufferedLiveChunks = []
+            for chunk in chunks {
+                await transcribeLive(chunk, on: transcriber, for: sessionID)
+                guard captureSessionID == sessionID else { return }
             }
         }
+        bufferedLiveChunks = nil
+    }
+
+    /// Ends a recording whose model failed to load after capture had started. Capture
+    /// stops, the recovery record keeps the audio with the error as its failure reason,
+    /// and the error is shown as it is for a recording that could not start.
+    private func failRecordingAfterCaptureStarted(_ error: Error, for sessionID: UUID) async {
+        guard captureSessionID == sessionID, state == .recording else { return }
+        let message = error.localizedDescription
+        isStoppingCapture = true
+        state = permissionOrFailure(error)
+        statusMessage = message
+        stopTimer()
+        do {
+            try await capture.stop()
+        } catch {
+            statusMessage = "\(message) Capture cleanup also failed: \(error.localizedDescription)"
+        }
+        captureSessionID = nil
+        bufferedLiveChunks = nil
+        await persistRecoveryFailure(message)
+        isStoppingCapture = false
     }
 
     func stopRecording() {
@@ -1001,6 +1123,7 @@ final class AppModel: ObservableObject {
             do {
                 try await capture.stop()
                 captureSessionID = nil
+                bufferedLiveChunks = nil
                 session = Self.preservingLatestCoaching(in: session, latest: currentSession)
                 finalizeStoppedRecording(session, recovery: activeRecovery)
                 activeRecovery = nil
@@ -1009,6 +1132,7 @@ final class AppModel: ObservableObject {
                 statusMessage = "Finalizing transcript; you can start the next recording"
             } catch {
                 captureSessionID = nil
+                bufferedLiveChunks = nil
                 state = .failed(error.localizedDescription)
                 statusMessage = "Capture could not stop cleanly; recovery audio was retained"
                 await persistRecoveryFailure(error.localizedDescription)
@@ -1026,14 +1150,16 @@ final class AppModel: ObservableObject {
     ) -> Task<Void, Never> {
         let resources = recordingResources
         let resourceGeneration = recordingResourceGeneration
+        let preparation = resources.preparation
+        resources.preparation = nil
         let urls = audioURLs ?? recovery.map {
             (microphone: URL(fileURLWithPath: $0.microphoneAudioPath), system: URL(fileURLWithPath: $0.systemAudioPath))
         }
         let captureEvents = captureDiagnosticEvents
         let diagnosticsEnabled = diagnosticsEnabled
         let retainDebugAudio = retainAllCapturedAudio
-        let engine = sessionDiarizationEngine
-        let diarizationReady = diarizationModelsReadyForSession
+        let preparedEngine = sessionDiarizationEngine
+        let preparedDiarizationReady = diarizationModelsReadyForSession
         if let coordinator = coachingCoordinator {
             coordinator.prepareForFinalization()
             retainedCoachingCoordinators[stoppedSession.id] = coordinator
@@ -1046,6 +1172,11 @@ final class AppModel: ObservableObject {
         finalizationWarnings[stoppedSession.id] = nil
         return Task {
             do {
+                // A recording stopped while its model was still loading waits for it
+                // here. A failed load fails finalization and keeps the recovery audio.
+                let diarizers = try await preparation?.value
+                let engine = diarizers?.engine ?? preparedEngine
+                let diarizationReady = diarizers?.modelsReady ?? preparedDiarizationReady
                 let finalization = try await finalizeTranscript(resources.transcriber, urls?.microphone, urls?.system)
                 let analysis = await analyzeSpeakers(
                     finalization.segments,
@@ -1726,8 +1857,11 @@ final class AppModel: ObservableObject {
                 guard RecoveryAudioInspector.hasReadableAudio(record) else {
                     throw RecoveryOperationError.noReadableAudio
                 }
+                // A recording that failed while its model loaded can leave that load
+                // running on these engines.
+                _ = try? await recordingResources.preparation?.value
                 try await transcriber.load(modelFolder: modelFolder)
-                await transcriber.reset(context: record.session.appliedCallContext?.context)
+                await transcriber.reset()
                 await transcriber.setDiagnosticsEnabled(diagnosticsEnabled)
                 let diarizationPreparationWarning = await prepareDiarizersForSession()
                 let microphoneURL = URL(fileURLWithPath: record.microphoneAudioPath)
@@ -1830,6 +1964,10 @@ final class AppModel: ObservableObject {
         let metrics = AudioSignalMetrics(samples: chunk.samples)
         meterTargets[chunk.source] = metrics.meterLevel
         meterUpdatedAt[chunk.source] = Date.timeIntervalSinceReferenceDate
+        // Buffered before the recovery write below can suspend, so chunks stay in
+        // capture order for startLiveTranscription.
+        let isBuffered = bufferedLiveChunks != nil
+        if isBuffered { bufferedLiveChunks?.append(chunk) }
         if AudioActivityDetector.hasAudibleSignal(chunk.samples), activeRecovery?.audioActivityState != .meaningful {
             activeRecovery?.audioActivityState = .meaningful
             activeRecovery?.updatedAt = Date()
@@ -1841,7 +1979,15 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+        guard !isBuffered else { return }
+        await transcribeLive(chunk, on: transcriber, for: sessionID)
+    }
 
+    private func transcribeLive(
+        _ chunk: AudioChunk,
+        on transcriber: LocalTranscriptionService,
+        for sessionID: UUID
+    ) async {
         do {
             if let segments = try await transcriber.ingest(chunk),
                captureSessionID == sessionID, state == .recording {
@@ -2225,6 +2371,7 @@ final class AppModel: ObservableObject {
             }
         }
         captureSessionID = nil
+        bufferedLiveChunks = nil
         await persistRecoveryFailure(message)
         isStoppingCapture = false
     }

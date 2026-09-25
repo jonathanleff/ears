@@ -52,13 +52,6 @@ public struct CallContext: Codable, Hashable, Sendable {
             && value.instructions.isEmpty
     }
 
-    /// Text intentionally limited to the two fields allowed to influence Whisper decoding.
-    public var transcriptionPrompt: String? {
-        let value = normalized
-        let parts = value.participantNames + value.vocabulary
-        return parts.isEmpty ? nil : parts.joined(separator: ", ")
-    }
-
     public var summary: String {
         let value = normalized
         if !value.meetingPurpose.isEmpty { return value.meetingPurpose }

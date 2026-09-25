@@ -117,6 +117,7 @@ import Testing
 }
 
 // TS-55-4: A short uncovered interjection inherits only an agreeing nearby speaker.
+// Inside one Whisper segment the inherited word carries no doubt.
 @Test func uncoveredInterjectionBridgesAgreeingSpeakerTurns() {
     let segment = TranscriptSegment(
         source: .others,
@@ -139,7 +140,7 @@ import Testing
 
     #expect(aligned.count == 1)
     #expect(aligned[0].speakerAssignment?.speakerID == "remote-1")
-    #expect(aligned[0].speakerAssignment?.confidence == .low)
+    #expect(aligned[0].speakerAssignment?.confidence == .high)
     #expect(aligned[0].words.count == 3)
 }
 
@@ -203,6 +204,7 @@ import Testing
 }
 
 // TS-55-20: Missing coverage can inherit across adjacent Whisper segment boundaries.
+// Across a segment boundary the inherited word stays doubtful.
 @Test func uncoveredWordBridgesAcrossTranscriptSegments() {
     let segments = [
         TranscriptSegment(
@@ -241,6 +243,105 @@ import Testing
     #expect(aligned[0].text == "Before uh After")
     #expect(aligned[0].speakerAssignment?.speakerID == "remote-1")
     #expect(aligned[0].speakerAssignment?.confidence == .low)
+}
+
+/// Words spoken one every `step` seconds, starting at `start`, with Whisper's leading spaces.
+private func spokenWords(_ text: String, from start: TimeInterval, step: TimeInterval = 0.4) -> [TranscriptWord] {
+    text.split(separator: " ").enumerated().map { index, word in
+        TranscriptWord(
+            text: (index == 0 ? "" : " ") + word,
+            startOffset: start + Double(index) * step,
+            endOffset: start + Double(index) * step + step * 0.8,
+            probability: 0.9
+        )
+    }
+}
+
+private func spoken(_ source: AudioSource, _ text: String, at start: TimeInterval) -> TranscriptSegment {
+    let words = spokenWords(text, from: start)
+    return TranscriptSegment(
+        source: source,
+        startOffset: words.first!.startOffset,
+        endOffset: words.last!.endOffset,
+        text: text,
+        isFinal: true,
+        words: words
+    )
+}
+
+// Whisper's word edges spill into the silence the diarizer leaves uncovered. A
+// long line from one speaker whose first and last words, and a word at a breath
+// between two of that speaker's ranges, are only partly covered is not doubtful.
+@Test(arguments: [AudioSource.others, .me])
+func partlyCoveredWordsOfOneSpeakerAreNotDoubtful(source: AudioSource) {
+    // Words at 10.0, 10.4, ... 15.2 s, each 0.32 s long.
+    let line = spoken(source, "so the plan for next week is to finish the draft and send it", at: 10)
+    let ranges = [
+        // Covers 31% of the first word and 31% of the seventh.
+        DiarizationRange(speakerID: "remote-1", startOffset: 10.22, endOffset: 12.5, qualityScore: 0.9),
+        // Covers the seventh word's other 31%, and 41% of the last word.
+        DiarizationRange(speakerID: "remote-1", startOffset: 12.62, endOffset: 15.33, qualityScore: 0.9),
+    ]
+
+    let aligned = SpeakerAttributor.align([line], tracks: [source: ranges])
+
+    #expect(aligned.count == 1)
+    #expect(aligned[0].words.count == 14)
+    #expect(aligned[0].speakerAssignment?.speakerID == "remote-1")
+    #expect(aligned[0].speakerAssignment?.confidence == .high)
+    #expect(TranscriptFormatter.displayName(for: aligned[0], diarizationEnabled: true, diarizedSources: [source])
+        == "Speaker 1")
+}
+
+// Doubt is another speaker competing for a word. A rival range that claims
+// nearly as much of the last word as the line's own speaker flags the line; one
+// that only grazes the word does not.
+@Test func wordClaimedByTwoSpeakersIsDoubtfulButAGrazingRivalIsNot() {
+    // Words at 20.0, 20.4, ... 21.6 s; the last runs 21.6-21.92 s.
+    let line = spoken(.others, "we can start on monday", at: 20)
+    let reply = spoken(.others, "sounds fine", at: 22.2)
+    let own = DiarizationRange(speakerID: "remote-1", startOffset: 19.9, endOffset: 21.78, qualityScore: 0.9)
+
+    func aligned(replyStartingAt start: TimeInterval) -> [TranscriptSegment] {
+        let rival = DiarizationRange(speakerID: "remote-2", startOffset: start, endOffset: 23, qualityScore: 0.9)
+        return SpeakerAttributor.align([line, reply], to: [own, rival], tentative: false)
+    }
+
+    // Speaker 1 covers 0.18 s of the last word and Speaker 2 0.17 s.
+    let contested = aligned(replyStartingAt: 21.75)
+    #expect(contested.map(\.speakerAssignment?.speakerID) == ["remote-1", "remote-2"])
+    #expect(contested[0].speakerAssignment?.confidence == .low)
+    #expect(contested[0].speakerAssignment?.isOverlapping == true)
+    #expect(contested[1].speakerAssignment?.confidence == .high)
+    #expect(TranscriptFormatter.format(contested)
+        == "[00:20] Speaker 1?: we can start on monday\n[00:22] Speaker 2: sounds fine")
+
+    // Speaker 2 covers only 0.04 s of it.
+    let grazing = aligned(replyStartingAt: 21.88)
+    #expect(grazing.map(\.speakerAssignment?.speakerID) == ["remote-1", "remote-2"])
+    #expect(grazing[0].speakerAssignment?.confidence == .high)
+    #expect(TranscriptFormatter.format(grazing)
+        == "[00:20] Speaker 1: we can start on monday\n[00:22] Speaker 2: sounds fine")
+}
+
+// A room microphone's coverage gap can be real diarizer doubt, so a microphone
+// word its speaker barely touches stays doubtful. The same timing on system
+// audio, where uncovered time is silence, is not.
+@Test func barelyCoveredMicrophoneWordStaysDoubtful() {
+    // "okay" runs 30.0-30.32 s; the range covers its last 0.02 s (6%).
+    let ranges = [DiarizationRange(speakerID: "remote-1", startOffset: 30.3, endOffset: 31.5, qualityScore: 0.9)]
+
+    let aligned = SpeakerAttributor.align(
+        [spoken(.me, "okay", at: 30), spoken(.others, "okay", at: 30)],
+        tracks: [.me: ranges, .others: ranges]
+    )
+
+    let microphone = aligned.first { $0.source == .me }
+    let system = aligned.first { $0.source == .others }
+    #expect(microphone?.speakerAssignment?.speakerID == "remote-1")
+    #expect(microphone?.speakerAssignment?.confidence == .low)
+    #expect(system?.speakerAssignment?.speakerID == "remote-1")
+    #expect(system?.speakerAssignment?.confidence == .high)
 }
 
 // TS-55-25: Uncovered audio amid valid ranges is explicitly unknown, not generic Others.
