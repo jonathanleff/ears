@@ -1157,8 +1157,8 @@ func preservingFindPasteboard(_ body: () throws -> Void) rethrows {
 }
 
 @MainActor
-@Test func aRelabelUnderTheOpenFindBarKeepsTheFirstLinesBelowIt() throws {
-    try preservingFindPasteboard {
+@Test func aRelabelUnderTheOpenFindBarKeepsTheFirstLinesBelowIt() {
+    preservingFindPasteboard {
         // Longer than the view, so the clip view does not pull the top back
         // on its own.
         let names = ["Robin", "Casey", "Samantha", "Sam"]
