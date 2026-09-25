@@ -637,6 +637,139 @@ func longUntouchedSegmentStaysUnknown(source: AudioSource) {
     #expect(legacy.map(\.speakerAssignment?.isUnknown) == [false, true])
 }
 
+/// A Whisper segment of words with the given start and end times.
+private func timed(_ source: AudioSource, _ words: [(text: String, start: TimeInterval, end: TimeInterval)]) -> TranscriptSegment {
+    let timedWords = words.enumerated().map { index, word in
+        TranscriptWord(
+            text: (index == 0 ? "" : " ") + word.text,
+            startOffset: word.start,
+            endOffset: word.end,
+            probability: 0.9
+        )
+    }
+    return TranscriptSegment(
+        source: source,
+        startOffset: timedWords.first!.startOffset,
+        endOffset: timedWords.last!.endOffset,
+        text: words.map { $0.text }.joined(separator: " "),
+        isFinal: true,
+        words: timedWords
+    )
+}
+
+// The limits of the rules for uncovered words hold on both sides: a case just
+// under each one takes the speaker and a case just over it stays unknown.
+
+// `edgeRunSpan`: an uncovered edge run of 0.9 s joins its segment; one of 1.1 s does not.
+@Test(arguments: [AudioSource.others, .me])
+func uncoveredEdgeRunJoinsItsSegmentUpToEdgeRunSpan(source: AudioSource) {
+    // The run ends 0.2 s before "we", 0.15 s before the range.
+    func aligned(runStart: TimeInterval) -> [TranscriptSegment] {
+        let line = timed(source, [
+            ("um", runStart, 10.5), ("well", 10.6, 11), ("we", 11.2, 11.6), ("go", 11.7, 12.4),
+        ])
+        let ranges = [DiarizationRange(speakerID: "remote-1", startOffset: 11.15, endOffset: 12.5, qualityScore: 0.9)]
+        return SpeakerAttributor.align([line], tracks: [source: ranges])
+    }
+
+    let short = aligned(runStart: 10.1)
+    #expect(short.map(\.text) == ["um well we go"])
+    #expect(short.map(\.speakerAssignment?.speakerID) == ["remote-1"])
+    #expect(short.map(\.speakerAssignment?.confidence) == [.low])
+
+    let long = aligned(runStart: 9.9)
+    #expect(long.map(\.text) == ["um well", "we go"])
+    #expect(long.map(\.speakerAssignment?.speakerID) == [nil, "remote-1"])
+    #expect(long.map(\.speakerAssignment?.isUnknown) == [true, false])
+}
+
+// `edgeRunGap`: an uncovered edge word 0.9 s before the rest of its segment
+// joins it; one 1.1 s before does not.
+@Test(arguments: [AudioSource.others, .me])
+func uncoveredEdgeWordJoinsItsSegmentUpToEdgeRunGap(source: AudioSource) {
+    func aligned(wordStart: TimeInterval) -> [TranscriptSegment] {
+        let line = timed(source, [("well", wordStart, wordStart + 0.3), ("we", 11.2, 11.5), ("start", 11.6, 12.2)])
+        let ranges = [DiarizationRange(speakerID: "remote-1", startOffset: 11.15, endOffset: 12.3, qualityScore: 0.9)]
+        return SpeakerAttributor.align([line], tracks: [source: ranges])
+    }
+
+    let near = aligned(wordStart: 10)
+    #expect(near.map(\.text) == ["well we start"])
+    #expect(near.map(\.speakerAssignment?.speakerID) == ["remote-1"])
+    #expect(near.map(\.speakerAssignment?.confidence) == [.low])
+
+    let far = aligned(wordStart: 9.8)
+    #expect(far.map(\.text) == ["well", "we start"])
+    #expect(far.map(\.speakerAssignment?.speakerID) == [nil, "remote-1"])
+    #expect(far.map(\.speakerAssignment?.isUnknown) == [true, false])
+}
+
+// `nearestRangeReach`: a segment no range touches takes the speaker of a range
+// 0.9 s away, not of one 1.1 s away.
+@Test(arguments: [AudioSource.others, .me])
+func untouchedSegmentTakesTheNearestSpeakerUpToNearestRangeReach(source: AudioSource) {
+    // Runs 20.0-20.32 s.
+    let aside = spoken(source, "mhm", at: 20)
+    func assignment(rangeEnd: TimeInterval) -> SpeakerAssignment? {
+        let ranges = [DiarizationRange(speakerID: "remote-1", startOffset: 17, endOffset: rangeEnd, qualityScore: 0.9)]
+        return SpeakerAttributor.align([aside], tracks: [source: ranges]).first?.speakerAssignment
+    }
+
+    let near = assignment(rangeEnd: 19.1)
+    #expect(near?.speakerID == "remote-1")
+    #expect(near?.confidence == .low)
+
+    let far = assignment(rangeEnd: 18.9)
+    #expect(far?.speakerID == nil)
+    #expect(far?.isUnknown == true)
+}
+
+// `nearestRangeSpan`: a segment of 0.9 s that no range touches takes the
+// nearest speaker; one of 1.1 s does not.
+@Test(arguments: [AudioSource.others, .me])
+func untouchedSegmentTakesTheNearestSpeakerUpToNearestRangeSpan(source: AudioSource) {
+    // The range ends 0.2 s before the segment.
+    let ranges = [DiarizationRange(speakerID: "remote-1", startOffset: 16, endOffset: 19.8, qualityScore: 0.9)]
+    func assignment(secondWordEnd: TimeInterval) -> SpeakerAssignment? {
+        let line = timed(source, [("not", 20, 20.4), ("yet", 20.5, secondWordEnd)])
+        return SpeakerAttributor.align([line], tracks: [source: ranges]).first?.speakerAssignment
+    }
+
+    let short = assignment(secondWordEnd: 20.9)
+    #expect(short?.speakerID == "remote-1")
+    #expect(short?.confidence == .low)
+
+    let long = assignment(secondWordEnd: 21.1)
+    #expect(long?.speakerID == nil)
+    #expect(long?.isUnknown == true)
+}
+
+// `nearestRangeMargin`: with another speaker's range 0.35 s farther the
+// nearest speaker takes the segment; 0.25 s farther, it stays unknown.
+@Test(arguments: [AudioSource.others, .me])
+func untouchedSegmentNeedsTheNearestRangeCloserByNearestRangeMargin(source: AudioSource) {
+    // Runs 20.0-20.32 s.
+    let aside = spoken(source, "mhm", at: 20)
+    func assignment(rivalStart: TimeInterval) -> SpeakerAssignment? {
+        let ranges = [
+            // Ends 0.1 s before the segment.
+            DiarizationRange(speakerID: "remote-1", startOffset: 18, endOffset: 19.9, qualityScore: 0.9),
+            DiarizationRange(speakerID: "remote-2", startOffset: rivalStart, endOffset: 22, qualityScore: 0.9),
+        ]
+        return SpeakerAttributor.align([aside], tracks: [source: ranges]).first?.speakerAssignment
+    }
+
+    // 0.45 s after the segment.
+    let clear = assignment(rivalStart: 20.77)
+    #expect(clear?.speakerID == "remote-1")
+    #expect(clear?.confidence == .low)
+
+    // 0.35 s after it.
+    let close = assignment(rivalStart: 20.67)
+    #expect(close?.speakerID == nil)
+    #expect(close?.isUnknown == true)
+}
+
 /// A microphone line whose last word, "okay" (21.2-21.52 s), no range covers,
 /// and a one-word segment, "mhm" (23.0-23.32 s), that no range touches. The
 /// local voice's ranges end 0.15 s before "okay" and 0.2 s before "mhm".
