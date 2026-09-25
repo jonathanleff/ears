@@ -57,10 +57,14 @@ import Testing
 //   * maps each new remote/room speaker to the name the user gave the old cluster, by
 //     word-time overlap on the same track (share >= 0.9, names unique; "me" keeps its name);
 //     if any speaker cannot be mapped, nothing is staged;
-//   * builds the replacement TranscriptSession (original id, title, startedAt, endedAt;
-//     mapped speakerNames; userEdits = TranscriptFormatter.format) and saves it with a
-//     SessionStore rooted at <out>/stage/library, plus the diagnostics the recovery wrote,
-//     re-saved under the original id;
+//   * builds the replacement TranscriptSession: the recovery's segments, speaker analysis
+//     and echo record under the original's id, title, startedAt and endedAt; mapped
+//     speakerNames; userEdits = TranscriptFormatter.format; and the original's post-call
+//     coaching, applied call context, speaker count and microphone start delay, which
+//     transcription does not produce. It is automatic, as every recording by this build
+//     is, so a legacy Call or In person session changes topology (reported in run.json).
+//     It is saved with a SessionStore rooted at <out>/stage/library, plus the diagnostics
+//     the recovery wrote, re-saved under the original id;
 //   * writes the synced Markdown copy with TranscriptFolderSync into <out>/stage/drive,
 //     passing the app's remembered filenames exactly as AppModel.syncTranscriptCopy does;
 //   * re-opens the staged library with a fresh SessionStore and verifies it.
@@ -280,6 +284,10 @@ private struct StageVerification: Codable {
     var topologyIsRecovery: Bool
     var diarizationFlagsAreRecovery: Bool
     var speakerEchoIsRecovery: Bool
+    /// Carried over from the original: transcription produces none of them.
+    var coachingIsOriginal: Bool
+    var appliedCallContextIsOriginal: Bool
+    var expectedSpeakerCountIsOriginal: Bool
     /// The recovery ran with the original's microphone start delay, and the
     /// replacement keeps it for later re-analysis.
     var microphoneStartDelayIsOriginal: Bool
@@ -300,7 +308,8 @@ private struct StageVerification: Codable {
             && startedAtIsOriginal && endedAtIsOriginal && speakerNamesAreMapping
             && userEditsMatchFormatter && textFileMatchesUserEdits && segmentsAreRecovery
             && engineIsRecovery && topologyIsRecovery && diarizationFlagsAreRecovery
-            && speakerEchoIsRecovery && microphoneStartDelayIsOriginal
+            && speakerEchoIsRecovery && coachingIsOriginal && appliedCallContextIsOriginal
+            && expectedSpeakerCountIsOriginal && microphoneStartDelayIsOriginal
             && everySegmentSpeakerIsNamed && libraryHoldsOnlyOriginalFiles
             && driveFileMatchesExporter && driveFilenameIsSyncStem && driveFolderHoldsOnlyTheCopy
             && driveDocumentIsOriginalHeaderAndUserEdits
@@ -314,10 +323,16 @@ private struct StageReport: Codable {
     var originalSessionID: String
     var recoveredSessionID: String
     var originalTopology: String
+    /// Set when the saved session was recorded in a legacy mode: the replacement is
+    /// automatic, which builds from before that topology cannot decode.
+    var topologyChange: String?
     var originalSpeakerNames: [String: String]
     var originalHadCoaching: Bool
     var originalHadAppliedCallContext: Bool
     var originalHadMicrophoneStartDelay: Bool
+    /// Fields of the original the replacement keeps because transcription does not
+    /// produce them (only those the original had).
+    var carriedOver: [String] = []
     /// False means the saved transcript had hand edits beyond speaker names, which the
     /// replacement (formatter output) does not carry over.
     var originalUserEditsMatchedFormatter: Bool
@@ -444,6 +459,39 @@ private func appTranscriptSyncFilenames() -> [UUID: String] {
     }
 }
 
+/// The saved session with the recovery's transcript: the recovery's segments, speaker
+/// analysis, engine, topology and echo record under the original's id, title and dates,
+/// with `speakerNames` and text regenerated from them. What the user or the original
+/// capture gave the session and transcription does not produce is carried over from
+/// the original: post-call coaching (live suggestions included), the applied call
+/// context, the in-person speaker count, and the microphone start delay, which the
+/// recovery also ran with.
+private func replacementSession(
+    recovered: TranscriptSession,
+    original: TranscriptSession,
+    speakerNames: [String: String]
+) -> TranscriptSession {
+    var replacement = TranscriptSession(
+        id: original.id,
+        title: original.title,
+        startedAt: original.startedAt,
+        endedAt: original.endedAt,
+        status: recovered.status,
+        segments: recovered.segments,
+        speakerNames: speakerNames,
+        diarizationEnabled: recovered.diarizationEnabled,
+        diarizationEngine: recovered.diarizationEngine,
+        captureTopology: recovered.captureTopology,
+        expectedSpeakerCount: original.expectedSpeakerCount,
+        appliedCallContext: original.appliedCallContext,
+        coaching: original.coaching,
+        microphoneStartDelay: recovered.microphoneStartDelay,
+        speakerEcho: recovered.speakerEcho
+    )
+    replacement.userEdits = TranscriptFormatter.format(replacement)
+    return replacement
+}
+
 /// Maps names, builds the replacement, saves it into a staging SessionStore, writes the
 /// Drive copy with the app's folder-sync writer, and verifies what landed. Never throws:
 /// every problem is recorded in the report, and nothing is written once mapping fails.
@@ -463,6 +511,9 @@ private func stageReplacement(
         originalSessionID: original.id.uuidString,
         recoveredSessionID: recovered.id.uuidString,
         originalTopology: original.captureTopology.rawValue,
+        topologyChange: original.captureTopology == recovered.captureTopology
+            ? nil
+            : "the saved session is \(original.captureTopology.rawValue); the replacement is \(recovered.captureTopology.rawValue), as every recording by this build is, and builds from before the automatic topology skip it in History",
         originalSpeakerNames: original.speakerNames,
         originalHadCoaching: original.coaching != nil,
         originalHadAppliedCallContext: original.appliedCallContext != nil,
@@ -542,13 +593,13 @@ private func stageReplacement(
     do {
         // MARK: 2. Replacement session, saved by the app's SessionStore
 
-        var replacement = recovered
-        replacement.id = original.id
-        replacement.title = original.title
-        replacement.startedAt = original.startedAt
-        replacement.endedAt = original.endedAt
-        replacement.speakerNames = mapping
-        replacement.userEdits = TranscriptFormatter.format(replacement)
+        let replacement = replacementSession(recovered: recovered, original: original, speakerNames: mapping)
+        report.carriedOver = [
+            original.coaching.map { _ in "coaching" },
+            original.appliedCallContext.map { _ in "appliedCallContext" },
+            original.expectedSpeakerCount.map { _ in "expectedSpeakerCount" },
+            original.microphoneStartDelay.map { _ in "microphoneStartDelay" },
+        ].compactMap { $0 }
         let editedText = replacement.userEdits ?? TranscriptFormatter.format(replacement)
 
         let stageStore = SessionStore(baseURL: libraryRoot)
@@ -649,6 +700,9 @@ private func stageReplacement(
             diarizationFlagsAreRecovery: decoded?.diarizationEnabled == recovered.diarizationEnabled
                 && decoded?.status == recovered.status,
             speakerEchoIsRecovery: decoded?.speakerEcho == recovered.speakerEcho,
+            coachingIsOriginal: decoded?.coaching == original.coaching,
+            appliedCallContextIsOriginal: decoded?.appliedCallContext == original.appliedCallContext,
+            expectedSpeakerCountIsOriginal: decoded?.expectedSpeakerCount == original.expectedSpeakerCount,
             microphoneStartDelayIsOriginal: recovered.microphoneStartDelay == original.microphoneStartDelay
                 && decoded?.microphoneStartDelay == original.microphoneStartDelay,
             everySegmentSpeakerIsNamed: decoded.map { segmentSpeakerIDs.isSubset(of: $0.speakerNames.keys) } ?? false,
@@ -1139,7 +1193,8 @@ struct SessionRetranscriptionTests {
             let shares = stage.votes
                 .map { "\($0.newSpeakerID)=\($0.method == "overlap" ? String(format: "%.3f", $0.share ?? 0) : $0.method)" }
                 .joined(separator: ",")
-            print("RETRANSCRIBE_STAGE result=\(stage.result) shares=\(shares) drive=\(stage.driveFilename ?? "none") files=\(stage.libraryFiles.map(\.path)) out=\(stageDirectory.path)")
+            print("RETRANSCRIBE_STAGE result=\(stage.result) shares=\(shares) carriedOver=\(stage.carriedOver) drive=\(stage.driveFilename ?? "none") files=\(stage.libraryFiles.map(\.path)) out=\(stageDirectory.path)")
+            if let change = stage.topologyChange { print("RETRANSCRIBE_STAGE_NOTE \(change)") }
             guard stage.result == "staged" else {
                 throw RetranscriptionError.stagingFailed(stage.failures.joined(separator: "; "))
             }
@@ -1178,7 +1233,9 @@ private enum Synthetic {
     /// and one remote voice, named by the user.
     static func original(
         speakerNames: [String: String] = ["me": "Me", "remote-1": "Sam"],
-        microphoneStartDelay: TimeInterval? = 0.35
+        microphoneStartDelay: TimeInterval? = 0.35,
+        appliedCallContext: AppliedCallContext? = nil,
+        coaching: CoachingRecord? = nil
     ) -> TranscriptSession {
         var session = TranscriptSession(
             title: "Launch checklist review",
@@ -1192,11 +1249,30 @@ private enum Synthetic {
             speakerNames: speakerNames,
             diarizationEngine: .sortformerHybrid,
             captureTopology: .automatic,
+            appliedCallContext: appliedCallContext,
+            coaching: coaching,
             microphoneStartDelay: microphoneStartDelay
         )
         session.userEdits = TranscriptFormatter.format(session)
         return session
     }
+
+    static let appliedCallContext = AppliedCallContext(
+        context: CallContext(participantNames: ["Sam"], vocabulary: ["tracker"], meetingPurpose: "Review the launch checklist"),
+        appliedAt: startedAt.addingTimeInterval(-60),
+        source: .savedTemplate(id: UUID(), name: "Weekly launch review")
+    )
+
+    static let coaching = CoachingRecord(
+        consentedAt: startedAt,
+        provider: CoachingProviderIdentity(name: "Test provider", configuredModel: nil, actualModel: "test-model"),
+        liveSuggestions: [
+            LiveCoachingSuggestion(category: .unclearCommitment, message: "Confirm who owns the tracker.", evidence: [], createdAt: startedAt),
+        ],
+        postCallAnalysis: PostCallAnalysis(actionItems: [
+            CoachingFinding(kind: .recommendation, text: "Share the tracker after the call.", evidence: []),
+        ])
+    )
 
     /// What AppModel.recover saves for the same tracks: a new id, slightly different
     /// words at the same times, and the pipeline's default speaker names.
@@ -1326,6 +1402,82 @@ struct RetranscriptionToolTests {
         #expect(report.verification?.microphoneStartDelayIsOriginal == true)
         #expect(report.verification?.allPassed == true)
         #expect(try await Synthetic.staged(original.id, in: root)?.microphoneStartDelay == 0.35)
+    }
+
+    // Coaching, the applied call context and the speaker count come from the user or
+    // the original capture, not from transcription; applying the replacement must not
+    // remove them from the library.
+    @Test func stagedReplacementKeepsCoachingAndAppliedCallContext() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = Synthetic.original(appliedCallContext: Synthetic.appliedCallContext, coaching: Synthetic.coaching)
+        let recovered = Synthetic.recovered(from: original, microphoneStartDelay: original.microphoneStartDelay)
+        #expect(recovered.coaching == nil && recovered.appliedCallContext == nil)
+
+        let report = await Synthetic.stage(recovered: recovered, original: original, in: root)
+
+        #expect(report.result == "staged", "\(report.failures)")
+        #expect(report.carriedOver == ["coaching", "appliedCallContext", "microphoneStartDelay"])
+        #expect(report.topologyChange == nil)
+        let verification = try #require(report.verification)
+        #expect(verification.coachingIsOriginal && verification.appliedCallContextIsOriginal)
+        #expect(verification.allPassed)
+        let staged = try #require(try await Synthetic.staged(original.id, in: root))
+        #expect(staged.coaching == Synthetic.coaching)
+        #expect(staged.appliedCallContext == Synthetic.appliedCallContext)
+        #expect(staged.segments == recovered.segments)
+        // The exported copies stay free of coaching, as every export is.
+        let drive = try #require(report.driveFilename)
+        let markdown = try String(contentsOf: root.appendingPathComponent("stage/drive/\(drive)"), encoding: .utf8)
+        #expect(!markdown.contains("tracker after the call"))
+    }
+
+    // A session recorded in a legacy mode is replaced by an automatic one, as
+    // DiarizeBackfill --automatic does; the report says so, and the in-person speaker
+    // count is kept with the session.
+    @Test func stagingALegacyInPersonSessionReportsTheTopologyChange() async throws {
+        let root = try Synthetic.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var original = TranscriptSession(
+            title: "Room planning",
+            startedAt: Synthetic.startedAt,
+            endedAt: Synthetic.startedAt.addingTimeInterval(300),
+            status: .ready,
+            segments: [
+                Synthetic.segment(.me, "can everyone see the whiteboard from the back row", at: 1, speaker: "remote-1"),
+                Synthetic.segment(.me, "yes but the lower half is hard to read", at: 6, speaker: "remote-2"),
+            ],
+            speakerNames: ["remote-1": "Dana", "remote-2": "Lee"],
+            diarizationEngine: .fluidAudioVBx,
+            captureTopology: .inPerson,
+            expectedSpeakerCount: 2
+        )
+        original.userEdits = TranscriptFormatter.format(original)
+        var recovered = TranscriptSession(
+            startedAt: original.startedAt,
+            endedAt: original.startedAt.addingTimeInterval(300),
+            status: .ready,
+            segments: [
+                Synthetic.segment(.me, "can everyone see the whiteboard from the back row", at: 1, speaker: "room-1"),
+                Synthetic.segment(.me, "yes but the lower half is hard to see", at: 6, speaker: "room-2"),
+            ],
+            speakerNames: ["room-1": "Speaker 1", "room-2": "Speaker 2"],
+            diarizationEngine: .sortformerHybrid,
+            captureTopology: .automatic
+        )
+        recovered.userEdits = TranscriptFormatter.format(recovered)
+
+        let report = await Synthetic.stage(recovered: recovered, original: original, in: root)
+
+        #expect(report.result == "staged", "\(report.failures)")
+        #expect(report.originalTopology == "inPerson")
+        #expect(report.topologyChange?.contains("automatic") == true)
+        #expect(report.carriedOver == ["expectedSpeakerCount"])
+        #expect(report.verification?.expectedSpeakerCountIsOriginal == true)
+        let staged = try #require(try await Synthetic.staged(original.id, in: root))
+        #expect(staged.captureTopology == .automatic)
+        #expect(staged.expectedSpeakerCount == 2)
+        #expect(staged.speakerNames == ["room-1": "Dana", "room-2": "Lee"])
     }
 
     // A recovery that ran without the delay searched the wrong window, and its
