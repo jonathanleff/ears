@@ -296,7 +296,8 @@ private func viewedPlace(in editor: TranscriptEditorCoordinator) throws -> (topL
     let topIndex = layoutManager.characterIndexForGlyph(at: topGlyph)
     let topLine = text.substring(to: topIndex).reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
     let selection = textView.selectedRange()
-    let selectionGlyph = layoutManager.glyphIndexForCharacter(at: selection.location)
+    // A caret at the very end sits on the last character's line.
+    let selectionGlyph = layoutManager.glyphIndexForCharacter(at: min(selection.location, max(text.length - 1, 0)))
     let fragment = layoutManager.lineFragmentRect(forGlyphAt: selectionGlyph, effectiveRange: nil)
     return (topLine, fragment.minY + origin.y - visible.minY, text.substring(with: selection))
 }
@@ -365,6 +366,61 @@ private func viewedPlace(in editor: TranscriptEditorCoordinator) throws -> (topL
     let relabelled = renamingLabel("Others", to: longName, in: unlabelled)
     after = try replace(with: relabelled, speakerNames: [longName], "showing speaker labels")
     #expect(after.topLine == before.topLine, "\(before) \(after)")
+    #expect(harness.log.texts.isEmpty)
+}
+
+@MainActor
+@Test func relabelsThatShortenTheTextKeepAnAnchorNearTheEnd() throws {
+    // The anchor is placed after the text view's text has changed, so these
+    // read the old text's last lines only if the placement kept a copy of it
+    // rather than the view's live storage, which by then is shorter.
+    func transcript(_ count: Int, _ name: (Int) -> String) -> String {
+        (0..<count).map { index in
+            "[\(TranscriptFormatter.timestamp(TimeInterval(index * 3)))] \(name(index)): synthetic line \(index) about the garden"
+        }.joined(separator: "\n")
+    }
+
+    // The caret at the very end, in view, where a note gets typed, and one
+    // of two speakers renamed to something shorter.
+    let twoSpeakers = transcript(30) { "Speaker \($0 % 2 + 1)" }
+    var harness = EditorHarness(text: twoSpeakers)
+    defer { harness.window.close() }
+    var textView = harness.editor.textView
+    harness.window.makeFirstResponder(textView)
+    let end = (twoSpeakers as NSString).length
+    textView.setSelectedRange(NSRange(location: end, length: 0))
+    textView.scrollRangeToVisible(NSRange(location: end, length: 0))
+    harness.endEvent()
+    var before = try viewedPlace(in: harness.editor)
+    #expect(before.topLine > 15)
+    let renamed = renamingLabel("Speaker 1", to: "Jo", in: twoSpeakers)
+    harness.update(text: renamed, speakerNames: ["Jo", "Speaker 2"])
+    #expect(harness.text == renamed)
+    #expect(textView.selectedRange() == NSRange(location: (renamed as NSString).length, length: 0))
+    var after = try viewedPlace(in: harness.editor)
+    #expect(after.topLine == before.topLine, "renaming: \(before) \(after)")
+    #expect(harness.log.texts.isEmpty)
+
+    // The caret at the top, out of view with the view scrolled to the end,
+    // and the Speaker labels switch turning a long name into the source's
+    // label on every line.
+    let longName = "Alexandra Richardson"
+    let oneSpeaker = transcript(200) { _ in longName }
+    harness.window.close()
+    harness = EditorHarness(text: oneSpeaker)
+    textView = harness.editor.textView
+    harness.window.makeFirstResponder(textView)
+    textView.setSelectedRange(NSRange(location: 0, length: 0))
+    textView.scrollToEndOfDocument(nil)
+    harness.endEvent()
+    before = try viewedPlace(in: harness.editor)
+    #expect(before.topLine > 150)
+    let unlabelled = renamingLabel(longName, to: "Others", in: oneSpeaker)
+    harness.update(text: unlabelled, speakerNames: [])
+    #expect(harness.text == unlabelled)
+    #expect(textView.selectedRange() == NSRange(location: 0, length: 0))
+    after = try viewedPlace(in: harness.editor)
+    #expect(after.topLine == before.topLine, "hiding labels: \(before) \(after)")
     #expect(harness.log.texts.isEmpty)
 }
 

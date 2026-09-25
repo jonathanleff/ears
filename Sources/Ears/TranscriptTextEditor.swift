@@ -246,7 +246,11 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     /// speaker names that undo cannot reach (see the type's documentation).
     /// Earlier steps go too, since they record ranges of the text before it.
     private func applyExternalText(_ newText: String) {
-        let current = textStorage.string as NSString
+        // A copy: `textStorage.string as NSString` is the storage's own
+        // mutable string, which the replacement below changes, and the
+        // placement still reads the old text when it places the scroll
+        // anchor afterwards.
+        let current = NSString(string: textStorage.string)
         let change = Self.changedRanges(from: current, to: newText as NSString)
         let replacement = (newText as NSString).substring(with: change.new)
         let placement = TextPlacement(from: current, to: newText as NSString)
