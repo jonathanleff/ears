@@ -31,15 +31,26 @@ extension TranscriptSession {
     /// This session with `speakerID` folded into `targetID`: their segments
     /// become the target's, and their lines in `transcript` take the target's
     /// name, keeping body edits.
+    ///
+    /// Every line whose label the merge changes is relabeled, which includes
+    /// unassigned microphone lines when the merge changes whether the
+    /// microphone carried more than one voice. A line of the speaker's whose
+    /// timestamp the user edited is found by name, as a rename finds it.
     public func mergingSpeaker(_ speakerID: String, into targetID: String, in transcript: String) -> TranscriptSession {
+        let speakerName = speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
         let targetName = speakerNames[targetID] ?? TranscriptFormatter.defaultSpeakerName(for: targetID)
         var merged = self
-        merged.userEdits = SessionStore.relabelingSpeaker(speakerID, to: targetName, in: transcript, for: self)
         for index in merged.segments.indices where merged.segments[index].speakerAssignment?.speakerID == speakerID {
             merged.segments[index].speakerAssignment?.speakerID = targetID
         }
         merged.speakerNames[speakerID] = nil
         merged.speakerNames[targetID] = targetName
+        var relabeled = TranscriptFormatter.relabelingLines(transcript, from: self, to: merged)
+        if diarizationEnabled, !SessionStore.sharesFallbackLabel(speakerName) {
+            // No one keeps the name, so a line still showing it is theirs.
+            relabeled = TranscriptFormatter.replacingSpeakerName(in: relabeled, oldName: speakerName, newName: targetName)
+        }
+        merged.userEdits = relabeled
         return merged
     }
 
@@ -54,12 +65,7 @@ extension TranscriptSession {
             restored.segments[index].speakerAssignment?.speakerID = merge.speakerID
         }
         restored.speakerNames[merge.speakerID] = merge.speakerName
-        restored.userEdits = TranscriptFormatter.relabeling(
-            transcript,
-            from: self,
-            to: restored,
-            segmentIDs: merge.segmentIDs
-        )
+        restored.userEdits = TranscriptFormatter.relabelingLines(transcript, from: self, to: restored)
         return restored
     }
 }

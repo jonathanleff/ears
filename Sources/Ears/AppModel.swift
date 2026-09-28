@@ -1763,7 +1763,12 @@ final class AppModel: ObservableObject {
                 }
             },
             onSuccess: { self.recordSpeakerChange(change, step: step, in: session.id) },
-            onFailure: { if step != .make { self.dropSpeakerChangeHistory(for: session.id) } }
+            onFailure: { error in
+                // The store refuses a step once the speakers have changed
+                // under it; anything else, such as edits that could not be
+                // saved first, leaves the history good to try again.
+                if step != .make, error is SessionStoreError { self.dropSpeakerChangeHistory(for: session.id) }
+            }
         )
     }
 
@@ -1785,6 +1790,7 @@ final class AppModel: ObservableObject {
             speakerChangeHistory.redo.removeLast()
             speakerChangeHistory.undo.append(change)
         }
+        speakerChangeHistory.lastApplied = (change: change, undone: step == .undo)
         speakerChangeHistory.revision &+= 1
     }
 
@@ -1806,7 +1812,7 @@ final class AppModel: ObservableObject {
         change: @escaping (UUID, String) async throws -> TranscriptSession,
         relabelLatest: @escaping (String, TranscriptSession) -> String,
         onSuccess: @escaping () -> Void = {},
-        onFailure: @escaping () -> Void = {}
+        onFailure: @escaping (Error) -> Void = { _ in }
     ) {
         guard let session = currentSession, canRenameSpeakers else { return }
         let sessionID = session.id
@@ -1836,11 +1842,18 @@ final class AppModel: ObservableObject {
                     session: updated,
                     editedText: updated.userEdits ?? TranscriptFormatter.format(updated)
                 )
-                try await refreshLibrary()
                 statusMessage = successMessage
             } catch {
-                onFailure()
+                onFailure(error)
                 statusMessage = "\(failurePrefix): \(error.localizedDescription)"
+                return
+            }
+            // The change is saved and shown; a library that fails to reload
+            // does not undo that.
+            do {
+                try await refreshLibrary()
+            } catch {
+                libraryError = "The library could not be refreshed: \(error.localizedDescription)"
             }
         }
     }
@@ -2781,5 +2794,14 @@ struct SpeakerChangeHistory: Equatable {
     var sessionID: UUID?
     var undo: [SpeakerChange] = []
     var redo: [SpeakerChange] = []
+    /// The change the latest revision applied, and whether it was undone.
+    var lastApplied: (change: SpeakerChange, undone: Bool)?
     var revision = 0
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessionID == rhs.sessionID && lhs.undo == rhs.undo && lhs.redo == rhs.redo
+            && lhs.lastApplied?.change == rhs.lastApplied?.change
+            && lhs.lastApplied?.undone == rhs.lastApplied?.undone
+            && lhs.revision == rhs.revision
+    }
 }

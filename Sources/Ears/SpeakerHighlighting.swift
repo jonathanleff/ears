@@ -112,6 +112,13 @@ struct SpeakerHighlightSelection: Equatable {
         speakerIDs.insert(targetID)
     }
 
+    /// A speaker taken back out of a merge keeps the highlight their lines
+    /// had under the speaker they were merged into.
+    mutating func unmerge(_ speakerID: String, from targetID: String, sessionID currentID: UUID) {
+        guard sessionID == currentID, speakerIDs.contains(targetID) else { return }
+        speakerIDs.insert(speakerID)
+    }
+
     mutating func clear() {
         sessionID = nil
         speakerIDs = []

@@ -376,6 +376,9 @@ private struct MainWindow: View {
         .onChange(of: model.currentSession?.diarizationEnabled) { _, isEnabled in
             if isEnabled != true { speakerHighlights.clear() }
         }
+        .onChange(of: model.speakerChangeHistory.revision) { _, _ in
+            followSpeakerChange()
+        }
     }
 
     /// Edit ▸ Find reaches the transcript editor only while it is on screen and
@@ -720,10 +723,20 @@ private struct MainWindow: View {
     }
 
     private func mergeSpeaker(_ speakerID: String, into targetID: String) {
-        if let sessionID = model.currentSession?.id {
-            speakerHighlights.merge(speakerID, into: targetID, sessionID: sessionID)
-        }
         model.mergeSpeaker(speakerID, into: targetID)
+    }
+
+    /// Highlights follow speakers through merges and their undo and redo,
+    /// once the model has made them.
+    private func followSpeakerChange() {
+        guard let sessionID = model.speakerChangeHistory.sessionID,
+              let (change, undone) = model.speakerChangeHistory.lastApplied,
+              case let .merge(merge) = change else { return }
+        if undone {
+            speakerHighlights.unmerge(merge.speakerID, from: merge.targetID, sessionID: sessionID)
+        } else {
+            speakerHighlights.merge(merge.speakerID, into: merge.targetID, sessionID: sessionID)
+        }
     }
 
     private var highlightedSpeakerIDs: Set<String> {

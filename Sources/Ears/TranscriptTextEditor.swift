@@ -121,7 +121,8 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     private var highlights: [SpeakerHighlight] = []
     private var highlightTask: Task<Void, Never>?
     private var compositionTask: Task<Void, Never>?
-    /// The newest model change seen that Undo or Redo can reach.
+    /// The newest model change seen that Undo or Redo can reach, for the
+    /// session shown.
     private var latestModelRevision: Int?
 
     override init() {
@@ -205,16 +206,22 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         if textView.isEditable != isEditable { textView.isEditable = isEditable }
         undoManager.modelUndo = modelUndo
         undoManager.modelRedo = modelRedo
-        if let revision = [modelUndo?.revision, modelRedo?.revision].compactMap({ $0 }).max(),
-           revision > latestModelRevision ?? .min {
+        let modelRevision = [modelUndo?.revision, modelRedo?.revision].compactMap({ $0 }).max()
+        if !hasDocument || documentID != self.documentID {
+            // A change made before this session was shown here is not new:
+            // loading the session starts the undo history afresh anyway.
+            latestModelRevision = modelRevision ?? latestModelRevision
+        } else if let modelRevision, modelRevision > latestModelRevision ?? .min {
             // The model changed the transcript in a way Undo or Redo can
             // reach. Edits from before it go, as for any change the model
             // makes, even one that left the text as it was, as with labels
             // hidden. The change came from the speaker chips, so the
-            // transcript takes focus for Command-Z to reach it.
-            latestModelRevision = revision
+            // transcript takes focus for Command-Z to reach it, unless the
+            // user has since gone on to type somewhere else.
+            latestModelRevision = modelRevision
             undoManager.removeAllActions()
-            if let window = textView.window, window.firstResponder !== textView {
+            if let window = textView.window, window.firstResponder !== textView,
+               !(window.firstResponder is NSText) {
                 window.makeFirstResponder(textView)
             }
         }

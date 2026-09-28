@@ -1186,3 +1186,69 @@ private func writeAudio(samples: [Float], to url: URL) throws {
         try await store.unmergeSpeaker(sessionID: session.id, merge)
     }
 }
+
+// Two speakers' lines that start in the same second each keep their own label through a merge and its undo.
+@Test func speakerUnmergeKeepsLinesThatShareASecondApart() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .others, startOffset: 12.2, endOffset: 12.6, text: "target says hi", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 12.8, endOffset: 13, text: "source says yo", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+            ),
+        ],
+        speakerNames: ["remote-1": "Alice", "remote-2": "Bob"]
+    )
+    try await store.save(session)
+    let merge = SpeakerMerge(merging: "remote-2", into: "remote-1", in: session)
+    try await store.mergeSpeaker(sessionID: session.id, speakerID: "remote-2", into: "remote-1")
+
+    let restored = try await store.unmergeSpeaker(sessionID: session.id, merge)
+    #expect(restored.userEdits == "[00:12] Alice: target says hi\n[00:12] Bob: source says yo")
+}
+
+// Merging the microphone's own speaker into another tells unassigned microphone lines apart from "Me".
+@Test func speakerMergeRelabelsUnassignedMicrophoneLinesWhoseLabelChanges() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .me, startOffset: 1, endOffset: 2, text: "mine", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "me", confidence: .high)
+            ),
+            TranscriptSegment(source: .me, startOffset: 3, endOffset: 4, text: "unassigned", isFinal: true),
+            TranscriptSegment(
+                source: .others, startOffset: 5, endOffset: 6, text: "theirs", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+        ],
+        speakerNames: ["me": "Me", "remote-1": "Speaker 1"],
+        captureTopology: .automatic
+    )
+    try await store.save(session)
+    #expect(TranscriptFormatter.format(session) == "[00:01] Me: mine\n[00:03] Me: unassigned\n[00:05] Speaker 1: theirs")
+    let merge = SpeakerMerge(merging: "me", into: "remote-1", in: session)
+
+    let merged = try await store.mergeSpeaker(sessionID: session.id, speakerID: "me", into: "remote-1")
+    #expect(merged.userEdits == TranscriptFormatter.format(merged))
+    #expect(merged.userEdits == "[00:01] Speaker 1: mine\n[00:03] Speaker: unassigned\n[00:05] Speaker 1: theirs")
+
+    let restored = try await store.unmergeSpeaker(sessionID: session.id, merge)
+    #expect(restored.userEdits == TranscriptFormatter.format(session))
+
+    // With labels hidden too, so showing them later finds every line.
+    try await store.setDiarizationEnabled(false, for: session.id)
+    try await store.mergeSpeaker(sessionID: session.id, speakerID: "me", into: "remote-1")
+    let shown = try await store.setDiarizationEnabled(true, for: session.id)
+    #expect(shown.userEdits == TranscriptFormatter.format(shown))
+}

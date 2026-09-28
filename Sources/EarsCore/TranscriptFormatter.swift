@@ -246,21 +246,25 @@ public enum TranscriptFormatter {
         }
     }
 
-    /// Relabels the lines of the given segments from how `current` renders
-    /// them to how `replacement` does, as when a merge is taken back and those
-    /// segments return to their speaker.
-    public static func relabeling(
+    /// Relabels every line from how `current` renders it to how `replacement`
+    /// does, as when a speaker merge moves segments between speakers and may
+    /// change the label of unassigned microphone lines with them.
+    public static func relabelingLines(
         _ transcript: String,
         from current: TranscriptSession,
-        to replacement: TranscriptSession,
-        segmentIDs: Set<UUID>
+        to replacement: TranscriptSession
     ) -> String {
-        relabeling(transcript, from: current, to: replacement) { segmentIDs.contains($0.id) }
+        relabeling(transcript, from: current, to: replacement) { _ in true }
     }
 
     /// Rewrites the label prefix of each selected segment's line from how
     /// `current` renders it to how `replacement` does, leaving body edits alone.
     /// Each segment is rendered as `replacement` has it, found by ID.
+    ///
+    /// Lines are found in segment order, each after the one before, and every
+    /// segment's line is found whether selected or not. Two segments that start
+    /// in the same second under the same label, as a merge leaves them, then
+    /// each keep their own line.
     private static func relabeling(
         _ transcript: String,
         from current: TranscriptSession,
@@ -277,7 +281,7 @@ public enum TranscriptFormatter {
         let replacementSegments = Dictionary(replacement.segments.map { ($0.id, $0) }, uniquingKeysWith: { lhs, _ in lhs })
         var lines = transcript.components(separatedBy: "\n")
         var searchIndex = 0
-        for segment in segments where isSelected(segment) {
+        for segment in segments where !TranscriptSanitizer.clean(segment.text).isEmpty {
             let timestampPrefix = "[\(timestamp(segment.startOffset))] "
             let currentName = displayName(
                 for: segment,
@@ -298,10 +302,12 @@ public enum TranscriptFormatter {
                   let index = lines[searchIndex...].firstIndex(where: { $0.hasPrefix(currentPrefix) }) else {
                 continue
             }
-            lines[index].replaceSubrange(lines[index].startIndex..<lines[index].index(
-                lines[index].startIndex,
-                offsetBy: currentPrefix.count
-            ), with: "\(timestampPrefix)\(replacementName):")
+            if isSelected(segment), replacementName != currentName {
+                lines[index].replaceSubrange(lines[index].startIndex..<lines[index].index(
+                    lines[index].startIndex,
+                    offsetBy: currentPrefix.count
+                ), with: "\(timestampPrefix)\(replacementName):")
+            }
             searchIndex = index + 1
         }
         return lines.joined(separator: "\n")
