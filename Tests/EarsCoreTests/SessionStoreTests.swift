@@ -1252,3 +1252,49 @@ private func writeAudio(samples: [Float], to url: URL) throws {
     let shown = try await store.setDiarizationEnabled(true, for: session.id)
     #expect(shown.userEdits == TranscriptFormatter.format(shown))
 }
+
+// A deleted line cannot hand its neighbour's line, in the same second under the same label, to the wrong speaker.
+@Test func speakerRelabelsSkipADeletedLineRatherThanTakeItsNeighbours() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .others, startOffset: 5.1, endOffset: 5.3, text: "bob", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 5.5, endOffset: 5.9, text: "alice", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+        ],
+        speakerNames: ["remote-1": "Alice", "remote-2": "Bob"]
+    )
+    try await store.save(session)
+    let merge = SpeakerMerge(merging: "remote-2", into: "remote-1", in: session)
+    try await store.mergeSpeaker(sessionID: session.id, speakerID: "remote-2", into: "remote-1")
+
+    let restored = try await store.unmergeSpeaker(sessionID: session.id, merge, currentUserEdits: "[00:05] Alice: alice")
+    #expect(restored.userEdits == "[00:05] Alice: alice")
+
+    // The same holds for a rename of a speaker who shares the microphone's label.
+    let automatic = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(source: .me, startOffset: 5.1, endOffset: 5.3, text: "unassigned", isFinal: true),
+            TranscriptSegment(
+                source: .me, startOffset: 5.5, endOffset: 5.9, text: "mine", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "me", confidence: .high)
+            ),
+        ],
+        speakerNames: ["me": "Me"],
+        captureTopology: .automatic
+    )
+    try await store.save(automatic)
+    let renamed = try await store.renameSpeaker(
+        sessionID: automatic.id, speakerID: "me", to: "Jon", currentUserEdits: "[00:05] Me: mine"
+    )
+    #expect(renamed.userEdits == "[00:05] Jon: mine")
+}

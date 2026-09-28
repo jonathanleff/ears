@@ -84,6 +84,10 @@ enum SpeakerHighlightPalette {
 /// to the session they were made in and only show while its speaker labels
 /// do, since without labels no line names a speaker.
 struct SpeakerHighlightSelection: Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessionID == rhs.sessionID && lhs.speakerIDs == rhs.speakerIDs
+    }
+
     private(set) var sessionID: UUID?
     private(set) var speakerIDs: Set<String> = []
 
@@ -100,28 +104,42 @@ struct SpeakerHighlightSelection: Equatable {
         if sessionID != currentID {
             sessionID = currentID
             speakerIDs = []
+            beforeMerges = [:]
         }
         if speakerIDs.remove(speakerID) == nil {
             speakerIDs.insert(speakerID)
         }
     }
 
+    /// Which of a merged pair was highlighted before the merge, by merged
+    /// speaker, so taking the merge back can restore it.
+    private var beforeMerges: [String: (speaker: Bool, target: Bool)] = [:]
+
     /// A merged speaker's highlight passes to the speaker they became.
     mutating func merge(_ speakerID: String, into targetID: String, sessionID currentID: UUID) {
-        guard sessionID == currentID, speakerIDs.remove(speakerID) != nil else { return }
-        speakerIDs.insert(targetID)
+        guard sessionID == currentID else { return }
+        beforeMerges[speakerID] = (speakerIDs.contains(speakerID), speakerIDs.contains(targetID))
+        if speakerIDs.remove(speakerID) != nil { speakerIDs.insert(targetID) }
     }
 
-    /// A speaker taken back out of a merge keeps the highlight their lines
-    /// had under the speaker they were merged into.
+    /// A speaker taken back out of a merge gets back the highlights the pair
+    /// had before it. When the user has changed the merged speaker's highlight
+    /// since, the separated lines keep the highlight they had under it.
     mutating func unmerge(_ speakerID: String, from targetID: String, sessionID currentID: UUID) {
-        guard sessionID == currentID, speakerIDs.contains(targetID) else { return }
-        speakerIDs.insert(speakerID)
+        guard sessionID == currentID else { return }
+        let targetHighlighted = speakerIDs.contains(targetID)
+        if let before = beforeMerges.removeValue(forKey: speakerID), targetHighlighted == (before.speaker || before.target) {
+            if before.speaker { speakerIDs.insert(speakerID) }
+            if !before.target { speakerIDs.remove(targetID) }
+        } else if targetHighlighted {
+            speakerIDs.insert(speakerID)
+        }
     }
 
     mutating func clear() {
         sessionID = nil
         speakerIDs = []
+        beforeMerges = [:]
     }
 }
 

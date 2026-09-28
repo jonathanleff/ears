@@ -471,6 +471,23 @@ private final class FocusableView: NSView {
     harness.modelUndo = TranscriptModelAction(name: "Merge Speakers", revision: 7) {}
     harness.update(text: harness.text)
     #expect(harness.window.firstResponder === fieldEditor)
+
+    // The transcript's own find bar is part of the transcript: Command-Z must reach the change.
+    preservingFindPasteboard {
+        #expect(harness.editor.performFindAction(.showFindInterface))
+        func searchField(in view: NSView?) -> NSSearchField? {
+            guard let view else { return nil }
+            if let field = view as? NSSearchField { return field }
+            return view.subviews.lazy.compactMap { searchField(in: $0) }.first
+        }
+        let findField = searchField(in: harness.editor.scrollView.findBarView)
+        #expect(findField != nil)
+        harness.window.makeFirstResponder(findField)
+        #expect(harness.window.firstResponder is NSText)
+        harness.modelUndo = TranscriptModelAction(name: "Merge Speakers", revision: 8) {}
+        harness.update(text: harness.text)
+        #expect(harness.window.firstResponder === harness.editor.textView)
+    }
 }
 
 @MainActor
@@ -1329,19 +1346,29 @@ private func contrastRatio(_ lhs: NSColor, _ rhs: NSColor) -> Double {
 
 @Test func speakerHighlightsFollowAMergeAndItsUndo() {
     let session = UUID()
+    // Whichever of the pair was highlighted, undo gives back just that.
+    for before: Set<String> in [[], ["remote-1"], ["remote-2"], ["remote-1", "remote-2"]] {
+        var selection = SpeakerHighlightSelection()
+        for id in before { selection.toggle(id, sessionID: session) }
+        selection.toggle("remote-3", sessionID: session)
+        selection.merge("remote-2", into: "remote-1", sessionID: session)
+        #expect(selection.speakerIDs.contains("remote-1") == !before.isEmpty)
+        #expect(!selection.speakerIDs.contains("remote-2"))
+        selection.unmerge("remote-2", from: "remote-1", sessionID: session)
+        #expect(selection.speakerIDs == before.union(["remote-3"]))
+    }
+
+    // Once the merged speaker's highlight is changed, the separated lines keep it.
     var selection = SpeakerHighlightSelection()
-    selection.toggle("remote-2", sessionID: session)
-
+    selection.toggle("remote-3", sessionID: session)
     selection.merge("remote-2", into: "remote-1", sessionID: session)
-    #expect(selection.speakerIDs == ["remote-1"])
+    selection.toggle("remote-1", sessionID: session)
     selection.unmerge("remote-2", from: "remote-1", sessionID: session)
-    #expect(selection.speakerIDs == ["remote-1", "remote-2"])
+    #expect(selection.speakerIDs == ["remote-1", "remote-2", "remote-3"])
 
-    // An unhighlighted speaker's merge highlights nothing new, nor does another session's.
+    // Another session's merge changes nothing.
     var other = SpeakerHighlightSelection()
     other.toggle("remote-3", sessionID: session)
-    other.merge("remote-2", into: "remote-1", sessionID: session)
-    other.unmerge("remote-2", from: "remote-1", sessionID: session)
     other.merge("remote-3", into: "remote-1", sessionID: UUID())
     #expect(other.speakerIDs == ["remote-3"])
 }

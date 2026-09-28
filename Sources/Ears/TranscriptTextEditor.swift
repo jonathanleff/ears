@@ -221,7 +221,7 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
             latestModelRevision = modelRevision
             undoManager.removeAllActions()
             if let window = textView.window, window.firstResponder !== textView,
-               !(window.firstResponder is NSText) {
+               !(window.firstResponder is NSText) || isInEditor(window.firstResponder) {
                 window.makeFirstResponder(textView)
             }
         }
@@ -246,6 +246,14 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
             needsHighlightRefresh = true
         }
         if needsHighlightRefresh { refreshHighlights() }
+    }
+
+    /// Whether a responder is part of this editor, as its find bar's field is.
+    private func isInEditor(_ responder: NSResponder?) -> Bool {
+        // A field being edited reports the window's shared field editor;
+        // the field it edits is the editor's delegate.
+        let view = ((responder as? NSText)?.delegate as? NSView) ?? responder as? NSView
+        return view?.isDescendant(of: scrollView) == true
     }
 
     func tearDown() {

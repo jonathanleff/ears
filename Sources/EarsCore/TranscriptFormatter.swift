@@ -264,7 +264,7 @@ public enum TranscriptFormatter {
     /// Lines are found in segment order, each after the one before, and every
     /// segment's line is found whether selected or not. Two segments that start
     /// in the same second under the same label, as a merge leaves them, then
-    /// each keep their own line.
+    /// each keep their own line, told apart by their words when one was deleted.
     private static func relabeling(
         _ transcript: String,
         from current: TranscriptSession,
@@ -279,36 +279,65 @@ public enum TranscriptFormatter {
         let microphoneLabel = microphoneFallbackLabel(for: current)
         let replacementMicrophoneLabel = microphoneFallbackLabel(for: replacement)
         let replacementSegments = Dictionary(replacement.segments.map { ($0.id, $0) }, uniquingKeysWith: { lhs, _ in lhs })
+        // Each segment's line as `current` renders it: its label prefix and words.
+        let rendered: [(segment: TranscriptSegment, timestampPrefix: String, prefix: String, name: String, text: String)] =
+            segments.compactMap { segment in
+                let text = TranscriptSanitizer.clean(segment.text)
+                guard !text.isEmpty else { return nil }
+                let timestampPrefix = "[\(timestamp(segment.startOffset))] "
+                let name = displayName(
+                    for: segment,
+                    speakerNames: current.speakerNames,
+                    diarizationEnabled: current.diarizationEnabled,
+                    diarizedSources: diarizedSources,
+                    microphoneLabel: microphoneLabel
+                )
+                return (segment, timestampPrefix, "\(timestampPrefix)\(name):", name, text)
+            }
         var lines = transcript.components(separatedBy: "\n")
+        func words(of line: String, after prefix: String) -> String {
+            String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
         var searchIndex = 0
-        for segment in segments where !TranscriptSanitizer.clean(segment.text).isEmpty {
-            let timestampPrefix = "[\(timestamp(segment.startOffset))] "
-            let currentName = displayName(
-                for: segment,
-                speakerNames: current.speakerNames,
-                diarizationEnabled: current.diarizationEnabled,
-                diarizedSources: diarizedSources,
-                microphoneLabel: microphoneLabel
-            )
-            let replacementName = displayName(
-                for: replacementSegments[segment.id] ?? segment,
-                speakerNames: replacement.speakerNames,
-                diarizationEnabled: replacement.diarizationEnabled,
-                diarizedSources: diarizedSources,
-                microphoneLabel: replacementMicrophoneLabel
-            )
-            let currentPrefix = "\(timestampPrefix)\(currentName):"
+        for (position, line) in rendered.enumerated() {
             guard searchIndex < lines.count,
-                  let index = lines[searchIndex...].firstIndex(where: { $0.hasPrefix(currentPrefix) }) else {
+                  let first = lines[searchIndex...].firstIndex(where: { $0.hasPrefix(line.prefix) }) else {
                 continue
             }
-            if isSelected(segment), replacementName != currentName {
-                lines[index].replaceSubrange(lines[index].startIndex..<lines[index].index(
-                    lines[index].startIndex,
-                    offsetBy: currentPrefix.count
-                ), with: "\(timestampPrefix)\(replacementName):")
+            // The lines from here that start in the same second under the same
+            // label could be this segment's or a neighbour's. Take the one with
+            // this segment's words, or else the first whose words are not a
+            // later segment's, so a line the user deleted cannot take its
+            // neighbour's line.
+            var candidates: [Int] = []
+            var index = first
+            while index < lines.count, lines[index].hasPrefix(line.timestampPrefix) {
+                if lines[index].hasPrefix(line.prefix) { candidates.append(index) }
+                index += 1
             }
-            searchIndex = index + 1
+            let laterWords = Set(rendered[(position + 1)...].prefix { $0.timestampPrefix == line.timestampPrefix }
+                .filter { $0.prefix == line.prefix }
+                .map(\.text))
+            guard let match = candidates.first(where: { words(of: lines[$0], after: line.prefix) == line.text })
+                ?? candidates.first(where: { !laterWords.contains(words(of: lines[$0], after: line.prefix)) }) else {
+                continue
+            }
+            if isSelected(line.segment) {
+                let replacementName = displayName(
+                    for: replacementSegments[line.segment.id] ?? line.segment,
+                    speakerNames: replacement.speakerNames,
+                    diarizationEnabled: replacement.diarizationEnabled,
+                    diarizedSources: diarizedSources,
+                    microphoneLabel: replacementMicrophoneLabel
+                )
+                if replacementName != line.name {
+                    lines[match].replaceSubrange(lines[match].startIndex..<lines[match].index(
+                        lines[match].startIndex,
+                        offsetBy: line.prefix.count
+                    ), with: "\(line.timestampPrefix)\(replacementName):")
+                }
+            }
+            searchIndex = match + 1
         }
         return lines.joined(separator: "\n")
     }
