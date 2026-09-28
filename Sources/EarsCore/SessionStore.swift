@@ -7,6 +7,9 @@ public enum SessionStoreError: LocalizedError, Equatable {
     case emptySpeakerName
     case duplicateSpeakerName
     case reservedSpeakerName
+    case cannotMergeSpeakerIntoItself
+    case speakerNotFound(String)
+    case speakerMergeCannotBeUndone
 
     public var errorDescription: String? {
         switch self {
@@ -15,6 +18,9 @@ public enum SessionStoreError: LocalizedError, Equatable {
         case .emptySpeakerName: "A speaker name cannot be empty."
         case .duplicateSpeakerName: "Speaker names must be unique within a session."
         case .reservedSpeakerName: "Me is reserved for the microphone speaker."
+        case .cannotMergeSpeakerIntoItself: "A speaker cannot be merged into itself."
+        case let .speakerNotFound(id): "Speaker \(id) is not in this session."
+        case .speakerMergeCannotBeUndone: "The speakers have changed since they were merged."
         }
     }
 }
@@ -249,25 +255,79 @@ public actor SessionStore {
         }
         guard !collides else { throw SessionStoreError.duplicateSpeakerName }
 
-        let oldName = existing.speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
         let currentTranscript = currentUserEdits ?? existing.userEdits ?? TranscriptFormatter.format(existing)
-        if !existing.diarizationEnabled || Self.sharesFallbackLabel(oldName) {
-            existing.userEdits = TranscriptFormatter.renamingSpeaker(
-                speakerID,
-                to: cleanedName,
-                in: currentTranscript,
-                for: existing
-            )
-        } else {
-            existing.userEdits = TranscriptFormatter.replacingSpeakerName(
-                in: currentTranscript,
-                oldName: oldName,
-                newName: cleanedName
-            )
-        }
+        existing.userEdits = Self.relabelingSpeaker(speakerID, to: cleanedName, in: currentTranscript, for: existing)
         existing.speakerNames[speakerID] = cleanedName
         try save(existing)
         return existing
+    }
+
+    /// Folds one speaker into another: the source speaker's segments are
+    /// reassigned to the target and their lines take the target's name, so
+    /// the source speaker leaves the session. Body edits are kept.
+    @discardableResult
+    public func mergeSpeaker(
+        sessionID: UUID,
+        speakerID: String,
+        into targetID: String,
+        currentUserEdits: String? = nil
+    ) throws -> TranscriptSession {
+        guard speakerID != targetID else { throw SessionStoreError.cannotMergeSpeakerIntoItself }
+        guard var existing = try session(id: sessionID) else { throw SessionStoreError.sessionNotFound(sessionID) }
+        let assigned = Set(existing.segments.compactMap { $0.speakerAssignment?.speakerID })
+        for id in [speakerID, targetID] where existing.speakerNames[id] == nil && !assigned.contains(id) {
+            throw SessionStoreError.speakerNotFound(id)
+        }
+
+        let currentTranscript = currentUserEdits ?? existing.userEdits ?? TranscriptFormatter.format(existing)
+        existing = existing.mergingSpeaker(speakerID, into: targetID, in: currentTranscript)
+        try save(existing)
+        return existing
+    }
+
+    /// Takes back a merge, while the session still has the merged speaker's
+    /// segments and nobody has taken their name or ID since.
+    @discardableResult
+    public func unmergeSpeaker(
+        sessionID: UUID,
+        _ merge: SpeakerMerge,
+        currentUserEdits: String? = nil
+    ) throws -> TranscriptSession {
+        guard var existing = try session(id: sessionID) else { throw SessionStoreError.sessionNotFound(sessionID) }
+        let stillMerged = existing.segments.contains {
+            merge.segmentIDs.contains($0.id) && $0.speakerAssignment?.speakerID == merge.targetID
+        }
+        let idTaken = existing.speakerNames[merge.speakerID] != nil
+            || existing.segments.contains { $0.speakerAssignment?.speakerID == merge.speakerID }
+        guard !idTaken, stillMerged || merge.segmentIDs.isEmpty else {
+            throw SessionStoreError.speakerMergeCannotBeUndone
+        }
+        guard !existing.speakerNames.values.contains(where: {
+            $0.caseInsensitiveCompare(merge.speakerName) == .orderedSame
+        }) else {
+            throw SessionStoreError.duplicateSpeakerName
+        }
+        let currentTranscript = currentUserEdits ?? existing.userEdits ?? TranscriptFormatter.format(existing)
+        existing = existing.unmergingSpeaker(merge, in: currentTranscript)
+        try save(existing)
+        return existing
+    }
+
+    /// Rewrites one speaker's line labels to `newName`, as a rename or merge
+    /// does. A speaker whose name unassigned lines also show, or whose labels
+    /// are hidden, is relabeled line by line; otherwise every line showing the
+    /// old name is, so lines whose timestamps the user edited follow too.
+    public nonisolated static func relabelingSpeaker(
+        _ speakerID: String,
+        to newName: String,
+        in transcript: String,
+        for session: TranscriptSession
+    ) -> String {
+        let oldName = session.speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
+        if !session.diarizationEnabled || sharesFallbackLabel(oldName) {
+            return TranscriptFormatter.renamingSpeaker(speakerID, to: newName, in: transcript, for: session)
+        }
+        return TranscriptFormatter.replacingSpeakerName(in: transcript, oldName: oldName, newName: newName)
     }
 
     public func loadSessions() throws -> [TranscriptSession] {

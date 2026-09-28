@@ -16,6 +16,18 @@ struct SpeakerHighlight: Equatable {
     }
 }
 
+/// A change the model made to the transcript that the editor's Undo or Redo
+/// can reach, such as a speaker merge. `revision` tells one from the next.
+struct TranscriptModelAction: Equatable {
+    let name: String
+    let revision: Int
+    let perform: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.name == rhs.name && lhs.revision == rhs.revision
+    }
+}
+
 /// The ready transcript's editor: a plain-text AppKit text view, so it can
 /// highlight speakers' lines and show the find bar, which SwiftUI's
 /// `TextEditor` cannot do on macOS 15.
@@ -30,6 +42,9 @@ struct TranscriptTextEditor: NSViewRepresentable {
     let speakerNames: [String]
     let highlights: [SpeakerHighlight]
     let findController: TranscriptFindController
+    /// What Undo and Redo reach once the user's own edits are used up.
+    var modelUndo: TranscriptModelAction?
+    var modelRedo: TranscriptModelAction?
     let onEdit: (String) -> Void
 
     func makeCoordinator() -> TranscriptEditorCoordinator {
@@ -50,7 +65,9 @@ struct TranscriptTextEditor: NSViewRepresentable {
             documentID: documentID,
             isEditable: isEditable,
             speakerNames: speakerNames,
-            highlights: highlights
+            highlights: highlights,
+            modelUndo: modelUndo,
+            modelRedo: modelRedo
         )
     }
 
@@ -73,6 +90,10 @@ struct TranscriptTextEditor: NSViewRepresentable {
 /// or the Speaker labels switch is used, and it changes the session's speaker
 /// names with it; undoing only the text would bring back labels that no
 /// speaker has any more.
+///
+/// Some of those changes, such as speaker merges, the model can take back
+/// itself. Undo reaches them once the user's edits since are undone, and Redo
+/// once there are none to redo, so they sit under the edits made after them.
 @MainActor
 final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     /// How long typing may pause before highlights are recomputed from the text.
@@ -100,6 +121,9 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     private var highlights: [SpeakerHighlight] = []
     private var highlightTask: Task<Void, Never>?
     private var compositionTask: Task<Void, Never>?
+    /// The newest model change seen that Undo or Redo can reach, for the
+    /// session shown.
+    private var latestModelRevision: Int?
 
     override init() {
         let paragraphStyle = NSMutableParagraphStyle()
@@ -175,9 +199,32 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         documentID: UUID?,
         isEditable: Bool,
         speakerNames: [String],
-        highlights: [SpeakerHighlight]
+        highlights: [SpeakerHighlight],
+        modelUndo: TranscriptModelAction? = nil,
+        modelRedo: TranscriptModelAction? = nil
     ) {
         if textView.isEditable != isEditable { textView.isEditable = isEditable }
+        undoManager.modelUndo = modelUndo
+        undoManager.modelRedo = modelRedo
+        let modelRevision = [modelUndo?.revision, modelRedo?.revision].compactMap({ $0 }).max()
+        if !hasDocument || documentID != self.documentID {
+            // A change made before this session was shown here is not new:
+            // loading the session starts the undo history afresh anyway.
+            latestModelRevision = modelRevision ?? latestModelRevision
+        } else if let modelRevision, modelRevision > latestModelRevision ?? .min {
+            // The model changed the transcript in a way Undo or Redo can
+            // reach. Edits from before it go, as for any change the model
+            // makes, even one that left the text as it was, as with labels
+            // hidden. The change came from the speaker chips, so the
+            // transcript takes focus for Command-Z to reach it, unless the
+            // user has since gone on to type somewhere else.
+            latestModelRevision = modelRevision
+            undoManager.removeAllActions()
+            if let window = textView.window, window.firstResponder !== textView,
+               !(window.firstResponder is NSText) || isInEditor(window.firstResponder) {
+                window.makeFirstResponder(textView)
+            }
+        }
         var needsHighlightRefresh = speakerNames != self.speakerNames || highlights != self.highlights
         self.speakerNames = speakerNames
         self.highlights = highlights
@@ -199,6 +246,14 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
             needsHighlightRefresh = true
         }
         if needsHighlightRefresh { refreshHighlights() }
+    }
+
+    /// Whether a responder is part of this editor, as its find bar's field is.
+    private func isInEditor(_ responder: NSResponder?) -> Bool {
+        // A field being edited reports the window's shared field editor;
+        // the field it edits is the editor's delegate.
+        let view = ((responder as? NSText)?.delegate as? NSView) ?? responder as? NSView
+        return view?.isDescendant(of: scrollView) == true
     }
 
     func tearDown() {
@@ -761,20 +816,51 @@ final class TranscriptLayoutManager: NSLayoutManager {
 
 /// Undo that waits while the transcript is locked, as during a speaker
 /// rename, so it cannot step through text the model is about to replace.
+///
+/// Past the last edit it can undo, it reaches the model's change, and past the
+/// last it can redo, the model's change to redo.
 final class TranscriptUndoManager: UndoManager {
     var allowsUndo: () -> Bool = { true }
+    var modelUndo: TranscriptModelAction?
+    var modelRedo: TranscriptModelAction?
 
-    override var canUndo: Bool { allowsUndo() && super.canUndo }
-    override var canRedo: Bool { allowsUndo() && super.canRedo }
+    override var canUndo: Bool { allowsUndo() && (super.canUndo || modelUndo != nil) }
+    override var canRedo: Bool { allowsUndo() && (super.canRedo || modelRedo != nil) }
+
+    override var undoActionName: String {
+        super.canUndo ? super.undoActionName : modelUndo?.name ?? super.undoActionName
+    }
+
+    override var redoActionName: String {
+        super.canRedo ? super.redoActionName : modelRedo?.name ?? super.redoActionName
+    }
+
+    override var undoMenuItemTitle: String {
+        guard !super.canUndo, let modelUndo else { return super.undoMenuItemTitle }
+        return undoMenuTitle(forUndoActionName: modelUndo.name)
+    }
+
+    override var redoMenuItemTitle: String {
+        guard !super.canRedo, let modelRedo else { return super.redoMenuItemTitle }
+        return redoMenuTitle(forUndoActionName: modelRedo.name)
+    }
 
     override func undo() {
         guard allowsUndo() else { return }
-        super.undo()
+        if super.canUndo {
+            super.undo()
+        } else {
+            modelUndo?.perform()
+        }
     }
 
     override func redo() {
         guard allowsUndo() else { return }
-        super.redo()
+        if super.canRedo {
+            super.redo()
+        } else {
+            modelRedo?.perform()
+        }
     }
 }
 

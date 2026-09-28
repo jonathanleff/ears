@@ -29,6 +29,8 @@ private final class EditorHarness {
     private(set) var isEditable = true
     private(set) var speakerNames = sampleNames
     private(set) var highlights: [SpeakerHighlight] = []
+    var modelUndo: TranscriptModelAction?
+    var modelRedo: TranscriptModelAction?
 
     init(text: String = sampleTranscript, width: CGFloat = 560, height: CGFloat = 220) {
         _ = NSApplication.shared
@@ -69,7 +71,9 @@ private final class EditorHarness {
             documentID: self.documentID,
             isEditable: self.isEditable,
             speakerNames: self.speakerNames,
-            highlights: self.highlights
+            highlights: self.highlights,
+            modelUndo: modelUndo,
+            modelRedo: modelRedo
         )
         endEvent()
     }
@@ -227,6 +231,8 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     // The editor wired to the model as the transcript window wires it.
     let harness = EditorHarness(text: model.editedTranscript)
     func render() {
+        harness.modelUndo = model.speakerChangeUndoAction
+        harness.modelRedo = model.speakerChangeRedoAction
         harness.update(
             text: model.editedTranscript,
             documentID: model.currentSession?.id,
@@ -247,11 +253,27 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     #expect(harness.text == model.editedTranscript)
     #expect(harness.text.contains("Sam: first synthetic remark"))
 
-    // Pressing Undo a few times, as to take back typos, leaves the rename.
-    for _ in 0..<3 { harness.editor.undoManager.undo() }
+    // Undo takes back the rename, name and labels together. Pressing it a
+    // few times, as to take back typos, does not reach the typing from
+    // before the rename, which undo would put back under the old labels.
+    #expect(harness.editor.undoManager.undoMenuItemTitle == "Undo Rename Speaker")
+    harness.editor.undoManager.undo()
+    render()
+    // Further presses wait while the undo is saved, rather than repeat it.
+    #expect(!harness.editor.undoManager.canUndo)
+    harness.editor.undoManager.undo()
+    harness.editor.undoManager.undo()
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text.contains("Alex: first synthetic remark"))
+    #expect(harness.text.hasSuffix("second synthetic remark typed"))
+    #expect(model.currentSession?.speakerNames["remote-1"] == "Alex")
+    #expect(!harness.editor.undoManager.canUndo)
+
+    harness.editor.undoManager.redo()
+    try await eventually { !model.isRenamingSpeaker }
     render()
     #expect(harness.text.contains("Sam: first synthetic remark"))
-    #expect(!model.editedTranscript.contains("Alex"))
     #expect(model.currentSession?.speakerNames["remote-1"] == "Sam")
 
     // So the labels switch and a later rename still find every line.
@@ -266,6 +288,280 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     #expect(!harness.text.contains("Robin"))
     #expect(!harness.text.contains("Alex"))
     #expect(try await store.session(id: session.id)?.userEdits == harness.text)
+}
+
+@MainActor
+@Test func mergingSpeakersKeepsTypingAndRelabelsTheirLines() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    var session = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(
+            source: .others, startOffset: 1, endOffset: 3, text: "first synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        ),
+        TranscriptSegment(
+            source: .others, startOffset: 4, endOffset: 6, text: "second synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+        ),
+    ])
+    session.speakerNames = ["remote-1": "Alex", "remote-2": "Speaker 2"]
+    try await store.save(session)
+    let model = AppModel(sessionStore: store, automaticallyBootstrap: false)
+    model.selectHistory(session)
+
+    model.setTranscriptFromEditor(model.editedTranscript + " typed")
+    model.mergeSpeaker("remote-2", into: "remote-1")
+    try await eventually { !model.isRenamingSpeaker }
+
+    #expect(model.editedTranscript == "[00:01] Alex: first synthetic remark\n[00:04] Alex: second synthetic remark typed")
+    #expect(model.currentSession?.speakerNames == ["remote-1": "Alex"])
+    #expect(model.currentSession?.segments.allSatisfy { $0.speakerAssignment?.speakerID == "remote-1" } == true)
+    #expect(try await store.session(id: session.id)?.userEdits == model.editedTranscript)
+}
+
+@MainActor
+@Test func undoReachesTheModelsChangeUnderTheEditsMadeAfterIt() {
+    let harness = EditorHarness()
+    harness.type("Typed before. ", at: 0)
+    var performed: [String] = []
+    harness.modelUndo = TranscriptModelAction(name: "Merge Speakers", revision: 1) { performed.append("undo") }
+    harness.update(text: harness.text)
+    let merged = harness.text
+
+    // Edits from before the model's change go with it, even when its text did not change.
+    #expect(harness.editor.undoManager.undoMenuItemTitle == "Undo Merge Speakers")
+    #expect(harness.editor.textView.window?.firstResponder === harness.editor.textView)
+
+    harness.type("Typed after. ", at: 0)
+    #expect(harness.editor.undoManager.undoMenuItemTitle != "Undo Merge Speakers")
+    harness.editor.undoManager.undo()
+    #expect(harness.text == merged)
+    #expect(performed.isEmpty)
+
+    harness.editor.undoManager.undo()
+    #expect(performed == ["undo"])
+    #expect(harness.text == merged)
+
+    // The model took the change back: Redo reaches it once the editor's own redo is used up.
+    harness.modelUndo = nil
+    harness.modelRedo = TranscriptModelAction(name: "Merge Speakers", revision: 2) { performed.append("redo") }
+    harness.update(text: harness.text)
+    #expect(!harness.editor.undoManager.canUndo)
+    #expect(harness.editor.undoManager.redoMenuItemTitle == "Redo Merge Speakers")
+    harness.editor.undoManager.redo()
+    #expect(performed == ["undo", "redo"])
+
+    // Nothing reaches the model while the transcript is locked.
+    harness.update(text: harness.text, isEditable: false)
+    #expect(!harness.editor.undoManager.canRedo)
+    harness.editor.undoManager.redo()
+    #expect(performed == ["undo", "redo"])
+}
+
+@MainActor
+@Test func commandZTakesBackASpeakerMergeAndRedoMakesItAgain() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    var session = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(
+            source: .others, startOffset: 1, endOffset: 3, text: "first synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        ),
+        TranscriptSegment(
+            source: .others, startOffset: 4, endOffset: 6, text: "second synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+        ),
+    ])
+    session.speakerNames = ["remote-1": "Alex", "remote-2": "Robin"]
+    try await store.save(session)
+    let model = AppModel(sessionStore: store, automaticallyBootstrap: false)
+    model.selectHistory(session)
+    let original = model.editedTranscript
+
+    // The editor wired to the model as the transcript window wires it.
+    let harness = EditorHarness(text: model.editedTranscript)
+    func render() {
+        harness.modelUndo = model.speakerChangeUndoAction
+        harness.modelRedo = model.speakerChangeRedoAction
+        harness.update(
+            text: model.editedTranscript,
+            documentID: model.currentSession?.id,
+            isEditable: model.canEditTranscript
+        )
+    }
+    harness.editor.onEdit = { model.setTranscriptFromEditor($0) }
+    render()
+
+    model.mergeSpeaker("remote-2", into: "remote-1")
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text == "[00:01] Alex: first synthetic remark\n[00:04] Alex: second synthetic remark")
+
+    // Typing after the merge is undone first, then the merge.
+    harness.type(" typed", at: (harness.text as NSString).length)
+    harness.editor.undoManager.undo()
+    render()
+    #expect(harness.text == "[00:01] Alex: first synthetic remark\n[00:04] Alex: second synthetic remark")
+    harness.editor.undoManager.undo()
+    render()
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text == original)
+    #expect(model.currentSession?.speakerNames == ["remote-1": "Alex", "remote-2": "Robin"])
+    #expect(model.currentSession?.segments.last?.speakerAssignment?.speakerID == "remote-2")
+    #expect(try await store.session(id: session.id)?.userEdits == original)
+
+    harness.editor.undoManager.redo()
+    render()
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text == "[00:01] Alex: first synthetic remark\n[00:04] Alex: second synthetic remark")
+    #expect(model.currentSession?.speakerNames == ["remote-1": "Alex"])
+
+    // And undo again after the redo.
+    harness.editor.undoManager.undo()
+    render()
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text == original)
+    #expect(!model.canUndoSpeakerChange)
+    #expect(model.canRedoSpeakerChange)
+
+    // Typing ends the chance to redo.
+    harness.type(" typed", at: (harness.text as NSString).length)
+    #expect(!model.canRedoSpeakerChange)
+}
+
+/// A view that takes focus without being a text view, as the sidebar list does.
+private final class FocusableView: NSView {
+    override var acceptsFirstResponder: Bool { true }
+}
+
+@MainActor
+@Test func onlyANewModelChangeTakesFocusAndNotFromAnotherTextField() {
+    let harness = EditorHarness()
+    let sidebar = FocusableView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+    let searchField = NSTextField(frame: NSRect(x: 0, y: 20, width: 100, height: 20))
+    harness.window.contentView?.addSubview(sidebar)
+    harness.window.contentView?.addSubview(searchField)
+    harness.window.makeFirstResponder(sidebar)
+
+    // A session shown with a change made before it, as after returning to it.
+    harness.modelUndo = TranscriptModelAction(name: "Merge Speakers", revision: 5) {}
+    harness.update(text: "[00:00] Ada: Other session", documentID: UUID())
+    #expect(harness.window.firstResponder === sidebar)
+    harness.type(" typed")
+    harness.window.makeFirstResponder(sidebar)
+    harness.update(text: harness.text)
+    #expect(harness.window.firstResponder === sidebar)
+    // The edit stays undoable: nothing new came from the model.
+    #expect(harness.editor.undoManager.undoMenuItemTitle != "Undo Merge Speakers")
+
+    // A change made now takes focus from the list.
+    harness.modelUndo = TranscriptModelAction(name: "Merge Speakers", revision: 6) {}
+    harness.update(text: harness.text)
+    #expect(harness.window.firstResponder === harness.editor.textView)
+
+    // But not from a field the user went on to type in.
+    harness.window.makeFirstResponder(searchField)
+    let fieldEditor = harness.window.firstResponder
+    #expect(fieldEditor is NSText)
+    harness.modelUndo = TranscriptModelAction(name: "Merge Speakers", revision: 7) {}
+    harness.update(text: harness.text)
+    #expect(harness.window.firstResponder === fieldEditor)
+
+    // The transcript's own find bar is part of the transcript: Command-Z must reach the change.
+    preservingFindPasteboard {
+        #expect(harness.editor.performFindAction(.showFindInterface))
+        func searchField(in view: NSView?) -> NSSearchField? {
+            guard let view else { return nil }
+            if let field = view as? NSSearchField { return field }
+            return view.subviews.lazy.compactMap { searchField(in: $0) }.first
+        }
+        let findField = searchField(in: harness.editor.scrollView.findBarView)
+        #expect(findField != nil)
+        harness.window.makeFirstResponder(findField)
+        #expect(harness.window.firstResponder is NSText)
+        harness.modelUndo = TranscriptModelAction(name: "Merge Speakers", revision: 8) {}
+        harness.update(text: harness.text)
+        #expect(harness.window.firstResponder === harness.editor.textView)
+    }
+}
+
+@MainActor
+@Test func undoTakesBackARenameThenAMergeInTurn() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    var session = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(
+            source: .others, startOffset: 1, endOffset: 3, text: "first synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        ),
+        TranscriptSegment(
+            source: .others, startOffset: 4, endOffset: 6, text: "second synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+        ),
+    ])
+    session.speakerNames = ["remote-1": "Alex", "remote-2": "Robin"]
+    try await store.save(session)
+    let model = AppModel(sessionStore: store, automaticallyBootstrap: false)
+    model.selectHistory(session)
+    let original = model.editedTranscript
+
+    model.renameSpeaker("remote-1", to: "Sam")
+    try await eventually { !model.isRenamingSpeaker }
+    model.mergeSpeaker("remote-2", into: "remote-1")
+    try await eventually { !model.isRenamingSpeaker }
+    #expect(model.editedTranscript == "[00:01] Sam: first synthetic remark\n[00:04] Sam: second synthetic remark")
+    #expect(model.speakerChangeUndoAction?.name == "Merge Speakers")
+
+    model.undoSpeakerChange()
+    try await eventually { !model.isRenamingSpeaker }
+    #expect(model.editedTranscript == "[00:01] Sam: first synthetic remark\n[00:04] Robin: second synthetic remark")
+    #expect(model.speakerChangeHistory.lastApplied?.undone == true)
+    #expect(model.speakerChangeUndoAction?.name == "Rename Speaker")
+
+    model.undoSpeakerChange()
+    try await eventually { !model.isRenamingSpeaker }
+    #expect(model.editedTranscript == original)
+    #expect(model.currentSession?.speakerNames == ["remote-1": "Alex", "remote-2": "Robin"])
+    #expect(!model.canUndoSpeakerChange)
+    #expect(model.speakerChangeHistory.redo.count == 2)
+}
+
+@MainActor
+@Test func aMergeTheStoreCanNoLongerUndoClearsTheHistory() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    var session = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(
+            source: .others, startOffset: 1, endOffset: 3, text: "first synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        ),
+        TranscriptSegment(
+            source: .others, startOffset: 4, endOffset: 6, text: "second synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+        ),
+    ])
+    session.speakerNames = ["remote-1": "Alex", "remote-2": "Robin"]
+    try await store.save(session)
+    let model = AppModel(sessionStore: store, automaticallyBootstrap: false)
+    model.selectHistory(session)
+    model.mergeSpeaker("remote-2", into: "remote-1")
+    try await eventually { !model.isRenamingSpeaker }
+    #expect(model.canUndoSpeakerChange)
+
+    // Someone took the merged speaker's name since, as another window might have.
+    try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "Robin")
+    model.undoSpeakerChange()
+    try await eventually { !model.isRenamingSpeaker }
+    #expect(model.statusMessage.hasPrefix("Undo failed"))
+    #expect(!model.canUndoSpeakerChange)
+    #expect(!model.canRedoSpeakerChange)
 }
 
 @MainActor
@@ -1046,6 +1342,35 @@ private func relativeLuminance(_ color: NSColor) -> Double {
 private func contrastRatio(_ lhs: NSColor, _ rhs: NSColor) -> Double {
     let (a, b) = (relativeLuminance(lhs), relativeLuminance(rhs))
     return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+}
+
+@Test func speakerHighlightsFollowAMergeAndItsUndo() {
+    let session = UUID()
+    // Whichever of the pair was highlighted, undo gives back just that.
+    for before: Set<String> in [[], ["remote-1"], ["remote-2"], ["remote-1", "remote-2"]] {
+        var selection = SpeakerHighlightSelection()
+        for id in before { selection.toggle(id, sessionID: session) }
+        selection.toggle("remote-3", sessionID: session)
+        selection.merge("remote-2", into: "remote-1", sessionID: session)
+        #expect(selection.speakerIDs.contains("remote-1") == !before.isEmpty)
+        #expect(!selection.speakerIDs.contains("remote-2"))
+        selection.unmerge("remote-2", from: "remote-1", sessionID: session)
+        #expect(selection.speakerIDs == before.union(["remote-3"]))
+    }
+
+    // Once the merged speaker's highlight is changed, the separated lines keep it.
+    var selection = SpeakerHighlightSelection()
+    selection.toggle("remote-3", sessionID: session)
+    selection.merge("remote-2", into: "remote-1", sessionID: session)
+    selection.toggle("remote-1", sessionID: session)
+    selection.unmerge("remote-2", from: "remote-1", sessionID: session)
+    #expect(selection.speakerIDs == ["remote-1", "remote-2", "remote-3"])
+
+    // Another session's merge changes nothing.
+    var other = SpeakerHighlightSelection()
+    other.toggle("remote-3", sessionID: session)
+    other.merge("remote-3", into: "remote-1", sessionID: UUID())
+    #expect(other.speakerIDs == ["remote-3"])
 }
 
 @Test func speakerHighlightSelectionBelongsToOneSessionWithLabelsShown() {

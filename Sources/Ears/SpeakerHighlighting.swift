@@ -84,6 +84,10 @@ enum SpeakerHighlightPalette {
 /// to the session they were made in and only show while its speaker labels
 /// do, since without labels no line names a speaker.
 struct SpeakerHighlightSelection: Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessionID == rhs.sessionID && lhs.speakerIDs == rhs.speakerIDs
+    }
+
     private(set) var sessionID: UUID?
     private(set) var speakerIDs: Set<String> = []
 
@@ -100,8 +104,34 @@ struct SpeakerHighlightSelection: Equatable {
         if sessionID != currentID {
             sessionID = currentID
             speakerIDs = []
+            beforeMerges = [:]
         }
         if speakerIDs.remove(speakerID) == nil {
+            speakerIDs.insert(speakerID)
+        }
+    }
+
+    /// Which of a merged pair was highlighted before the merge, by merged
+    /// speaker, so taking the merge back can restore it.
+    private var beforeMerges: [String: (speaker: Bool, target: Bool)] = [:]
+
+    /// A merged speaker's highlight passes to the speaker they became.
+    mutating func merge(_ speakerID: String, into targetID: String, sessionID currentID: UUID) {
+        guard sessionID == currentID else { return }
+        beforeMerges[speakerID] = (speakerIDs.contains(speakerID), speakerIDs.contains(targetID))
+        if speakerIDs.remove(speakerID) != nil { speakerIDs.insert(targetID) }
+    }
+
+    /// A speaker taken back out of a merge gets back the highlights the pair
+    /// had before it. When the user has changed the merged speaker's highlight
+    /// since, the separated lines keep the highlight they had under it.
+    mutating func unmerge(_ speakerID: String, from targetID: String, sessionID currentID: UUID) {
+        guard sessionID == currentID else { return }
+        let targetHighlighted = speakerIDs.contains(targetID)
+        if let before = beforeMerges.removeValue(forKey: speakerID), targetHighlighted == (before.speaker || before.target) {
+            if before.speaker { speakerIDs.insert(speakerID) }
+            if !before.target { speakerIDs.remove(targetID) }
+        } else if targetHighlighted {
             speakerIDs.insert(speakerID)
         }
     }
@@ -109,11 +139,13 @@ struct SpeakerHighlightSelection: Equatable {
     mutating func clear() {
         sessionID = nil
         speakerIDs = []
+        beforeMerges = [:]
     }
 }
 
 /// A speaker in the transcript's top bar: a click highlights their lines, and
-/// the pencil button beside it or the context menu renames them.
+/// the pencil button beside it or the context menu renames them. The context
+/// menu also merges them into another speaker.
 ///
 /// A highlighted chip is filled with the speaker's colour and shows a
 /// checkmark where the colour dot was, so the state does not rest on colour
@@ -124,8 +156,11 @@ struct SpeakerHighlightChip: View {
     let isHighlighted: Bool
     let canHighlight: Bool
     let canRename: Bool
+    /// The other speakers this one can be merged into, as (ID, name).
+    var mergeTargets: [(id: String, name: String)] = []
     let onToggleHighlight: () -> Void
     let onRename: () -> Void
+    var onMerge: (String) -> Void = { _ in }
 
     var body: some View {
         HStack(spacing: 3) {
@@ -168,6 +203,12 @@ struct SpeakerHighlightChip: View {
         .contextMenu {
             Button("Rename…", action: onRename)
                 .disabled(!canRename)
+            Menu("Merge Into") {
+                ForEach(mergeTargets, id: \.id) { target in
+                    Button(target.name) { onMerge(target.id) }
+                }
+            }
+            .disabled(!canRename || mergeTargets.isEmpty)
         }
     }
 

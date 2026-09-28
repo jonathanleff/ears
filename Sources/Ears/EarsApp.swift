@@ -344,6 +344,8 @@ private struct MainWindow: View {
         .sheet(item: $speakerRenameRequest) { request in
             RenameSpeakerSheet(request: request) { name in
                 model.renameSpeaker(request.speakerID, to: name)
+            } onMerge: { targetID in
+                mergeSpeaker(request.speakerID, into: targetID)
             }
         }
         .sheet(item: $insertionRequest) { request in
@@ -373,6 +375,9 @@ private struct MainWindow: View {
         }
         .onChange(of: model.currentSession?.diarizationEnabled) { _, isEnabled in
             if isEnabled != true { speakerHighlights.clear() }
+        }
+        .onChange(of: model.speakerChangeHistory.revision) { _, _ in
+            followSpeakerChange()
         }
     }
 
@@ -622,8 +627,10 @@ private struct MainWindow: View {
                                         isHighlighted: highlightedSpeakerIDs.contains(speakerID),
                                         canHighlight: model.currentSession?.diarizationEnabled == true,
                                         canRename: model.canRenameSpeakers,
+                                        mergeTargets: speakerIDs.filter { $0 != speakerID }.map { ($0, speakerName($0)) },
                                         onToggleHighlight: { toggleHighlight(speakerID) },
-                                        onRename: { requestSpeakerRename(speakerID) }
+                                        onRename: { requestSpeakerRename(speakerID) },
+                                        onMerge: { mergeSpeaker(speakerID, into: $0) }
                                     )
                                 }
                             }
@@ -650,6 +657,8 @@ private struct MainWindow: View {
                     speakerNames: speakerIDs.map(speakerName),
                     highlights: speakerHighlightsForEditor,
                     findController: findController,
+                    modelUndo: model.speakerChangeUndoAction,
+                    modelRedo: model.speakerChangeRedoAction,
                     onEdit: { model.setTranscriptFromEditor($0) }
                 )
                 .padding(8)
@@ -709,10 +718,25 @@ private struct MainWindow: View {
         speakerRenameRequest = SpeakerRenameRequest(
             speakerID: speakerID,
             currentName: speakerName(speakerID),
-            otherNames: Set(model.currentSession?.speakerNames.compactMap { key, value in
-                key == speakerID ? nil : value
-            } ?? [])
+            otherSpeakers: speakerIDs.filter { $0 != speakerID }.map { (id: $0, name: speakerName($0)) }
         )
+    }
+
+    private func mergeSpeaker(_ speakerID: String, into targetID: String) {
+        model.mergeSpeaker(speakerID, into: targetID)
+    }
+
+    /// Highlights follow speakers through merges and their undo and redo,
+    /// once the model has made them.
+    private func followSpeakerChange() {
+        guard let sessionID = model.speakerChangeHistory.sessionID,
+              let (change, undone) = model.speakerChangeHistory.lastApplied,
+              case let .merge(merge) = change else { return }
+        if undone {
+            speakerHighlights.unmerge(merge.speakerID, from: merge.targetID, sessionID: sessionID)
+        } else {
+            speakerHighlights.merge(merge.speakerID, into: merge.targetID, sessionID: sessionID)
+        }
     }
 
     private var highlightedSpeakerIDs: Set<String> {
@@ -1165,7 +1189,8 @@ private struct RenameRequest: Identifiable {
 private struct SpeakerRenameRequest: Identifiable {
     let speakerID: String
     let currentName: String
-    let otherNames: Set<String>
+    /// The session's other speakers, as (ID, name).
+    let otherSpeakers: [(id: String, name: String)]
     var id: String { speakerID }
 }
 
@@ -1286,12 +1311,14 @@ private struct RenameSessionSheet: View {
 private struct RenameSpeakerSheet: View {
     let request: SpeakerRenameRequest
     let onSave: (String) -> Void
+    let onMerge: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
 
-    init(request: SpeakerRenameRequest, onSave: @escaping (String) -> Void) {
+    init(request: SpeakerRenameRequest, onSave: @escaping (String) -> Void, onMerge: @escaping (String) -> Void) {
         self.request = request
         self.onSave = onSave
+        self.onMerge = onMerge
         _name = State(initialValue: request.currentName)
     }
 
@@ -1301,10 +1328,11 @@ private struct RenameSpeakerSheet: View {
             TextField("Speaker name", text: $name)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(save)
-            if hasCollision {
-                Text("Speaker names must be unique within this session.")
+            if let collidingSpeaker {
+                Text("\(collidingSpeaker.name) is already a speaker in this session. Merge to make these lines theirs.")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else if hasReservedName {
                 Text("Me is reserved for the microphone speaker.")
                     .font(.caption)
@@ -1313,9 +1341,17 @@ private struct RenameSpeakerSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
-                Button("Save", action: save)
+                if let collidingSpeaker {
+                    Button("Merge into \(collidingSpeaker.name)") {
+                        onMerge(collidingSpeaker.id)
+                        dismiss()
+                    }
                     .buttonStyle(.borderedProminent)
-                    .disabled(cleanedName.isEmpty || hasCollision || hasReservedName)
+                } else {
+                    Button("Save", action: save)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(cleanedName.isEmpty || hasReservedName)
+                }
             }
         }
         .padding(20)
@@ -1326,8 +1362,8 @@ private struct RenameSpeakerSheet: View {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var hasCollision: Bool {
-        request.otherNames.contains { $0.caseInsensitiveCompare(cleanedName) == .orderedSame }
+    private var collidingSpeaker: (id: String, name: String)? {
+        request.otherSpeakers.first { $0.name.caseInsensitiveCompare(cleanedName) == .orderedSame }
     }
 
     private var hasReservedName: Bool {
@@ -1335,7 +1371,7 @@ private struct RenameSpeakerSheet: View {
     }
 
     private func save() {
-        guard !cleanedName.isEmpty, !hasCollision, !hasReservedName else { return }
+        guard !cleanedName.isEmpty, collidingSpeaker == nil, !hasReservedName else { return }
         onSave(cleanedName)
         dismiss()
     }
