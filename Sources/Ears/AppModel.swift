@@ -135,6 +135,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var sortformerModelInstalled = false
     @Published private(set) var recoveryOperations = RecoveryOperationRegistry()
     @Published private(set) var isRenamingSpeaker = false
+    /// The speaker renames and merges of one session that undo can take
+    /// back, oldest first, and those it took back that redo can make again.
+    @Published private(set) var speakerChangeHistory = SpeakerChangeHistory()
     @Published private(set) var isUpdatingDiarization = false
     @Published private(set) var actionFeedback: TranscriptActionFeedback?
     @Published private(set) var isTranscriptActionInProgress = false
@@ -1350,6 +1353,9 @@ final class AppModel: ObservableObject {
     func setTranscriptFromEditor(_ text: String) {
         guard canEditTranscript else { return }
         editedTranscript = text
+        // Typing starts a new branch of history, as it does for the editor's
+        // own redo. The revision stays: the editor keeps the typing.
+        if canRedoSpeakerChange { speakerChangeHistory.redo = [] }
         saveEdits()
     }
 
@@ -1659,52 +1665,182 @@ final class AppModel: ObservableObject {
     }
 
     func renameSpeaker(_ speakerID: String, to displayName: String) {
+        guard let session = currentSession else { return }
+        let oldName = session.speakerNames[speakerID] ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
+        let newName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        applySpeakerChange(.rename(speakerID: speakerID, from: oldName, to: newName), step: .make)
+    }
+
+    /// Folds `speakerID` into `targetID`, so every line of the first speaker
+    /// becomes the second's.
+    func mergeSpeaker(_ speakerID: String, into targetID: String) {
+        guard let session = currentSession, speakerID != targetID else { return }
+        applySpeakerChange(.merge(SpeakerMerge(merging: speakerID, into: targetID, in: session)), step: .make)
+    }
+
+    /// Whether the current session has a speaker rename or merge to undo or redo.
+    var canUndoSpeakerChange: Bool {
+        speakerChangeHistory.sessionID == currentSession?.id && !speakerChangeHistory.undo.isEmpty
+    }
+    var canRedoSpeakerChange: Bool {
+        speakerChangeHistory.sessionID == currentSession?.id && !speakerChangeHistory.redo.isEmpty
+    }
+
+    /// What the transcript's Undo and Redo reach once the user's own edits are used up.
+    var speakerChangeUndoAction: TranscriptModelAction? {
+        guard canUndoSpeakerChange, let change = speakerChangeHistory.undo.last else { return nil }
+        return TranscriptModelAction(name: change.actionName, revision: speakerChangeHistory.revision) { [weak self] in
+            self?.undoSpeakerChange()
+        }
+    }
+    var speakerChangeRedoAction: TranscriptModelAction? {
+        guard canRedoSpeakerChange, let change = speakerChangeHistory.redo.last else { return nil }
+        return TranscriptModelAction(name: change.actionName, revision: speakerChangeHistory.revision) { [weak self] in
+            self?.redoSpeakerChange()
+        }
+    }
+
+    /// Takes back the current session's latest speaker rename or merge.
+    func undoSpeakerChange() {
+        guard canUndoSpeakerChange, let change = speakerChangeHistory.undo.last else { return }
+        applySpeakerChange(change, step: .undo)
+    }
+
+    /// Makes again the speaker change the latest undo took back.
+    func redoSpeakerChange() {
+        guard canRedoSpeakerChange, let change = speakerChangeHistory.redo.last else { return }
+        applySpeakerChange(change, step: .redo)
+    }
+
+    private enum SpeakerChangeStep { case make, undo, redo }
+
+    private func applySpeakerChange(_ change: SpeakerChange, step: SpeakerChangeStep) {
+        guard let session = currentSession else { return }
+        let undoing = step == .undo
+        let successMessage: String
+        let failurePrefix: String
+        switch (step, change) {
+        case (.make, .rename):
+            (successMessage, failurePrefix) = ("Speaker renamed", "Speaker rename failed")
+        case (.make, .merge):
+            (successMessage, failurePrefix) = ("Speakers merged", "Speaker merge failed")
+        case (.undo, _):
+            (successMessage, failurePrefix) = ("Undid \(change.actionName.lowercased())", "Undo failed")
+        case (.redo, _):
+            (successMessage, failurePrefix) = ("Redid \(change.actionName.lowercased())", "Redo failed")
+        }
+        relabelSpeakers(
+            successMessage: successMessage,
+            failurePrefix: failurePrefix,
+            change: { sessionID, currentEdits in
+                switch change {
+                case let .rename(speakerID, oldName, newName):
+                    try await self.store.renameSpeaker(
+                        sessionID: sessionID,
+                        speakerID: speakerID,
+                        to: undoing ? oldName : newName,
+                        currentUserEdits: currentEdits
+                    )
+                case let .merge(merge) where undoing:
+                    try await self.store.unmergeSpeaker(sessionID: sessionID, merge, currentUserEdits: currentEdits)
+                case let .merge(merge):
+                    try await self.store.mergeSpeaker(
+                        sessionID: sessionID,
+                        speakerID: merge.speakerID,
+                        into: merge.targetID,
+                        currentUserEdits: currentEdits
+                    )
+                }
+            },
+            relabelLatest: { transcript, before in
+                switch change {
+                case let .rename(speakerID, oldName, newName):
+                    SessionStore.relabelingSpeaker(speakerID, to: undoing ? oldName : newName, in: transcript, for: before)
+                case let .merge(merge) where undoing:
+                    before.unmergingSpeaker(merge, in: transcript).userEdits ?? transcript
+                case let .merge(merge):
+                    before.mergingSpeaker(merge.speakerID, into: merge.targetID, in: transcript).userEdits ?? transcript
+                }
+            },
+            onSuccess: { self.recordSpeakerChange(change, step: step, in: session.id) },
+            onFailure: { if step != .make { self.dropSpeakerChangeHistory(for: session.id) } }
+        )
+    }
+
+    private func recordSpeakerChange(_ change: SpeakerChange, step: SpeakerChangeStep, in sessionID: UUID) {
+        switch step {
+        case .make:
+            if case let .rename(_, oldName, newName) = change, oldName == newName { return }
+            if speakerChangeHistory.sessionID != sessionID {
+                speakerChangeHistory = SpeakerChangeHistory(sessionID: sessionID, revision: speakerChangeHistory.revision)
+            }
+            speakerChangeHistory.undo.append(change)
+            speakerChangeHistory.redo = []
+        case .undo:
+            guard speakerChangeHistory.sessionID == sessionID else { return }
+            speakerChangeHistory.undo.removeLast()
+            speakerChangeHistory.redo.append(change)
+        case .redo:
+            guard speakerChangeHistory.sessionID == sessionID else { return }
+            speakerChangeHistory.redo.removeLast()
+            speakerChangeHistory.undo.append(change)
+        }
+        speakerChangeHistory.revision &+= 1
+    }
+
+    /// Forgets a session's speaker changes once one of them cannot be taken
+    /// back or made again, since those before it rest on it.
+    private func dropSpeakerChangeHistory(for sessionID: UUID) {
+        guard speakerChangeHistory.sessionID == sessionID else { return }
+        speakerChangeHistory = SpeakerChangeHistory(revision: speakerChangeHistory.revision &+ 1)
+    }
+
+    /// Runs a store change that relabels speakers' lines, then carries the
+    /// relabel over to anything typed while the store worked.
+    ///
+    /// - Parameter relabelLatest: the change's relabel of a transcript, given
+    ///   the session as it stood before the change.
+    private func relabelSpeakers(
+        successMessage: String,
+        failurePrefix: String,
+        change: @escaping (UUID, String) async throws -> TranscriptSession,
+        relabelLatest: @escaping (String, TranscriptSession) -> String,
+        onSuccess: @escaping () -> Void = {},
+        onFailure: @escaping () -> Void = {}
+    ) {
         guard let session = currentSession, canRenameSpeakers else { return }
         let sessionID = session.id
-        let oldName = session.speakerNames[speakerID]
-            ?? TranscriptFormatter.defaultSpeakerName(for: speakerID)
-        let cleanedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         isRenamingSpeaker = true
         let currentEdits = editedTranscript
         Task {
             defer { isRenamingSpeaker = false }
             do {
                 try await flushTranscriptEdits(sessionIDs: [sessionID])
-                var renamed = try await store.renameSpeaker(
-                    sessionID: sessionID,
-                    speakerID: speakerID,
-                    to: displayName,
-                    currentUserEdits: currentEdits
-                )
+                var updated = try await change(sessionID, currentEdits)
                 if Self.shouldPresentRenamedSession(sessionID, currentSessionID: currentSession?.id) {
                     let latestEdits = editedTranscript
                     if latestEdits != currentEdits {
-                        let mergedEdits = !session.diarizationEnabled || SessionStore.sharesFallbackLabel(oldName)
-                            ? TranscriptFormatter.renamingSpeaker(speakerID, to: cleanedName, in: latestEdits, for: session)
-                            : Self.mergingSpeakerRename(
-                                into: latestEdits,
-                                oldName: oldName,
-                                newName: cleanedName
-                            )
-                        renamed = try await store.updateTranscript(
+                        updated = try await store.updateTranscript(
                             id: sessionID,
-                            userEdits: mergedEdits
+                            userEdits: relabelLatest(latestEdits, session)
                         )
                     }
-                    renamed = Self.preservingLatestCoaching(in: renamed, latest: currentSession)
-                    currentSession = renamed
-                    visibleSegments = renamed.segments
-                    editedTranscript = renamed.userEdits ?? TranscriptFormatter.format(renamed)
+                    updated = Self.preservingLatestCoaching(in: updated, latest: currentSession)
+                    currentSession = updated
+                    visibleSegments = updated.segments
+                    editedTranscript = updated.userEdits ?? TranscriptFormatter.format(updated)
                 }
-                cacheEdits(renamed.userEdits ?? TranscriptFormatter.format(renamed), for: sessionID)
+                onSuccess()
+                cacheEdits(updated.userEdits ?? TranscriptFormatter.format(updated), for: sessionID)
                 syncTranscriptCopy(
-                    session: renamed,
-                    editedText: renamed.userEdits ?? TranscriptFormatter.format(renamed)
+                    session: updated,
+                    editedText: updated.userEdits ?? TranscriptFormatter.format(updated)
                 )
                 try await refreshLibrary()
-                statusMessage = "Speaker renamed"
+                statusMessage = successMessage
             } catch {
-                statusMessage = "Speaker rename failed: \(error.localizedDescription)"
+                onFailure()
+                statusMessage = "\(failurePrefix): \(error.localizedDescription)"
             }
         }
     }
@@ -2623,4 +2759,27 @@ private enum RecoveryOperationError: LocalizedError {
     var errorDescription: String? {
         "The temporary recovery audio is missing or unreadable."
     }
+}
+
+/// A change to a session's speakers that undo can take back.
+enum SpeakerChange: Equatable {
+    case rename(speakerID: String, from: String, to: String)
+    case merge(SpeakerMerge)
+
+    /// The name Undo and Redo give it in the Edit menu.
+    var actionName: String {
+        switch self {
+        case .rename: "Rename Speaker"
+        case .merge: "Merge Speakers"
+        }
+    }
+}
+
+/// See `AppModel.speakerChangeHistory`. `revision` goes up with every change,
+/// undo and redo, so the editor can tell a new one from those it has seen.
+struct SpeakerChangeHistory: Equatable {
+    var sessionID: UUID?
+    var undo: [SpeakerChange] = []
+    var redo: [SpeakerChange] = []
+    var revision = 0
 }

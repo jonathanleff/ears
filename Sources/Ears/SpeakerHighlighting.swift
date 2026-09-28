@@ -106,6 +106,12 @@ struct SpeakerHighlightSelection: Equatable {
         }
     }
 
+    /// A merged speaker's highlight passes to the speaker they became.
+    mutating func merge(_ speakerID: String, into targetID: String, sessionID currentID: UUID) {
+        guard sessionID == currentID, speakerIDs.remove(speakerID) != nil else { return }
+        speakerIDs.insert(targetID)
+    }
+
     mutating func clear() {
         sessionID = nil
         speakerIDs = []
@@ -113,7 +119,8 @@ struct SpeakerHighlightSelection: Equatable {
 }
 
 /// A speaker in the transcript's top bar: a click highlights their lines, and
-/// the pencil button beside it or the context menu renames them.
+/// the pencil button beside it or the context menu renames them. The context
+/// menu also merges them into another speaker.
 ///
 /// A highlighted chip is filled with the speaker's colour and shows a
 /// checkmark where the colour dot was, so the state does not rest on colour
@@ -124,8 +131,11 @@ struct SpeakerHighlightChip: View {
     let isHighlighted: Bool
     let canHighlight: Bool
     let canRename: Bool
+    /// The other speakers this one can be merged into, as (ID, name).
+    var mergeTargets: [(id: String, name: String)] = []
     let onToggleHighlight: () -> Void
     let onRename: () -> Void
+    var onMerge: (String) -> Void = { _ in }
 
     var body: some View {
         HStack(spacing: 3) {
@@ -168,6 +178,12 @@ struct SpeakerHighlightChip: View {
         .contextMenu {
             Button("Rename…", action: onRename)
                 .disabled(!canRename)
+            Menu("Merge Into") {
+                ForEach(mergeTargets, id: \.id) { target in
+                    Button(target.name) { onMerge(target.id) }
+                }
+            }
+            .disabled(!canRename || mergeTargets.isEmpty)
         }
     }
 

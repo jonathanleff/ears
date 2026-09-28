@@ -989,3 +989,200 @@ private func writeAudio(samples: [Float], to url: URL) throws {
     #expect(renamed.userEdits == "[00:00] Priya: Room")
     #expect(renamed.captureTopology == .inPerson)
 }
+
+// A merge folds one speaker into another: their segments, names and lines.
+@Test func speakerMergeReassignsSegmentsAndRelabelsLines() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .others, startOffset: 0, endOffset: 1, text: "One", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 2, endOffset: 3, text: "Two", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-3", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 4, endOffset: 5, text: "Three", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-3", confidence: .low)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 6, endOffset: 7, text: "Four", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+            ),
+        ],
+        userEdits: "[00:00] Ada: One\n[00:02] Speaker 3: Two edited\n[00:04] Speaker 3?: Three\n[00:06] Bo: Four",
+        speakerNames: ["remote-1": "Ada", "remote-2": "Bo", "remote-3": "Speaker 3"]
+    )
+    try await store.save(session)
+
+    let merged = try await store.mergeSpeaker(sessionID: session.id, speakerID: "remote-3", into: "remote-1")
+
+    let assignedIDs: [String?] = merged.segments.map { $0.speakerAssignment?.speakerID }
+    #expect(assignedIDs == ["remote-1", "remote-1", "remote-1", "remote-2"])
+    #expect(merged.speakerNames == ["remote-1": "Ada", "remote-2": "Bo"])
+    #expect(merged.userEdits == "[00:00] Ada: One\n[00:02] Ada: Two edited\n[00:04] Ada?: Three\n[00:06] Bo: Four")
+    #expect(try await store.session(id: session.id) == merged)
+    let text = try String(contentsOf: root.appendingPathComponent("Sessions/\(session.id.uuidString).txt"), encoding: .utf8)
+    #expect(text == merged.userEdits)
+}
+
+// With labels hidden nothing is rewritten, and the target's name shows once they return.
+@Test func speakerMergeWithLabelsHiddenShowsTargetWhenShown() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .others, startOffset: 0, endOffset: 1, text: "One", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 2, endOffset: 3, text: "Two", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+            ),
+        ],
+        speakerNames: ["remote-1": "Ada", "remote-2": "Speaker 2"]
+    )
+    try await store.save(session)
+    let hidden = try await store.setDiarizationEnabled(false, for: session.id)
+    #expect(hidden.userEdits == "[00:00] Others: One\n[00:02] Others: Two")
+
+    let merged = try await store.mergeSpeaker(sessionID: session.id, speakerID: "remote-2", into: "remote-1")
+    #expect(merged.userEdits == hidden.userEdits)
+
+    let shown = try await store.setDiarizationEnabled(true, for: session.id)
+    #expect(shown.userEdits == "[00:00] Ada: One\n[00:02] Ada: Two")
+}
+
+// A speaker named like the unassigned lines is merged line by line, so those lines keep their label.
+@Test func speakerMergeOfFallbackNamedSpeakerLeavesUnassignedLines() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(source: .me, startOffset: 0, endOffset: 1, text: "Unassigned", isFinal: true),
+            TranscriptSegment(
+                source: .me, startOffset: 2, endOffset: 3, text: "Mine", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "me", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .me, startOffset: 4, endOffset: 5, text: "Also mine", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "room-1", confidence: .high)
+            ),
+        ],
+        speakerNames: ["me": "Me", "room-1": "Jon"],
+        captureTopology: .automatic
+    )
+    try await store.save(session)
+    let before = TranscriptFormatter.format(session)
+
+    let merged = try await store.mergeSpeaker(sessionID: session.id, speakerID: "me", into: "room-1")
+
+    #expect(merged.speakerNames == ["room-1": "Jon"])
+    let beforeLines = before.components(separatedBy: "\n")
+    let lines = merged.userEdits?.components(separatedBy: "\n") ?? []
+    #expect(lines[0] == beforeLines[0])
+    #expect(lines[1] == "[00:02] Jon: Mine")
+    #expect(lines[2] == "[00:04] Jon: Also mine")
+}
+
+@Test func speakerMergeValidatesSpeakers() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready, speakerNames: ["remote-1": "Alice", "remote-2": "Bob"])
+    try await store.save(session)
+
+    await #expect(throws: SessionStoreError.cannotMergeSpeakerIntoItself) {
+        try await store.mergeSpeaker(sessionID: session.id, speakerID: "remote-1", into: "remote-1")
+    }
+    await #expect(throws: SessionStoreError.speakerNotFound("remote-9")) {
+        try await store.mergeSpeaker(sessionID: session.id, speakerID: "remote-9", into: "remote-1")
+    }
+    await #expect(throws: SessionStoreError.speakerNotFound("remote-9")) {
+        try await store.mergeSpeaker(sessionID: session.id, speakerID: "remote-1", into: "remote-9")
+    }
+}
+
+// Undoing a merge gives the speaker back their segments, name and lines, keeping edits made since.
+@Test func speakerUnmergeRestoresTheMergedSpeaker() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .others, startOffset: 0, endOffset: 1, text: "One", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 2, endOffset: 3, text: "Two", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-3", confidence: .low)
+            ),
+        ],
+        speakerNames: ["remote-1": "Ada", "remote-3": "Cy"]
+    )
+    try await store.save(session)
+    let merge = SpeakerMerge(merging: "remote-3", into: "remote-1", in: session)
+    let merged = try await store.mergeSpeaker(sessionID: session.id, speakerID: "remote-3", into: "remote-1")
+    #expect(merged.userEdits == "[00:00] Ada: One\n[00:02] Ada?: Two")
+
+    let restored = try await store.unmergeSpeaker(
+        sessionID: session.id,
+        merge,
+        currentUserEdits: "[00:00] Ada: One edited\n[00:02] Ada?: Two edited"
+    )
+
+    #expect(restored.segments == session.segments)
+    #expect(restored.speakerNames == session.speakerNames)
+    #expect(restored.userEdits == "[00:00] Ada: One edited\n[00:02] Cy?: Two edited")
+    #expect(try await store.session(id: session.id) == restored)
+}
+
+@Test func speakerUnmergeRefusesOnceTheSpeakersChanged() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .others, startOffset: 0, endOffset: 1, text: "One", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 2, endOffset: 3, text: "Two", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+            ),
+        ],
+        speakerNames: ["remote-1": "Ada", "remote-2": "Bo"]
+    )
+    try await store.save(session)
+    let merge = SpeakerMerge(merging: "remote-2", into: "remote-1", in: session)
+    try await store.mergeSpeaker(sessionID: session.id, speakerID: "remote-2", into: "remote-1")
+
+    // The merged speaker's name went to someone else.
+    try await store.renameSpeaker(sessionID: session.id, speakerID: "remote-1", to: "Bo")
+    await #expect(throws: SessionStoreError.duplicateSpeakerName) {
+        try await store.unmergeSpeaker(sessionID: session.id, merge)
+    }
+
+    // The segments are no longer the target's, as after speakers are analysed again.
+    var reanalysed = try #require(try await store.session(id: session.id))
+    reanalysed.speakerNames = ["remote-1": "Ada"]
+    reanalysed.segments[1].speakerAssignment?.speakerID = "remote-4"
+    try await store.save(reanalysed)
+    await #expect(throws: SessionStoreError.speakerMergeCannotBeUndone) {
+        try await store.unmergeSpeaker(sessionID: session.id, merge)
+    }
+}

@@ -29,6 +29,8 @@ private final class EditorHarness {
     private(set) var isEditable = true
     private(set) var speakerNames = sampleNames
     private(set) var highlights: [SpeakerHighlight] = []
+    var modelUndo: TranscriptModelAction?
+    var modelRedo: TranscriptModelAction?
 
     init(text: String = sampleTranscript, width: CGFloat = 560, height: CGFloat = 220) {
         _ = NSApplication.shared
@@ -69,7 +71,9 @@ private final class EditorHarness {
             documentID: self.documentID,
             isEditable: self.isEditable,
             speakerNames: self.speakerNames,
-            highlights: self.highlights
+            highlights: self.highlights,
+            modelUndo: modelUndo,
+            modelRedo: modelRedo
         )
         endEvent()
     }
@@ -227,6 +231,8 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     // The editor wired to the model as the transcript window wires it.
     let harness = EditorHarness(text: model.editedTranscript)
     func render() {
+        harness.modelUndo = model.speakerChangeUndoAction
+        harness.modelRedo = model.speakerChangeRedoAction
         harness.update(
             text: model.editedTranscript,
             documentID: model.currentSession?.id,
@@ -247,11 +253,22 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     #expect(harness.text == model.editedTranscript)
     #expect(harness.text.contains("Sam: first synthetic remark"))
 
-    // Pressing Undo a few times, as to take back typos, leaves the rename.
+    // Undo takes back the rename, name and labels together. Pressing it a
+    // few times, as to take back typos, does not reach the typing from
+    // before the rename, which undo would put back under the old labels.
+    #expect(harness.editor.undoManager.undoMenuItemTitle == "Undo Rename Speaker")
     for _ in 0..<3 { harness.editor.undoManager.undo() }
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text.contains("Alex: first synthetic remark"))
+    #expect(harness.text.hasSuffix("second synthetic remark typed"))
+    #expect(model.currentSession?.speakerNames["remote-1"] == "Alex")
+    #expect(!harness.editor.undoManager.canUndo)
+
+    harness.editor.undoManager.redo()
+    try await eventually { !model.isRenamingSpeaker }
     render()
     #expect(harness.text.contains("Sam: first synthetic remark"))
-    #expect(!model.editedTranscript.contains("Alex"))
     #expect(model.currentSession?.speakerNames["remote-1"] == "Sam")
 
     // So the labels switch and a later rename still find every line.
@@ -266,6 +283,150 @@ private func renamingLabel(_ old: String, to new: String, in text: String) -> St
     #expect(!harness.text.contains("Robin"))
     #expect(!harness.text.contains("Alex"))
     #expect(try await store.session(id: session.id)?.userEdits == harness.text)
+}
+
+@MainActor
+@Test func mergingSpeakersKeepsTypingAndRelabelsTheirLines() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    var session = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(
+            source: .others, startOffset: 1, endOffset: 3, text: "first synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        ),
+        TranscriptSegment(
+            source: .others, startOffset: 4, endOffset: 6, text: "second synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+        ),
+    ])
+    session.speakerNames = ["remote-1": "Alex", "remote-2": "Speaker 2"]
+    try await store.save(session)
+    let model = AppModel(sessionStore: store, automaticallyBootstrap: false)
+    model.selectHistory(session)
+
+    model.setTranscriptFromEditor(model.editedTranscript + " typed")
+    model.mergeSpeaker("remote-2", into: "remote-1")
+    try await eventually { !model.isRenamingSpeaker }
+
+    #expect(model.editedTranscript == "[00:01] Alex: first synthetic remark\n[00:04] Alex: second synthetic remark typed")
+    #expect(model.currentSession?.speakerNames == ["remote-1": "Alex"])
+    #expect(model.currentSession?.segments.allSatisfy { $0.speakerAssignment?.speakerID == "remote-1" } == true)
+    #expect(try await store.session(id: session.id)?.userEdits == model.editedTranscript)
+}
+
+@MainActor
+@Test func undoReachesTheModelsChangeUnderTheEditsMadeAfterIt() {
+    let harness = EditorHarness()
+    harness.type("Typed before. ", at: 0)
+    var performed: [String] = []
+    harness.modelUndo = TranscriptModelAction(name: "Merge Speakers", revision: 1) { performed.append("undo") }
+    harness.update(text: harness.text)
+    let merged = harness.text
+
+    // Edits from before the model's change go with it, even when its text did not change.
+    #expect(harness.editor.undoManager.undoMenuItemTitle == "Undo Merge Speakers")
+    #expect(harness.editor.textView.window?.firstResponder === harness.editor.textView)
+
+    harness.type("Typed after. ", at: 0)
+    #expect(harness.editor.undoManager.undoMenuItemTitle != "Undo Merge Speakers")
+    harness.editor.undoManager.undo()
+    #expect(harness.text == merged)
+    #expect(performed.isEmpty)
+
+    harness.editor.undoManager.undo()
+    #expect(performed == ["undo"])
+    #expect(harness.text == merged)
+
+    // The model took the change back: Redo reaches it once the editor's own redo is used up.
+    harness.modelUndo = nil
+    harness.modelRedo = TranscriptModelAction(name: "Merge Speakers", revision: 2) { performed.append("redo") }
+    harness.update(text: harness.text)
+    #expect(!harness.editor.undoManager.canUndo)
+    #expect(harness.editor.undoManager.redoMenuItemTitle == "Redo Merge Speakers")
+    harness.editor.undoManager.redo()
+    #expect(performed == ["undo", "redo"])
+
+    // Nothing reaches the model while the transcript is locked.
+    harness.update(text: harness.text, isEditable: false)
+    #expect(!harness.editor.undoManager.canRedo)
+    harness.editor.undoManager.redo()
+    #expect(performed == ["undo", "redo"])
+}
+
+@MainActor
+@Test func commandZTakesBackASpeakerMergeAndRedoMakesItAgain() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    var session = TranscriptSession(status: .ready, segments: [
+        TranscriptSegment(
+            source: .others, startOffset: 1, endOffset: 3, text: "first synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+        ),
+        TranscriptSegment(
+            source: .others, startOffset: 4, endOffset: 6, text: "second synthetic remark", isFinal: true,
+            speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+        ),
+    ])
+    session.speakerNames = ["remote-1": "Alex", "remote-2": "Robin"]
+    try await store.save(session)
+    let model = AppModel(sessionStore: store, automaticallyBootstrap: false)
+    model.selectHistory(session)
+    let original = model.editedTranscript
+
+    // The editor wired to the model as the transcript window wires it.
+    let harness = EditorHarness(text: model.editedTranscript)
+    func render() {
+        harness.modelUndo = model.speakerChangeUndoAction
+        harness.modelRedo = model.speakerChangeRedoAction
+        harness.update(
+            text: model.editedTranscript,
+            documentID: model.currentSession?.id,
+            isEditable: model.canEditTranscript
+        )
+    }
+    harness.editor.onEdit = { model.setTranscriptFromEditor($0) }
+    render()
+
+    model.mergeSpeaker("remote-2", into: "remote-1")
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text == "[00:01] Alex: first synthetic remark\n[00:04] Alex: second synthetic remark")
+
+    // Typing after the merge is undone first, then the merge.
+    harness.type(" typed", at: (harness.text as NSString).length)
+    harness.editor.undoManager.undo()
+    render()
+    #expect(harness.text == "[00:01] Alex: first synthetic remark\n[00:04] Alex: second synthetic remark")
+    harness.editor.undoManager.undo()
+    render()
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text == original)
+    #expect(model.currentSession?.speakerNames == ["remote-1": "Alex", "remote-2": "Robin"])
+    #expect(model.currentSession?.segments.last?.speakerAssignment?.speakerID == "remote-2")
+    #expect(try await store.session(id: session.id)?.userEdits == original)
+
+    harness.editor.undoManager.redo()
+    render()
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text == "[00:01] Alex: first synthetic remark\n[00:04] Alex: second synthetic remark")
+    #expect(model.currentSession?.speakerNames == ["remote-1": "Alex"])
+
+    // And undo again after the redo.
+    harness.editor.undoManager.undo()
+    render()
+    try await eventually { !model.isRenamingSpeaker }
+    render()
+    #expect(harness.text == original)
+    #expect(!model.canUndoSpeakerChange)
+    #expect(model.canRedoSpeakerChange)
+
+    // Typing ends the chance to redo.
+    harness.type(" typed", at: (harness.text as NSString).length)
+    #expect(!model.canRedoSpeakerChange)
 }
 
 @MainActor

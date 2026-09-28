@@ -246,8 +246,21 @@ public enum TranscriptFormatter {
         }
     }
 
+    /// Relabels the lines of the given segments from how `current` renders
+    /// them to how `replacement` does, as when a merge is taken back and those
+    /// segments return to their speaker.
+    public static func relabeling(
+        _ transcript: String,
+        from current: TranscriptSession,
+        to replacement: TranscriptSession,
+        segmentIDs: Set<UUID>
+    ) -> String {
+        relabeling(transcript, from: current, to: replacement) { segmentIDs.contains($0.id) }
+    }
+
     /// Rewrites the label prefix of each selected segment's line from how
     /// `current` renders it to how `replacement` does, leaving body edits alone.
+    /// Each segment is rendered as `replacement` has it, found by ID.
     private static func relabeling(
         _ transcript: String,
         from current: TranscriptSession,
@@ -260,6 +273,8 @@ public enum TranscriptFormatter {
         }
         let diarizedSources = current.captureTopology.diarizedSources
         let microphoneLabel = microphoneFallbackLabel(for: current)
+        let replacementMicrophoneLabel = microphoneFallbackLabel(for: replacement)
+        let replacementSegments = Dictionary(replacement.segments.map { ($0.id, $0) }, uniquingKeysWith: { lhs, _ in lhs })
         var lines = transcript.components(separatedBy: "\n")
         var searchIndex = 0
         for segment in segments where isSelected(segment) {
@@ -272,11 +287,11 @@ public enum TranscriptFormatter {
                 microphoneLabel: microphoneLabel
             )
             let replacementName = displayName(
-                for: segment,
+                for: replacementSegments[segment.id] ?? segment,
                 speakerNames: replacement.speakerNames,
                 diarizationEnabled: replacement.diarizationEnabled,
                 diarizedSources: diarizedSources,
-                microphoneLabel: microphoneLabel
+                microphoneLabel: replacementMicrophoneLabel
             )
             let currentPrefix = "\(timestampPrefix)\(currentName):"
             guard searchIndex < lines.count,
