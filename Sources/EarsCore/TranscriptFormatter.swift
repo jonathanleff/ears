@@ -305,10 +305,11 @@ public enum TranscriptFormatter {
                 continue
             }
             // The lines from here that start in the same second under the same
-            // label could be this segment's or a neighbour's. Take the one with
-            // this segment's words, or else the first whose words are not a
-            // later segment's, so a line the user deleted cannot take its
-            // neighbour's line.
+            // label could be this segment's or a neighbour's. Take the first
+            // that has this segment's words or words no later segment has, so
+            // a line the user deleted cannot take its neighbour's line, and an
+            // edited line is not passed over for a later one that has its
+            // original words.
             var candidates: [Int] = []
             var index = first
             while index < lines.count, lines[index].hasPrefix(line.timestampPrefix) {
@@ -318,8 +319,10 @@ public enum TranscriptFormatter {
             let laterWords = Set(rendered[(position + 1)...].prefix { $0.timestampPrefix == line.timestampPrefix }
                 .filter { $0.prefix == line.prefix }
                 .map(\.text))
-            guard let match = candidates.first(where: { words(of: lines[$0], after: line.prefix) == line.text })
-                ?? candidates.first(where: { !laterWords.contains(words(of: lines[$0], after: line.prefix)) }) else {
+            guard let match = candidates.first(where: {
+                let lineWords = words(of: lines[$0], after: line.prefix)
+                return lineWords == line.text || !laterWords.contains(lineWords)
+            }) else {
                 continue
             }
             if isSelected(line.segment) {

@@ -1298,3 +1298,34 @@ private func writeAudio(samples: [Float], to url: URL) throws {
     )
     #expect(renamed.userEdits == "[00:05] Jon: mine")
 }
+
+// An edited line is relabeled in its place, not passed over for a later line with its original words.
+@Test func speakerLabelsToggleRelabelsAnEditedLineInPlace() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(
+        status: .ready,
+        segments: [
+            TranscriptSegment(
+                source: .others, startOffset: 5.1, endOffset: 5.2, text: "Yeah.", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 5.4, endOffset: 5.5, text: "No.", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-2", confidence: .high)
+            ),
+            TranscriptSegment(
+                source: .others, startOffset: 5.7, endOffset: 5.8, text: "Yeah.", isFinal: true,
+                speakerAssignment: SpeakerAssignment(speakerID: "remote-1", confidence: .high)
+            ),
+        ]
+    )
+    try await store.save(session)
+    let hidden = try await store.setDiarizationEnabled(false, for: session.id)
+    #expect(hidden.userEdits == "[00:05] Others: Yeah.\n[00:05] Others: No.\n[00:05] Others: Yeah.")
+    try await store.updateTranscript(id: session.id, userEdits: "[00:05] Others: Yeah!\n[00:05] Others: No.\n[00:05] Others: Yeah.")
+
+    let shown = try await store.setDiarizationEnabled(true, for: session.id)
+    #expect(shown.userEdits == "[00:05] Speaker 1: Yeah!\n[00:05] Speaker 2: No.\n[00:05] Speaker 1: Yeah.")
+}
