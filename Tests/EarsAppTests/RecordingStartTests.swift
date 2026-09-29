@@ -15,6 +15,7 @@ private final class FakeAudioCapture: AudioCapturing, @unchecked Sendable {
     private let startError: Error?
     private let startDelay: TimeInterval?
     private var handler: (@Sendable (AudioChunk) -> Void)?
+    private var eventHandler: (@Sendable (AudioCaptureDiagnosticEvent) -> Void)?
     private var starts = 0
     private var stops = 0
     private var recoveryExistedAtStart = false
@@ -48,6 +49,7 @@ private final class FakeAudioCapture: AudioCapturing, @unchecked Sendable {
         try Data("system".utf8).write(to: systemURL)
         lock.withLock {
             self.handler = handler
+            self.eventHandler = eventHandler
             isRunning = true
         }
     }
@@ -55,6 +57,7 @@ private final class FakeAudioCapture: AudioCapturing, @unchecked Sendable {
     func stop() async throws {
         lock.withLock {
             handler = nil
+            eventHandler = nil
             stops += 1
             isRunning = false
         }
@@ -62,6 +65,10 @@ private final class FakeAudioCapture: AudioCapturing, @unchecked Sendable {
 
     func deliver(_ chunk: AudioChunk) {
         lock.withLock { handler }?(chunk)
+    }
+
+    func emit(_ event: AudioCaptureDiagnosticEvent) {
+        lock.withLock { eventHandler }?(event)
     }
 }
 
@@ -103,6 +110,29 @@ private final class SuspendedModelLoad {
     }
 }
 
+/// Holds live transcription on its next chunk once armed, so a test can act while the
+/// chunks buffered during a model load are still draining.
+@MainActor
+private final class LiveIngestGate {
+    private var armed = false
+    private var pending: CheckedContinuation<Void, Never>?
+
+    var isHolding: Bool { pending != nil }
+
+    func arm() { armed = true }
+
+    func pass() async {
+        guard armed else { return }
+        armed = false
+        await withCheckedContinuation { pending = $0 }
+    }
+
+    func release() {
+        pending?.resume()
+        pending = nil
+    }
+}
+
 /// Records each finalization request and whether the model had loaded by then.
 @MainActor
 private final class FinalizationRecorder {
@@ -130,7 +160,8 @@ private func makeRecordingModel(
     store: SessionStore,
     capture: FakeAudioCapture,
     modelLoad: SuspendedModelLoad,
-    finalizations: FinalizationRecorder = FinalizationRecorder()
+    finalizations: FinalizationRecorder = FinalizationRecorder(),
+    liveIngest: LiveIngestGate? = nil
 ) -> AppModel {
     let model = AppModel(
         sessionStore: store,
@@ -154,6 +185,10 @@ private func makeRecordingModel(
         },
         capture: capture,
         loadTranscriptionModel: { transcriber, _ in try await modelLoad.load(transcriber) },
+        ingestLiveChunk: { transcriber, chunk in
+            await liveIngest?.pass()
+            return try await transcriber.ingest(chunk)
+        },
         hasMicrophonePermission: { true }
     )
     model.modelFolder = URL(fileURLWithPath: "/unused/whisper-model", isDirectory: true)
@@ -379,4 +414,55 @@ private func deliverWhileLoading(_ chunk: AudioChunk, to model: AppModel, throug
     #expect(modelLoad.transcriber == nil)
     #expect(model.bufferedLiveChunks == nil)
     #expect(model.oneSessionCallContext == draft.normalized)
+}
+
+@MainActor
+@Test func aMicrophoneRestartThatSucceedsClearsItsCaptureWarning() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    defer { UserDefaults.standard.removeObject(forKey: preferenceKey) }
+    let store = SessionStore(baseURL: root)
+    let capture = FakeAudioCapture()
+    let modelLoad = SuspendedModelLoad()
+    let liveIngest = LiveIngestGate()
+    let model = makeRecordingModel(store: store, capture: capture, modelLoad: modelLoad, liveIngest: liveIngest)
+
+    _ = try await startWhileModelLoads(model, capture: capture, modelLoad: modelLoad)
+    capture.emit(.init(kind: .restartAttempt, severity: .warning, details: "Audio engine configuration change (attempt 1/2)"))
+    try await waitUntil { model.statusMessage.hasPrefix("Capture warning:") }
+    #expect(model.statusMessage == "Capture warning: Audio engine configuration change (attempt 1/2)")
+
+    // Still loading, so the status goes back to saying so.
+    capture.emit(.init(kind: .restartSucceeded, severity: .info, details: "Microphone capture restarted."))
+    try await waitUntil { model.statusMessage == AppModel.loadingModelWhileRecordingMessage }
+    #expect(model.statusMessage == AppModel.loadingModelWhileRecordingMessage)
+
+    // A restart that recovers while the chunks buffered during the load are still
+    // draining must not report the loaded model as loading.
+    try await deliverWhileLoading(chunk(.me, at: 0, level: 0.1), to: model, through: capture)
+    capture.emit(.init(kind: .restartAttempt, severity: .warning, details: "Audio engine configuration change (attempt 1/2)"))
+    try await waitUntil { model.statusMessage.hasPrefix("Capture warning:") }
+    liveIngest.arm()
+    modelLoad.finish()
+    try await waitUntil { liveIngest.isHolding }
+    #expect(liveIngest.isHolding)
+    #expect(model.bufferedLiveChunks != nil)
+    capture.emit(.init(kind: .restartSucceeded, severity: .info, details: "Microphone capture restarted."))
+    try await waitUntil { !model.statusMessage.hasPrefix("Capture warning:") }
+    #expect(model.statusMessage == AppModel.recordingMessage)
+    liveIngest.release()
+    try await waitUntil { model.bufferedLiveChunks == nil }
+    #expect(model.bufferedLiveChunks == nil)
+    #expect(model.statusMessage == AppModel.recordingMessage)
+
+    // Once the model is ready, a recovered restart shows the plain recording status.
+    capture.emit(.init(kind: .restartAttempt, severity: .warning, details: "Audio engine configuration change (attempt 1/2)"))
+    try await waitUntil { model.statusMessage.hasPrefix("Capture warning:") }
+    capture.emit(.init(kind: .restartSucceeded, severity: .info, details: "Microphone capture restarted."))
+    try await waitUntil { model.statusMessage == AppModel.recordingMessage }
+    #expect(model.statusMessage == AppModel.recordingMessage)
+
+    model.stopRecording()
+    try await waitUntil { model.state == .ready }
+    #expect(model.state == .ready)
 }

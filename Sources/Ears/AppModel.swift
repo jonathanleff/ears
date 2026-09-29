@@ -84,6 +84,12 @@ private final class RecordingResources {
     }
 }
 
+/// Smoothed microphone and system input levels for the recording meters.
+@MainActor
+final class InputLevelMeter: ObservableObject {
+    @Published var levels: [AudioSource: Float] = [.me: 0, .others: 0]
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     private static let pendingTranscriptSyncSessionIDsKey = "EarsPendingTranscriptSyncSessionIDs"
@@ -98,7 +104,9 @@ final class AppModel: ObservableObject {
     @Published var currentSession: TranscriptSession?
     @Published var visibleSegments: [TranscriptSegment] = []
     @Published var editedTranscript = ""
-    @Published var history: [TranscriptSession] = []
+    @Published var history: [TranscriptSession] = [] {
+        didSet { refreshSearchResults() }
+    }
     @Published private(set) var finalizingSessions: [TranscriptSession] = []
     @Published private(set) var backgroundFinalizationErrors: [UUID: String] = [:]
     @Published private(set) var finalizationWarnings: [UUID: String] = [:]
@@ -107,8 +115,16 @@ final class AppModel: ObservableObject {
     @Published var modelProgress: Double?
     @Published var statusMessage = "Local model not installed"
     @Published var elapsed: TimeInterval = 0
-    @Published var searchQuery = ""
-    @Published private(set) var inputLevels: [AudioSource: Float] = [.me: 0, .others: 0]
+    @Published var searchQuery = "" {
+        didSet { refreshSearchResults() }
+    }
+    /// The sidebar's history rows. Stored rather than computed: searching formats every
+    /// saved transcript, and views read this on each redraw.
+    @Published private(set) var searchResults: [SessionSearchResult] = []
+    /// Published apart from the model, so the 20 Hz meter refresh redraws only the
+    /// meters and not every view that observes the model.
+    let inputLevelMeter = InputLevelMeter()
+    var inputLevels: [AudioSource: Float] { inputLevelMeter.levels }
     @Published var diagnosticsEnabled = UserDefaults.standard.bool(forKey: "EarsDiagnosticsEnabled") {
         didSet {
             UserDefaults.standard.set(diagnosticsEnabled, forKey: "EarsDiagnosticsEnabled")
@@ -173,11 +189,15 @@ final class AppModel: ObservableObject {
     private var sortformerDiarizer: LocalDiarizationService { recordingResources.sortformerDiarizer }
     private let finalizeTranscript: @MainActor (LocalTranscriptionService, URL?, URL?) async throws -> TranscriptionFinalization
     private let loadTranscriptionModel: @MainActor (LocalTranscriptionService, URL) async throws -> Void
+    private let ingestLiveChunk: @MainActor (LocalTranscriptionService, AudioChunk) async throws -> [TranscriptSegment]?
     private let hasMicrophonePermission: @MainActor () -> Bool
     private var captureSessionID: UUID?
     /// Live chunks captured before the recording's model finished loading, in capture
     /// order. `nil` once they have been handed to the transcriber, and outside a recording.
     private(set) var bufferedLiveChunks: [AudioChunk]?
+    /// Whether the recording's model has loaded. Set before the buffered chunks drain,
+    /// so it can be true while `bufferedLiveChunks` is still non-nil.
+    private var isLiveModelReady = false
     private var recordingResourceGeneration = 0
     private let modelRoot: URL
     var modelFolder: URL?
@@ -288,13 +308,13 @@ final class AppModel: ObservableObject {
     var selectedContextTemplate: CallContextTemplate? {
         contextTemplates.first { $0.id == selectedContextTemplateID }
     }
-    var searchResults: [SessionSearchResult] {
+    private func refreshSearchResults() {
         let titledHistory = history.map { session in
             var titledSession = session
             titledSession.title = title(for: session)
             return titledSession
         }
-        return sessionSearcher.search(query: searchQuery, sessions: titledHistory)
+        searchResults = sessionSearcher.search(query: searchQuery, sessions: titledHistory)
     }
     var insertionDestinations: [InsertionDestination] { tracker.availableDestinations }
     var suggestedInsertionDestination: InsertionDestination? { tracker.suggestedDestination }
@@ -562,12 +582,16 @@ final class AppModel: ObservableObject {
         sortformerDiarizationBackend: (@Sendable () -> any SpeakerDiarizationBackend)? = nil,
         capture: (any AudioCapturing)? = nil,
         loadTranscriptionModel: (@MainActor (LocalTranscriptionService, URL) async throws -> Void)? = nil,
+        ingestLiveChunk: (@MainActor (LocalTranscriptionService, AudioChunk) async throws -> [TranscriptSegment]?)? = nil,
         hasMicrophonePermission: (@MainActor () -> Bool)? = nil
     ) {
         store = sessionStore
         self.capture = capture ?? AudioCaptureService()
         self.loadTranscriptionModel = loadTranscriptionModel ?? { transcriber, modelFolder in
             try await transcriber.load(modelFolder: modelFolder)
+        }
+        self.ingestLiveChunk = ingestLiveChunk ?? { transcriber, chunk in
+            try await transcriber.ingest(chunk)
         }
         self.hasMicrophonePermission = hasMicrophonePermission ?? { PermissionManager.hasMicrophonePermission }
         self.persistTranscriptEdits = persistTranscriptEdits ?? { id, text in
@@ -1027,6 +1051,7 @@ final class AppModel: ObservableObject {
                 activeRecovery = recovery
                 try await store.writeRecovery(recovery)
                 bufferedLiveChunks = []
+                isLiveModelReady = false
                 captureSessionID = session.id
                 try await capture.start(microphoneURL: urls.microphone, systemURL: urls.system) { [weak self] chunk in
                     Task { await self?.ingest(chunk, for: session.id) }
@@ -1073,6 +1098,7 @@ final class AppModel: ObservableObject {
 
     /// Recording status while capture runs and the model is still loading.
     static let loadingModelWhileRecordingMessage = "Recording; loading local model…"
+    static let recordingMessage = "Recording system audio and microphone"
 
     /// Waits for the recording's model, then hands the transcriber the chunks captured
     /// while it loaded, oldest first, before any chunk that arrives afterwards. If the
@@ -1091,10 +1117,11 @@ final class AppModel: ObservableObject {
             return
         }
         guard captureSessionID == sessionID, state == .recording else { return }
+        isLiveModelReady = true
         if let warning = diarizers.warning {
             statusMessage = warning
         } else if statusMessage == Self.loadingModelWhileRecordingMessage {
-            statusMessage = "Recording system audio and microphone"
+            statusMessage = Self.recordingMessage
         }
         while let chunks = bufferedLiveChunks, !chunks.isEmpty {
             bufferedLiveChunks = []
@@ -2165,7 +2192,7 @@ final class AppModel: ObservableObject {
         for sessionID: UUID
     ) async {
         do {
-            if let segments = try await transcriber.ingest(chunk),
+            if let segments = try await ingestLiveChunk(transcriber, chunk),
                captureSessionID == sessionID, state == .recording {
                 visibleSegments = Self.presentingLiveTranscript(segments)
                 coachingCoordinator?.ingest(
@@ -2441,7 +2468,8 @@ final class AppModel: ObservableObject {
             let isStale = now - (meterUpdatedAt[source] ?? 0) > 0.2
             let target = isStale ? 0 : (meterTargets[source] ?? 0)
             var smoother = meterSmoothers[source] ?? AudioMeterSmoother()
-            inputLevels[source] = smoother.update(target: target)
+            let level = smoother.update(target: target)
+            if inputLevelMeter.levels[source] != level { inputLevelMeter.levels[source] = level }
             meterSmoothers[source] = smoother
         }
     }
@@ -2450,7 +2478,7 @@ final class AppModel: ObservableObject {
         meterTargets = [.me: 0, .others: 0]
         meterUpdatedAt = [.me: 0, .others: 0]
         meterSmoothers = [.me: AudioMeterSmoother(), .others: AudioMeterSmoother()]
-        inputLevels = [.me: 0, .others: 0]
+        inputLevelMeter.levels = [.me: 0, .others: 0]
     }
 
     private func persistDiagnosticsIfEnabled(
@@ -2588,7 +2616,12 @@ final class AppModel: ObservableObject {
                 statusMessage = "Capture error: \(event.details)"
             }
         case .info:
-            break
+            // A restart that recovers clears its warning, which otherwise hides whether
+            // the model is still loading for the rest of the recording.
+            if event.kind == .restartSucceeded, statusMessage.hasPrefix("Capture warning:") {
+                statusMessage = isLiveModelReady
+                    ? Self.recordingMessage : Self.loadingModelWhileRecordingMessage
+            }
         @unknown default:
             break
         }

@@ -563,8 +563,8 @@ private struct MainWindow: View {
 
     private var inputMeters: some View {
         HStack(spacing: 20) {
-            inputMeter(for: .me)
-            inputMeter(for: .others)
+            InputMeter(source: .me, meter: model.inputLevelMeter)
+            InputMeter(source: .others, meter: model.inputLevelMeter)
             Spacer()
             Text("Input levels")
                 .font(.caption)
@@ -572,20 +572,6 @@ private struct MainWindow: View {
         }
         .padding(.horizontal)
         .padding(.bottom, 10)
-    }
-
-    private func inputMeter(for source: AudioSource) -> some View {
-        let level = Double(model.inputLevels[source] ?? 0)
-        return HStack(spacing: 8) {
-            Text(source.displayName)
-                .font(.caption.weight(.semibold))
-                .frame(width: 46, alignment: .leading)
-            ProgressView(value: level, total: 1)
-                .progressViewStyle(.linear)
-                .frame(width: 110)
-                .accessibilityLabel("\(source.displayName) input level")
-                .accessibilityValue("\(Int(level * 100)) percent")
-        }
     }
 
     @ViewBuilder
@@ -2023,6 +2009,26 @@ private struct GoogleAccountSettingsView: View {
             Text("Google export sends the current transcript only after you choose Google Docs and grant Drive file access.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Observes only the meter levels, so their 20 Hz refresh redraws just this row.
+private struct InputMeter: View {
+    let source: AudioSource
+    @ObservedObject var meter: InputLevelMeter
+
+    var body: some View {
+        let level = Double(meter.levels[source] ?? 0)
+        return HStack(spacing: 8) {
+            Text(source.displayName)
+                .font(.caption.weight(.semibold))
+                .frame(width: 46, alignment: .leading)
+            ProgressView(value: level, total: 1)
+                .progressViewStyle(.linear)
+                .frame(width: 110)
+                .accessibilityLabel("\(source.displayName) input level")
+                .accessibilityValue("\(Int(level * 100)) percent")
         }
     }
 }
