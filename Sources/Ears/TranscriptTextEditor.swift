@@ -28,7 +28,73 @@ struct TranscriptModelAction: Equatable {
     }
 }
 
-/// The ready transcript's editor: a plain-text AppKit text view, so it can
+/// The live transcript's text and the segment ranges it came from. Keeping
+/// those ranges lets selections follow committed segments when earlier text
+/// arrives, without depending on the identity of provisional decoder output.
+struct LiveTranscriptPresentation: Equatable {
+    struct Entry: Equatable {
+        let id: UUID
+        let source: AudioSource
+        let startOffset: TimeInterval
+        let endOffset: TimeInterval
+        let range: NSRange
+        let timestampRange: NSRange
+        let speakerRange: NSRange
+        let bodyRange: NSRange
+        let isFinal: Bool
+        let isUncertain: Bool
+        let isTentativeSpeaker: Bool
+    }
+
+    let text: String
+    let entries: [Entry]
+
+    init(segments: [TranscriptSegment], session: TranscriptSession?) {
+        var text = ""
+        var entries: [Entry] = []
+        var offset = 0
+        let microphoneLabel = session.map(TranscriptFormatter.microphoneFallbackLabel(for:))
+        for segment in segments {
+            let body = TranscriptSanitizer.clean(segment.text)
+            guard !body.isEmpty else { continue }
+            if !entries.isEmpty {
+                text += "\n"
+                offset += 1
+            }
+            let start = offset
+            let timestamp = "[\(TranscriptFormatter.timestamp(segment.startOffset))]"
+            let speaker = TranscriptFormatter.displayName(
+                for: segment,
+                speakerNames: session?.speakerNames ?? [:],
+                diarizationEnabled: true,
+                diarizedSources: session?.captureTopology.diarizedSources ?? [.others],
+                microphoneLabel: microphoneLabel
+            )
+            let prefix = "\(timestamp) \(speaker): "
+            let prefixLength = prefix.utf16.count
+            let bodyLength = body.utf16.count
+            text += prefix + body
+            offset += prefixLength + bodyLength
+            entries.append(Entry(
+                id: segment.id,
+                source: segment.source,
+                startOffset: segment.startOffset,
+                endOffset: segment.endOffset,
+                range: NSRange(location: start, length: prefixLength + bodyLength),
+                timestampRange: NSRange(location: start, length: timestamp.utf16.count),
+                speakerRange: NSRange(location: start + timestamp.utf16.count + 1, length: speaker.utf16.count),
+                bodyRange: NSRange(location: start + prefixLength, length: bodyLength),
+                isFinal: segment.isFinal,
+                isUncertain: segment.confidence == .low || segment.speakerAssignment?.confidence == .low,
+                isTentativeSpeaker: segment.speakerAssignment?.isTentative == true
+            ))
+        }
+        self.text = text
+        self.entries = entries
+    }
+}
+
+/// The transcript's editor: a plain-text AppKit text view, so it can
 /// highlight speakers' lines and show the find bar, which SwiftUI's
 /// `TextEditor` cannot do on macOS 15.
 struct TranscriptTextEditor: NSViewRepresentable {
@@ -45,6 +111,7 @@ struct TranscriptTextEditor: NSViewRepresentable {
     /// What Undo and Redo reach once the user's own edits are used up.
     var modelUndo: TranscriptModelAction?
     var modelRedo: TranscriptModelAction?
+    var livePresentation: LiveTranscriptPresentation? = nil
     let onEdit: (String) -> Void
 
     func makeCoordinator() -> TranscriptEditorCoordinator {
@@ -67,7 +134,8 @@ struct TranscriptTextEditor: NSViewRepresentable {
             speakerNames: speakerNames,
             highlights: highlights,
             modelUndo: modelUndo,
-            modelRedo: modelRedo
+            modelRedo: modelRedo,
+            livePresentation: livePresentation
         )
     }
 
@@ -121,6 +189,10 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     private var highlights: [SpeakerHighlight] = []
     private var highlightTask: Task<Void, Never>?
     private var compositionTask: Task<Void, Never>?
+    private var livePresentation: LiveTranscriptPresentation?
+    private var followsLiveTranscript = true
+    private var isUpdatingPresentation = false
+    private var liveScrollTask: Task<Void, Never>?
     /// The newest model change seen that Undo or Redo can reach, for the
     /// session shown.
     private var latestModelRevision: Int?
@@ -192,6 +264,13 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.findBarPosition = .aboveContent
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(liveScrollPositionChanged(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
     }
 
     func update(
@@ -201,11 +280,22 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         speakerNames: [String],
         highlights: [SpeakerHighlight],
         modelUndo: TranscriptModelAction? = nil,
-        modelRedo: TranscriptModelAction? = nil
+        modelRedo: TranscriptModelAction? = nil,
+        livePresentation: LiveTranscriptPresentation? = nil
     ) {
+        isUpdatingPresentation = true
+        defer { isUpdatingPresentation = false }
+        let isNewDocument = !hasDocument || documentID != self.documentID
+        let textChanged = text != syncedText
+        let presentationChanged = livePresentation != self.livePresentation
+        if isNewDocument || (livePresentation != nil && self.livePresentation == nil) {
+            followsLiveTranscript = true
+        }
+        // Live text is selectable, but can never become an editable draft.
+        let isEditable = isEditable && livePresentation == nil
         if textView.isEditable != isEditable { textView.isEditable = isEditable }
-        undoManager.modelUndo = modelUndo
-        undoManager.modelRedo = modelRedo
+        undoManager.modelUndo = livePresentation == nil ? modelUndo : nil
+        undoManager.modelRedo = livePresentation == nil ? modelRedo : nil
         let modelRevision = [modelUndo?.revision, modelRedo?.revision].compactMap({ $0 }).max()
         if !hasDocument || documentID != self.documentID {
             // A change made before this session was shown here is not new:
@@ -242,10 +332,19 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
             pendingExternalText = text
             compositionEnded()
         } else {
-            applyExternalText(text)
+            applyExternalText(text, livePresentation: livePresentation)
             needsHighlightRefresh = true
         }
+        self.livePresentation = livePresentation
         if needsHighlightRefresh { refreshHighlights() }
+        if presentationChanged || textChanged || isNewDocument { refreshLiveStyles() }
+        if livePresentation != nil, followsLiveTranscript, !hasSelection,
+           textChanged || isNewDocument {
+            followLiveTranscript()
+        } else if livePresentation == nil {
+            liveScrollTask?.cancel()
+            liveScrollTask = nil
+        }
     }
 
     /// Whether a responder is part of this editor, as its find bar's field is.
@@ -259,7 +358,71 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     func tearDown() {
         highlightTask?.cancel()
         compositionTask?.cancel()
+        liveScrollTask?.cancel()
+        NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
         textView.onCompositionEnded = nil
+    }
+
+    // MARK: Live presentation
+
+    private var hasSelection: Bool {
+        textView.selectedRanges.contains { $0.rangeValue.length > 0 }
+    }
+
+    private var isAtBottom: Bool {
+        textView.bounds.maxY - scrollView.contentView.documentVisibleRect.maxY <= 1
+    }
+
+    @objc private func liveScrollPositionChanged(_ notification: Notification) {
+        guard livePresentation != nil, !isUpdatingPresentation, liveScrollTask == nil else { return }
+        followsLiveTranscript = !hasSelection && isAtBottom
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        guard livePresentation != nil, !isUpdatingPresentation else { return }
+        if hasSelection {
+            followsLiveTranscript = false
+        } else if liveScrollTask == nil {
+            // AppKit can report the initial caret after the view update.
+            // It must not cancel the first scroll, which waits for layout.
+            followsLiveTranscript = isAtBottom
+        }
+    }
+
+    private func followLiveTranscript() {
+        liveScrollTask?.cancel()
+        // The representable can receive text before SwiftUI gives it a size.
+        // Follow on the next main-actor turn, after layout, without treating
+        // our scroll as user input.
+        liveScrollTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            defer { self.liveScrollTask = nil }
+            guard self.livePresentation != nil, self.followsLiveTranscript, !self.hasSelection else { return }
+            self.isUpdatingPresentation = true
+            defer { self.isUpdatingPresentation = false }
+            self.scrollView.layoutSubtreeIfNeeded()
+            if let container = self.textView.textContainer {
+                self.textView.layoutManager?.ensureLayout(for: container)
+            }
+            self.textView.scrollToEndOfDocument(nil)
+        }
+    }
+
+    private func refreshLiveStyles() {
+        guard let layoutManager = textView.layoutManager else { return }
+        let fullRange = NSRange(location: 0, length: textStorage.length)
+        layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
+        guard let livePresentation else { return }
+        for entry in livePresentation.entries {
+            layoutManager.addTemporaryAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, forCharacterRange: entry.timestampRange)
+            if entry.isTentativeSpeaker {
+                layoutManager.addTemporaryAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, forCharacterRange: entry.speakerRange)
+            }
+            if entry.isUncertain || !entry.isFinal {
+                let color: NSColor = entry.isUncertain ? .systemOrange : .tertiaryLabelColor
+                layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: entry.bodyRange)
+            }
+        }
     }
 
     // MARK: Text
@@ -300,7 +463,7 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     /// The change is not undoable: it goes with a change to the session's
     /// speaker names that undo cannot reach (see the type's documentation).
     /// Earlier steps go too, since they record ranges of the text before it.
-    private func applyExternalText(_ newText: String) {
+    private func applyExternalText(_ newText: String, livePresentation: LiveTranscriptPresentation? = nil) {
         // A copy: `textStorage.string as NSString` is the storage's own
         // mutable string, which the replacement below changes, and the
         // placement still reads the old text when it places the scroll
@@ -308,10 +471,16 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         let current = NSString(string: textStorage.string)
         let change = Self.changedRanges(from: current, to: newText as NSString)
         let replacement = (newText as NSString).substring(with: change.new)
-        let placement = TextPlacement(from: current, to: newText as NSString)
+        let fallback = TextPlacement(from: current, to: newText as NSString)
+        let livePlacement = self.livePresentation.flatMap { old in
+            livePresentation.map { LiveTextPlacement(from: old, to: $0) }
+        }
+        func place(_ index: Int, isSelectionEnd: Bool = false) -> Int {
+            livePlacement?.place(index, isSelectionEnd: isSelectionEnd) ?? fallback.place(index)
+        }
         let selection = textView.selectedRanges.map(\.rangeValue).map { range -> NSValue in
-            let start = placement.place(range.location)
-            let end = max(start, placement.place(NSMaxRange(range)))
+            let start = place(range.location)
+            let end = max(start, place(NSMaxRange(range), isSelectionEnd: true))
             return NSValue(range: NSRange(location: start, length: end - start))
         }
         let anchor = visibleAnchor()
@@ -335,7 +504,7 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         textView.breakUndoCoalescing()
         textView.selectedRanges = selection
         if let anchor {
-            scroll(toAnchor: placement.place(anchor.index), offset: anchor.offset)
+            scroll(toAnchor: place(anchor.index), offset: anchor.offset)
         }
         syncedText = newText
         pendingExternalText = nil
@@ -510,6 +679,7 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         shouldChangeTextIn affectedCharRange: NSRange,
         replacementString: String?
     ) -> Bool {
+        if livePresentation != nil, !isApplyingExternalText { return false }
         if !isApplyingExternalText, let replacementString {
             lastEdit = (
                 affectedCharRange.location,
@@ -644,6 +814,166 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         guard textView.validateUserInterfaceItem(item) else { return false }
         textView.performTextFinderAction(item)
         return true
+    }
+}
+
+/// Stable segments retain their own selection and scroll anchors even when
+/// an update changes several earlier lines and inserts new ones. Replaced
+/// provisional segments are matched in groups covering the same audio, since
+/// a decoder revision can split or merge them as well as change their IDs.
+struct LiveTextPlacement {
+    private let old: LiveTranscriptPresentation
+    private let new: LiveTranscriptPresentation
+    private let newEntries: [UUID: LiveTranscriptPresentation.Entry]
+    private let replacedOldEntries: [LiveTranscriptPresentation.Entry]
+    private let replacedEntries: [LiveTranscriptPresentation.Entry]
+    private let fallback: TextPlacement
+
+    init(from old: LiveTranscriptPresentation, to new: LiveTranscriptPresentation) {
+        self.old = old
+        self.new = new
+        let newEntries = Dictionary(new.entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        self.newEntries = newEntries
+        let oldIDs = Set(old.entries.map(\.id))
+        replacedOldEntries = old.entries.filter { newEntries[$0.id] == nil }
+        replacedEntries = new.entries.filter { !oldIDs.contains($0.id) }
+        fallback = TextPlacement(from: old.text as NSString, to: new.text as NSString)
+    }
+
+    func place(_ location: Int, isSelectionEnd: Bool = false) -> Int {
+        let oldText = old.text as NSString
+        let newText = new.text as NSString
+        let location = min(max(location, 0), oldText.length)
+        let placed: Int
+        if let entry = old.entries.first(where: { location >= $0.range.location && location <= NSMaxRange($0.range) }),
+           let ranges = matchingRanges(for: entry) {
+            let placement = LiveTextAlignment(
+                from: oldText.substring(with: ranges.old),
+                to: newText.substring(with: ranges.new)
+            )
+            placed = ranges.new.location + placement.place(location - ranges.old.location, isSelectionEnd: isSelectionEnd)
+        } else {
+            placed = fallback.place(location)
+        }
+        let bounded = min(max(placed, 0), newText.length)
+        // Never leave an endpoint in the middle of an emoji or a composed
+        // character when a provisional phrase is rewritten beneath it.
+        return bounded < newText.length ? newText.rangeOfComposedCharacterSequence(at: bounded).location : bounded
+    }
+
+    private func matchingRanges(for entry: LiveTranscriptPresentation.Entry) -> (old: NSRange, new: NSRange)? {
+        if let sameSegment = newEntries[entry.id] { return (entry.range, sameSegment.range) }
+        // Follow overlap in both directions: one old segment can become
+        // several new ones, and several old segments can become one new one.
+        var oldGroup = [entry]
+        var newGroup: [LiveTranscriptPresentation.Entry] = []
+        var oldIDs: Set<UUID> = [entry.id]
+        var newIDs: Set<UUID> = []
+        var previousCount = -1
+        while oldGroup.count + newGroup.count != previousCount {
+            previousCount = oldGroup.count + newGroup.count
+            for candidate in replacedEntries where candidate.source == entry.source && !newIDs.contains(candidate.id) {
+                if oldGroup.contains(where: { overlap($0, candidate) > 0 }) {
+                    newGroup.append(candidate)
+                    newIDs.insert(candidate.id)
+                }
+            }
+            for candidate in replacedOldEntries where candidate.source == entry.source && !oldIDs.contains(candidate.id) {
+                if newGroup.contains(where: { overlap(candidate, $0) > 0 }) {
+                    oldGroup.append(candidate)
+                    oldIDs.insert(candidate.id)
+                }
+            }
+        }
+        guard let oldRange = spanningRange(oldGroup), let newRange = spanningRange(newGroup) else { return nil }
+        return (oldRange, newRange)
+    }
+
+    private func spanningRange(_ entries: [LiveTranscriptPresentation.Entry]) -> NSRange? {
+        guard let first = entries.first else { return nil }
+        return entries.dropFirst().reduce(first.range) { NSUnionRange($0, $1.range) }
+    }
+
+    private func overlap(_ lhs: LiveTranscriptPresentation.Entry, _ rhs: LiveTranscriptPresentation.Entry) -> TimeInterval {
+        max(0, min(lhs.endOffset, rhs.endOffset) - max(lhs.startOffset, rhs.startOffset))
+    }
+}
+
+/// Aligns every unchanged character run, so edits on both sides of a selected
+/// word cannot move its endpoints into unrelated text. Character offsets are
+/// converted to UTF-16 only after diffing to keep composed characters intact.
+private struct LiveTextAlignment {
+    private struct Match {
+        let old: NSRange
+        let new: NSRange
+    }
+
+    private let matches: [Match]
+    private let oldLength: Int
+    private let newLength: Int
+
+    init(from old: String, to new: String) {
+        let oldCharacters = Array(old)
+        let newCharacters = Array(new)
+        let difference = newCharacters.difference(from: oldCharacters)
+        var removals: Set<Int> = []
+        var insertions: Set<Int> = []
+        for change in difference {
+            switch change {
+            case let .remove(offset, _, _): removals.insert(offset)
+            case let .insert(offset, _, _): insertions.insert(offset)
+            }
+        }
+        var oldIndex = 0
+        var newIndex = 0
+        var oldOffset = 0
+        var newOffset = 0
+        var matches: [Match] = []
+        while oldIndex < oldCharacters.count || newIndex < newCharacters.count {
+            if removals.contains(oldIndex) {
+                oldOffset += String(oldCharacters[oldIndex]).utf16.count
+                oldIndex += 1
+            } else if insertions.contains(newIndex) {
+                newOffset += String(newCharacters[newIndex]).utf16.count
+                newIndex += 1
+            } else if oldIndex < oldCharacters.count, newIndex < newCharacters.count {
+                let oldLength = String(oldCharacters[oldIndex]).utf16.count
+                let newLength = String(newCharacters[newIndex]).utf16.count
+                matches.append(Match(
+                    old: NSRange(location: oldOffset, length: oldLength),
+                    new: NSRange(location: newOffset, length: newLength)
+                ))
+                oldOffset += oldLength
+                newOffset += newLength
+                oldIndex += 1
+                newIndex += 1
+            } else {
+                break
+            }
+        }
+        self.matches = matches
+        oldLength = oldOffset
+        newLength = newOffset
+    }
+
+    func place(_ location: Int, isSelectionEnd: Bool) -> Int {
+        let location = min(max(location, 0), oldLength)
+        let previous = matches.last { NSMaxRange($0.old) <= location }
+        if isSelectionEnd, let previous, NSMaxRange(previous.old) == location {
+            // An insertion immediately after the selected word stays outside
+            // the selection; one immediately before its start stays before it.
+            return NSMaxRange(previous.new)
+        }
+        if let match = matches.first(where: { NSLocationInRange(location, $0.old) }) {
+            return match.new.location + min(location - match.old.location, match.new.length)
+        }
+        let next = matches.first { $0.old.location >= location }
+        let oldStart = previous.map { NSMaxRange($0.old) } ?? 0
+        let newStart = previous.map { NSMaxRange($0.new) } ?? 0
+        let oldEnd = next?.old.location ?? oldLength
+        let newEnd = next?.new.location ?? newLength
+        if location == oldEnd { return newEnd }
+        return newStart + min(location - oldStart, newEnd - newStart)
     }
 }
 

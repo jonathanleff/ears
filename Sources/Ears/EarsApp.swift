@@ -656,43 +656,18 @@ private struct MainWindow: View {
                 description: Text(model.isRecording ? "Speech will appear here as it stabilizes." : "Start a recording or choose a saved transcript.")
             )
         } else {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(model.visibleSegments) { segment in
-                            HStack(alignment: .top, spacing: 12) {
-                                Text(TranscriptFormatter.timestamp(segment.startOffset))
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                                Text(TranscriptFormatter.displayName(
-                                    for: segment,
-                                    diarizationEnabled: true,
-                                    diarizedSources: model.currentSession?.captureTopology.diarizedSources ?? [.others],
-                                    microphoneLabel: model.currentSession.map(TranscriptFormatter.microphoneFallbackLabel(for:))
-                                ))
-                                    .fontWeight(.semibold)
-                                    .foregroundStyle(segment.speakerAssignment?.isTentative == true ? .secondary : .primary)
-                                    .frame(width: 90, alignment: .leading)
-                                if segment.confidence == .low || segment.speakerAssignment?.confidence == .low {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.orange)
-                                        .accessibilityLabel("Uncertain transcription or speaker")
-                                    Text(segment.text)
-                                        .foregroundStyle(.orange)
-                                } else {
-                                    Text(segment.text).foregroundStyle(segment.isFinal ? .primary : .tertiary)
-                                }
-                                Spacer()
-                            }
-                            .id(segment.id)
-                        }
-                    }
-                    .padding()
-                }
-                .onChange(of: model.visibleSegments.count) { _, _ in
-                    if let id = model.visibleSegments.last?.id { proxy.scrollTo(id, anchor: .bottom) }
-                }
-            }
+            let live = LiveTranscriptPresentation(segments: model.visibleSegments, session: model.currentSession)
+            TranscriptTextEditor(
+                text: live.text,
+                documentID: model.currentSession?.id,
+                isEditable: false,
+                speakerNames: [],
+                highlights: [],
+                findController: findController,
+                livePresentation: live,
+                onEdit: { _ in }
+            )
+            .padding(8)
         }
     }
 
