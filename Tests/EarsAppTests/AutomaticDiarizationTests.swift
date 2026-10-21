@@ -104,6 +104,7 @@ private func makeModel(
     return AppModel(
         sessionStore: store,
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in AutomaticNoOpCoachingProvider() },
         finalizeTranscript: { _, _, _ in
             TranscriptionFinalization(segments: segments, usedAuthoritativePass: true, warning: nil, latencies: [:])
@@ -296,6 +297,7 @@ private func finalize(_ model: AppModel, _ session: TranscriptSession, recovery:
 @Test func coachingWaitsForTheUserOnASharedMicrophone() {
     let model = AppModel(
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in AutomaticNoOpCoachingProvider() }
     )
     func room(_ id: String, at start: TimeInterval) -> TranscriptSegment {

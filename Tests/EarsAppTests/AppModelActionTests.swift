@@ -8,6 +8,7 @@ import Testing
 @Test func appModelCoachingIsOffPerSessionAndClearRevokesConsent() async {
     let model = AppModel(
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
     )
     model.currentSession = TranscriptSession(status: .recording)
@@ -28,6 +29,7 @@ import Testing
 @Test func coachingCannotBeEnabledBeforeRecordingPersistenceIsReady() {
     let model = AppModel(
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
     )
     model.currentSession = TranscriptSession(status: .recording)
@@ -44,6 +46,7 @@ import Testing
 @Test func consentCannotEnableCoachingForAReplacementSession() {
     let model = AppModel(
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
     )
     let consentedSession = TranscriptSession(status: .ready)
@@ -82,6 +85,7 @@ import Testing
     let model = AppModel(
         sessionStore: store,
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
     )
     model.currentSession = session
@@ -117,6 +121,7 @@ import Testing
     let model = AppModel(
         sessionStore: store,
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in AppModelNoOpCoachingProvider() }
     )
     model.currentSession = session
@@ -148,6 +153,7 @@ import Testing
     let provider = AppModelSuspendedCoachingProvider()
     let model = AppModel(
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in provider }
     )
     let first = TranscriptSession(
@@ -426,4 +432,24 @@ private actor AppModelSuspendedCoachingProvider: CoachingProviding {
         context: CallContext(participantNames: ["Ada"])
     ))
     #expect(try await store.loadTemplates().map(\.name) == ["Recovered"])
+}
+
+@MainActor
+@Test func disabledCoachingFeatureRefusesProviderCreation() {
+    let model = AppModel(
+        automaticallyBootstrap: false,
+        coachingFeatureEnabled: false,
+        coachingProviderFactory: { _ in
+            Issue.record("Disabled coaching must not create a provider")
+            return AppModelNoOpCoachingProvider()
+        }
+    )
+    model.currentSession = TranscriptSession(status: .recording)
+    model.state = .recording
+    #expect(!model.canEnableCoaching)
+    model.enableCoaching()
+    model.resumeCoaching()
+    model.regenerateCoaching()
+    #expect(model.coachingMode == .disabled)
+    #expect(model.currentSession?.coaching == nil)
 }

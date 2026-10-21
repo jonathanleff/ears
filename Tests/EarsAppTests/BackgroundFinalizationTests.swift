@@ -299,6 +299,7 @@ private actor SuspendedPostCallProvider: CoachingProviding {
     let provider = SuspendedPostCallProvider()
     let model = AppModel(
         sessionStore: store, automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in provider },
         finalizeTranscript: { transcriber, _, _ in try await inference.run(transcriber) }
     )
@@ -351,6 +352,7 @@ func clearingOrDeletingBackgroundCoachingRejectsLateProviderResult(delete: Bool)
     let provider = SuspendedPostCallProvider()
     let model = AppModel(
         sessionStore: store, automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in provider },
         finalizeTranscript: { transcriber, _, _ in try await inference.run(transcriber) }
     )
@@ -431,6 +433,7 @@ func clearingOrDeletingBackgroundCoachingRejectsLateProviderResult(delete: Bool)
     let provider = SuspendedPostCallProvider()
     let model = AppModel(
         sessionStore: store, automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in provider },
         finalizeTranscript: { transcriber, _, _ in try await inference.run(transcriber) }
     )

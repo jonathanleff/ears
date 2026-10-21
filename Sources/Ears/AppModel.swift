@@ -334,8 +334,11 @@ final class AppModel: ObservableObject {
     var coachingRecord: CoachingRecord? { currentSession?.coaching }
     var isInPersonSession: Bool { currentSession?.captureTopology == .inPerson }
     var coachingUnavailableReason: String? { currentSession?.coachingUnavailableReason }
+    let coachingFeatureEnabled: Bool
+
     var canEnableCoaching: Bool {
-        currentSession != nil
+        coachingFeatureEnabled
+            && currentSession != nil
             && coachingUnavailableReason == nil
             && (state == .recording || state == .ready)
             && !isClearingCoaching
@@ -576,6 +579,7 @@ final class AppModel: ObservableObject {
         contextTemplateStore: CallContextTemplateStore = CallContextTemplateStore(),
         automaticallyBootstrap: Bool = true,
         persistTranscriptEdits: (@Sendable (UUID, String) async throws -> TranscriptSession)? = nil,
+        coachingFeatureEnabled: Bool = UserDefaults.standard.bool(forKey: "EarsCoachingEnabled"),
         coachingProviderFactory: ((URL) -> any CoachingProviding)? = nil,
         finalizeTranscript: (@MainActor (LocalTranscriptionService, URL?, URL?) async throws -> TranscriptionFinalization)? = nil,
         diarizationBackend: (@Sendable () -> any SpeakerDiarizationBackend)? = nil,
@@ -585,6 +589,7 @@ final class AppModel: ObservableObject {
         ingestLiveChunk: (@MainActor (LocalTranscriptionService, AudioChunk) async throws -> [TranscriptSegment]?)? = nil,
         hasMicrophonePermission: (@MainActor () -> Bool)? = nil
     ) {
+        self.coachingFeatureEnabled = coachingFeatureEnabled
         store = sessionStore
         self.capture = capture ?? AudioCaptureService()
         self.loadTranscriptionModel = loadTranscriptionModel ?? { transcriber, modelFolder in

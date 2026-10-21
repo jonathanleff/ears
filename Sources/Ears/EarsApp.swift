@@ -366,8 +366,10 @@ private struct MainWindow: View {
             AppliedCallContextSheet(appliedContext: request.appliedContext)
         }
         .inspector(isPresented: $isCoachingInspectorPresented) {
-            CoachingInspector(model: model)
-                .inspectorColumnWidth(min: 300, ideal: 360, max: 440)
+            if model.coachingFeatureEnabled {
+                CoachingInspector(model: model)
+                    .inspectorColumnWidth(min: 300, ideal: 360, max: 440)
+            }
         }
         .focusedSceneValue(\.transcriptFindController, canFindInTranscript ? findController : nil)
         .onChange(of: model.currentSession?.id) { _, _ in
@@ -531,28 +533,30 @@ private struct MainWindow: View {
             }
             Spacer()
             Text(model.statusMessage).foregroundStyle(.secondary).lineLimit(1)
-            VStack(alignment: .trailing, spacing: 1) {
-                Text("Next call")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text(model.nextCallContextSummary)
-                    .font(.caption)
-                    .lineLimit(1)
-                    .frame(maxWidth: 190, alignment: .trailing)
+            if model.coachingFeatureEnabled {
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("Next call")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(model.nextCallContextSummary)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .frame(maxWidth: 190, alignment: .trailing)
+                }
+                Button("Context…") {
+                    model.setContextEditorPresented(true)
+                    isContextEditorPresented = true
+                }
+                    .disabled(!model.canStart)
+                    .help("Set names, terminology, and goals for the next call")
+                Button {
+                    isCoachingInspectorPresented.toggle()
+                } label: {
+                    Label("Coaching", systemImage: "sparkles")
+                }
+                .disabled(model.currentSession == nil)
+                .help("Show live suggestions and post-call analysis")
             }
-            Button("Context…") {
-                model.setContextEditorPresented(true)
-                isContextEditorPresented = true
-            }
-                .disabled(!model.canStart)
-                .help("Set names, terminology, and goals for the next call")
-            Button {
-                isCoachingInspectorPresented.toggle()
-            } label: {
-                Label("Coaching", systemImage: "sparkles")
-            }
-            .disabled(model.currentSession == nil)
-            .help("Show live suggestions and post-call analysis")
             Button(model.isRecording ? "Stop" : "Start") { model.toggleRecording() }
                 .buttonStyle(.borderedProminent)
                 .tint(model.isRecording ? .red : .accentColor)
@@ -620,7 +624,7 @@ private struct MainWindow: View {
                                     )
                                 }
                             }
-                            if let appliedContext = model.currentSession?.appliedCallContext {
+                            if model.coachingFeatureEnabled, let appliedContext = model.currentSession?.appliedCallContext {
                                 if !speakerIDs.isEmpty { Divider().frame(height: 20) }
                                 Button {
                                     viewedCallContext = ViewedCallContextRequest(appliedContext: appliedContext)
@@ -1862,28 +1866,30 @@ private struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Section("Claude coaching") {
-                TextField("Claude executable", text: $model.claudeExecutablePath)
-                    .font(.body.monospaced())
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityHint("Enter the full path to the installed Claude Code executable")
-                HStack {
-                    Label(
-                        model.claudeExecutableAvailable ? "Executable found" : "Executable not found",
-                        systemImage: model.claudeExecutableAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                    )
-                    .foregroundStyle(model.claudeExecutableAvailable ? .green : .orange)
-                    Spacer()
-                    Button("Use Detected Path") {
-                        model.claudeExecutablePath = AppModel.defaultClaudeExecutablePath()
+            if model.coachingFeatureEnabled {
+                Section("Claude coaching") {
+                    TextField("Claude executable", text: $model.claudeExecutablePath)
+                        .font(.body.monospaced())
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityHint("Enter the full path to the installed Claude Code executable")
+                    HStack {
+                        Label(
+                            model.claudeExecutableAvailable ? "Executable found" : "Executable not found",
+                            systemImage: model.claudeExecutableAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .foregroundStyle(model.claudeExecutableAvailable ? .green : .orange)
+                        Spacer()
+                        Button("Use Detected Path") {
+                            model.claudeExecutablePath = AppModel.defaultClaudeExecutablePath()
+                        }
                     }
+                    TextField("Model alias or full ID (optional)", text: $model.claudeModel)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityHint("Leave empty to use the Claude Code CLI default model")
+                    Text("Coaching is always off for a new call. Enabling it shows a consent sheet before finalized transcript text or call context is sent through Claude Code to its configured model provider. Ears uses the CLI's existing authentication and stores no provider credentials.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                TextField("Model alias or full ID (optional)", text: $model.claudeModel)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityHint("Leave empty to use the Claude Code CLI default model")
-                Text("Coaching is always off for a new call. Enabling it shows a consent sheet before finalized transcript text or call context is sent through Claude Code to its configured model provider. Ears uses the CLI's existing authentication and stores no provider credentials.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             Section("Permissions") {
                 LabeledContent("Microphone", value: PermissionManager.hasMicrophonePermission ? "Granted" : "Required")

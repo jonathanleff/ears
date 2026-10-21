@@ -110,6 +110,7 @@ private func makeModel(
     return AppModel(
         sessionStore: store,
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in InPersonNoOpCoachingProvider() },
         finalizeTranscript: { _, _, _ in
             TranscriptionFinalization(segments: segments, usedAuthoritativePass: true, warning: nil, latencies: [:])
@@ -356,12 +357,12 @@ private func finalize(_ model: AppModel, _ session: TranscriptSession, recovery:
 @Test func diarizationEnginePreferencePersistsAndDefaultsToSortformer() {
     UserDefaults.standard.removeObject(forKey: preferenceKey)
     defer { UserDefaults.standard.removeObject(forKey: preferenceKey) }
-    let first = AppModel(automaticallyBootstrap: false, coachingProviderFactory: { _ in InPersonNoOpCoachingProvider() })
+    let first = AppModel(automaticallyBootstrap: false, coachingFeatureEnabled: true, coachingProviderFactory: { _ in InPersonNoOpCoachingProvider() })
     #expect(first.preferredDiarizationEngine == .sortformerHybrid)
 
     first.preferredDiarizationEngine = .fluidAudioVBx
 
-    let second = AppModel(automaticallyBootstrap: false, coachingProviderFactory: { _ in InPersonNoOpCoachingProvider() })
+    let second = AppModel(automaticallyBootstrap: false, coachingFeatureEnabled: true, coachingProviderFactory: { _ in InPersonNoOpCoachingProvider() })
     #expect(second.preferredDiarizationEngine == .fluidAudioVBx)
 }
 
@@ -449,6 +450,7 @@ private func finalize(_ model: AppModel, _ session: TranscriptSession, recovery:
 @Test func coachingCannotBeEnabledForInPersonSessions() {
     let model = AppModel(
         automaticallyBootstrap: false,
+        coachingFeatureEnabled: true,
         coachingProviderFactory: { _ in InPersonNoOpCoachingProvider() }
     )
     model.currentSession = TranscriptSession(status: .recording, captureTopology: .inPerson, expectedSpeakerCount: 3)
