@@ -2,9 +2,23 @@
 
 Reviewed October 29, 2026 against `0a0102d` and all fetched branch, tag, and PR-head
 history. **The repository must remain private until the historical privacy cleanup
-is complete.** The owner chose to preserve history and plan a cleanup, rather than
-publish a fresh snapshot. No history rewrite, force push, visibility change, or
-GitHub-content edit has been performed by this preparation work.
+is complete.** The owner authorized the history-preserving cleanup. On October 29, 2026:
+
+- Rewrote and verified the history in an isolated mirror, then atomically updated
+  all nine existing GitHub branches and four tags using explicit lease checks.
+- Removed private fixture text, quoted examples, meeting labels, and private
+  author/committer email variants. Preserved the development history and dates.
+- Checked every rewritten commit tree against the intended transformations.
+  Secret and privacy scans passed. Five affected tests passed at both the current
+  tip and the sanitized historical fixture-introduction snapshot.
+- Sanitized PR #16's description and synchronized all five local worktrees.
+- Left signed release assets unchanged; retained a private backup and revision map
+  outside the repository.
+
+**Publication is blocked on GitHub-held copies:** all 32 read-only PR-head refs
+still point to their old commits, and GitHub's API still serves the original
+sensitive fixture commit. GitHub Support must remove the relevant retained refs
+and cached views before changing visibility. The repository remains private.
 
 ## Scope and results
 
@@ -33,11 +47,11 @@ by changing this repository's visibility.
 
 | Finding | Location | Action |
 | --- | --- | --- |
-| Real conversation text, a personal name, and a session identifier in regression data | `Tests/EarsCoreTests/Fixtures/StitchingFixture.swift`, introduced in `63736fc`; related examples in `TranscriptStitchingTests.swift` | Current files now use synthetic tokens and omit the session identity. Historical copies remain. |
-| Conversation-derived example wording | Historical `Sources/EarsCore/TranscriptReconciler.swift` and `Docs/TranscriptionValidation.md`; PR #16 description | Removed from current source/documentation. PR description and history still need cleanup. |
-| Meeting titles in benchmark notes | Historical `Docs/DiarizationValidation.md` | Current development document uses generic experiment labels. Historical versions remain. |
-| Personal/work email addresses and local hostname | Author/committer metadata | Plan to replace the owner's private email variants with their existing GitHub noreply address; keep attribution and dates. No metadata rewritten yet. |
-| Other short natural-language regression examples with uncertain provenance | `Tests/EarsCoreTests/TranscriptionConfidenceTests.swift` | No identifying detail found, but include these in the historical fixture review before publication. |
+| Real conversation text, a personal name, and a session identifier in regression data | `Tests/EarsCoreTests/Fixtures/StitchingFixture.swift`, introduced in `63736fc`; related examples in `TranscriptStitchingTests.swift` | Current files now use synthetic tokens and omit the session identity. Branch/tag history is sanitized; GitHub-held PR copies still need removal. |
+| Conversation-derived example wording | Historical `Sources/EarsCore/TranscriptReconciler.swift` and `Docs/TranscriptionValidation.md`; PR #16 description | Removed from current source/documentation. PR description and branch/tag history are sanitized; retained PR diff copies remain. |
+| Meeting titles in benchmark notes | Historical `Docs/DiarizationValidation.md` | Current development document uses generic experiment labels. Historical branch/tag versions are sanitized. |
+| Personal/work email addresses and local hostname | Author/committer metadata | Replaced the owner's private email variants with their existing GitHub noreply address; attribution and dates remain. |
+| Other short natural-language regression examples with uncertain provenance | `Tests/EarsCoreTests/TranscriptionConfidenceTests.swift` | Replaced with synthetic samples throughout branch/tag history as a precaution; regression tests pass. |
 
 The synthetic stitching data preserves repeated-token identity, token counts,
 sentence punctuation, timing, and speaker ranges. Its three affected regression tests pass,
@@ -46,7 +60,7 @@ including the case parameterized with and without word timings. No app behavior 
 The ordinary bundle identifier, public GitHub username, Apple signing team identifier,
 and certificate display name are identifiers, not private signing credentials.
 
-## Planned history-preserving cleanup
+## Cleanup procedure (steps 1–4 complete; GitHub cleanup pending)
 
 1. Finish and review the current-file preparation. Pause merges while rewriting;
    make a private backup and a separate disposable mirror. Record all branch/tag tips
