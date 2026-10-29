@@ -29,7 +29,7 @@ The app was not installed or launched, and no live microphone or system-audio ca
 
 Keep TSK-183, TSK-185, and TSK-187 open until these checks are performed:
 
-1. **Insertion:** select an application/control that rejects AX selected-text insertion. Confirm clipboard fallback inserts once, restores prior contents, respects a subsequent user copy, and gives actionable feedback with Accessibility permission denied.
+1. **Insertion (retired October 2026):** insertion into other applications and its Accessibility permission requirement have been removed. The historical TS-183 evidence above remains a record of the September build; its live insertion acceptance check no longer applies.
 2. **Stereo capture:** play known left-only and right-only speech on a real device. Confirm both appear in live input and recovered audio/transcription. Repeat with a mono input and a format change.
 3. **Recording lifecycle:** while a test recording is active, force an unrelated interrupted-session deletion or rename to fail using disposable test storage. Confirm Stop remains available, Start stays disabled, session identity remains unchanged, and live transcript/checkpoints continue. Stop normally and confirm the saved transcript.
 

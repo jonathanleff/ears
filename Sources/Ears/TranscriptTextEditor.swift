@@ -112,6 +112,7 @@ struct TranscriptTextEditor: NSViewRepresentable {
     var modelUndo: TranscriptModelAction?
     var modelRedo: TranscriptModelAction?
     var livePresentation: LiveTranscriptPresentation? = nil
+    var fontSize: Double = Double(NSFont.systemFontSize)
     let onEdit: (String) -> Void
 
     func makeCoordinator() -> TranscriptEditorCoordinator {
@@ -135,7 +136,8 @@ struct TranscriptTextEditor: NSViewRepresentable {
             highlights: highlights,
             modelUndo: modelUndo,
             modelRedo: modelRedo,
-            livePresentation: livePresentation
+            livePresentation: livePresentation,
+            fontSize: fontSize
         )
     }
 
@@ -176,7 +178,7 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     var onEdit: (String) -> Void = { _ in }
 
     private let textStorage: NSTextStorage
-    private let baseAttributes: [NSAttributedString.Key: Any]
+    private var baseAttributes: [NSAttributedString.Key: Any]
     private var hasDocument = false
     private var documentID: UUID?
     /// The text the model and the editor last agreed on.
@@ -200,6 +202,8 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
     override init() {
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.lineBreakMode = .byWordWrapping
+        paragraphStyle.paragraphSpacing = 5
+        paragraphStyle.lineSpacing = 2
         baseAttributes = [
             .font: Self.font,
             .foregroundColor: NSColor.textColor,
@@ -281,10 +285,12 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
         highlights: [SpeakerHighlight],
         modelUndo: TranscriptModelAction? = nil,
         modelRedo: TranscriptModelAction? = nil,
-        livePresentation: LiveTranscriptPresentation? = nil
+        livePresentation: LiveTranscriptPresentation? = nil,
+        fontSize: Double = Double(NSFont.systemFontSize)
     ) {
         isUpdatingPresentation = true
         defer { isUpdatingPresentation = false }
+        applyFontSize(fontSize)
         let isNewDocument = !hasDocument || documentID != self.documentID
         let textChanged = text != syncedText
         let presentationChanged = livePresentation != self.livePresentation
@@ -345,6 +351,19 @@ final class TranscriptEditorCoordinator: NSObject, NSTextViewDelegate {
             liveScrollTask?.cancel()
             liveScrollTask = nil
         }
+    }
+
+    /// Presentation-only: changing size must not change text, selection, or undo.
+    private func applyFontSize(_ requestedSize: Double) {
+        guard !textView.hasMarkedText() else { return }
+        let size = requestedSize.isFinite ? min(24, max(11, requestedSize)) : Double(NSFont.systemFontSize)
+        let font = NSFont.monospacedSystemFont(ofSize: CGFloat(size), weight: .regular)
+        guard baseAttributes[.font] as? NSFont != font else { return }
+        isApplyingExternalText = true
+        defer { isApplyingExternalText = false }
+        baseAttributes[.font] = font
+        textStorage.addAttribute(.font, value: font, range: NSRange(location: 0, length: textStorage.length))
+        textView.typingAttributes = baseAttributes
     }
 
     /// Whether a responder is part of this editor, as its find bar's field is.

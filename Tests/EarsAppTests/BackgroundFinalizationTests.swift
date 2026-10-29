@@ -415,12 +415,22 @@ func clearingOrDeletingBackgroundCoachingRejectsLateProviderResult(delete: Bool)
     inference.succeed(0, text: "Fallback transcript", warning: "Authoritative transcript pass failed")
     await finishing.value
     #expect(model.finalizationWarnings[first.id]?.contains("Authoritative transcript pass failed") == true)
+    #expect(model.finalizationWarnings[first.id]?.hasPrefix("\(model.title(for: first)):") == false)
     #expect(model.backgroundFinalizationErrors[first.id] == nil)
     #expect(model.currentSession == next)
     #expect(model.statusMessage == "New recording")
     model.state = .ready
     model.selectHistory(try #require(try await store.session(id: first.id)))
-    #expect(model.finalizationWarnings[first.id]?.contains("Authoritative transcript pass failed") == true)
+    let warningBeforeRename = try #require(model.finalizationWarnings[first.id])
+    model.renameSession(try #require(model.currentSession), to: "Renamed meeting")
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while model.statusMessage != "Session renamed", ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(model.title(for: try #require(model.currentSession)) == "Renamed meeting")
+    #expect(model.finalizationWarnings[first.id] == warningBeforeRename)
+    #expect(!warningBeforeRename.contains("First:"))
+    #expect(warningBeforeRename.contains("Authoritative transcript pass failed"))
 }
 
 

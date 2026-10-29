@@ -109,7 +109,7 @@ private struct MenuContent: View {
             showTranscriptWindow()
         }
         .keyboardShortcut("r", modifiers: [.command, .option])
-        .disabled(!model.isRecording && !model.canStart)
+        .disabled(!model.isRecording && !model.canStartRecording)
 
         Button("Show Transcript") { showTranscriptWindow() }
         Divider()
@@ -135,12 +135,12 @@ private struct MainWindow: View {
     @State private var deletionRequest: DeletionRequest?
     @State private var renameRequest: RenameRequest?
     @State private var speakerRenameRequest: SpeakerRenameRequest?
-    @State private var insertionRequest: InsertionRequest?
     @State private var isContextEditorPresented = false
     @State private var viewedCallContext: ViewedCallContextRequest?
     @State private var isCoachingInspectorPresented = false
     @State private var speakerHighlights = SpeakerHighlightSelection()
     @State private var findController = TranscriptFindController()
+    @AppStorage("EarsTranscriptTextSize") private var transcriptTextSize = 14.0
 
     var body: some View {
         NavigationSplitView {
@@ -170,15 +170,6 @@ private struct MainWindow: View {
                             }
                         }
                     }
-                    if !model.finalizationWarnings.isEmpty {
-                        Section("Transcript warnings") {
-                            ForEach(model.finalizationWarnings.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in
-                                Label(model.finalizationWarnings[id] ?? "", systemImage: "exclamationmark.triangle")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                    }
                     Section("History") {
                         if model.searchResults.isEmpty {
                             Text(model.searchQuery.isEmpty ? "No saved transcripts" : "No matching transcripts")
@@ -188,10 +179,18 @@ private struct MainWindow: View {
                             ForEach(model.searchResults) { result in
                                 if let session = model.history.first(where: { $0.id == result.sessionID }) {
                                     VStack(alignment: .leading, spacing: 3) {
-                                        highlightedText(result.title, range: result.titleMatch)
-                                            .lineLimit(2)
+                                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                            highlightedText(result.title, range: result.titleMatch)
+                                                .font(.body.weight(.medium))
+                                                .lineLimit(2)
+                                            if model.finalizationWarnings[session.id] != nil {
+                                                Image(systemName: "exclamationmark.triangle.fill")
+                                                    .foregroundStyle(.orange)
+                                                    .accessibilityLabel("Transcript has a warning")
+                                            }
+                                        }
                                         if model.searchQuery.isEmpty {
-                                            Text("\(session.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(session.segments.count) segments")
+                                            Text(historyMetadata(for: session))
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         } else {
@@ -348,11 +347,6 @@ private struct MainWindow: View {
                 mergeSpeaker(request.speakerID, into: targetID)
             }
         }
-        .sheet(item: $insertionRequest) { request in
-            InsertionDestinationSheet(request: request) { destination in
-                model.insertTranscript(into: destination)
-            }
-        }
         .sheet(isPresented: Binding(
             get: { isContextEditorPresented },
             set: { isPresented in
@@ -370,6 +364,9 @@ private struct MainWindow: View {
                 CoachingInspector(model: model)
                     .inspectorColumnWidth(min: 300, ideal: 360, max: 440)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshRecordingPermissions()
         }
         .focusedSceneValue(\.transcriptFindController, canFindInTranscript ? findController : nil)
         .onChange(of: model.currentSession?.id) { _, _ in
@@ -390,7 +387,6 @@ private struct MainWindow: View {
             && deletionRequest == nil
             && renameRequest == nil
             && speakerRenameRequest == nil
-            && insertionRequest == nil
             && !isContextEditorPresented
             && viewedCallContext == nil
     }
@@ -560,7 +556,7 @@ private struct MainWindow: View {
             Button(model.isRecording ? "Stop" : "Start") { model.toggleRecording() }
                 .buttonStyle(.borderedProminent)
                 .tint(model.isRecording ? .red : .accentColor)
-                .disabled(!model.isRecording && !model.canStart)
+                .disabled(!model.isRecording && !model.canStartRecording)
         }
         .padding()
     }
@@ -582,7 +578,11 @@ private struct MainWindow: View {
     private var transcriptContent: some View {
         if model.state == .ready {
             VStack(spacing: 0) {
-                if !speakerIDs.isEmpty || model.currentSession?.appliedCallContext != nil {
+                if let session = model.currentSession {
+                    transcriptHeader(for: session)
+                    Divider()
+                }
+                if !speakerIDs.isEmpty || (model.coachingFeatureEnabled && model.currentSession?.appliedCallContext != nil) {
                     ScrollView(.horizontal) {
                         HStack(spacing: 8) {
                             if !speakerIDs.isEmpty {
@@ -592,14 +592,6 @@ private struct MainWindow: View {
                                 ))
                                 .toggleStyle(.switch)
                                 .disabled(!model.canToggleDiarization)
-                                if let engine = model.currentSession?.diarizationEngine {
-                                    Text(engine.displayName)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(.secondary.opacity(0.16), in: Capsule())
-                                        .help("Speaker analysis engine that produced these labels")
-                                }
                                 if model.isInPersonSession {
                                     Text("In person")
                                         .font(.caption2.weight(.semibold))
@@ -649,15 +641,18 @@ private struct MainWindow: View {
                     findController: findController,
                     modelUndo: model.speakerChangeUndoAction,
                     modelRedo: model.speakerChangeRedoAction,
+                    fontSize: transcriptTextSize,
                     onEdit: { model.setTranscriptFromEditor($0) }
                 )
                 .padding(8)
             }
+        } else if model.visibleSegments.isEmpty, model.shouldShowRecordingSetup {
+            RecordingSetupView(model: model)
         } else if model.visibleSegments.isEmpty {
             ContentUnavailableView(
                 model.isRecording ? "Listening" : "No Transcript Selected",
                 systemImage: model.isRecording ? "waveform" : "text.bubble",
-                description: Text(model.isRecording ? "Speech will appear here as it stabilizes." : "Start a recording or choose a saved transcript.")
+                description: Text(model.isRecording ? "Speech will appear here as it stabilizes." : "Start a short test recording or choose a saved transcript. macOS may ask for System Audio Recording permission when you start.")
             )
         } else {
             let live = LiveTranscriptPresentation(segments: model.visibleSegments, session: model.currentSession)
@@ -669,10 +664,71 @@ private struct MainWindow: View {
                 highlights: [],
                 findController: findController,
                 livePresentation: live,
+                fontSize: transcriptTextSize,
                 onEdit: { _ in }
             )
             .padding(8)
         }
+    }
+
+    private func historyMetadata(for session: TranscriptSession) -> String {
+        var parts = [session.startedAt.formatted(date: .abbreviated, time: .shortened)]
+        if let endedAt = session.endedAt {
+            parts.append(TranscriptFormatter.timestamp(max(0, endedAt.timeIntervalSince(session.startedAt))))
+        }
+        parts.append("\(session.segments.count) segments")
+        return parts.joined(separator: " · ")
+    }
+
+    private func transcriptHeader(for session: TranscriptSession) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.title(for: session))
+                        .font(.title2.weight(.semibold))
+                        .textSelection(.enabled)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(historyMetadata(for: session))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Menu {
+                    Picker("Text size", selection: $transcriptTextSize) {
+                        Text("Small").tag(12.0)
+                        Text("Medium").tag(14.0)
+                        Text("Large").tag(17.0)
+                        Text("Extra Large").tag(20.0)
+                    }
+                    if let engine = session.diarizationEngine {
+                        Divider()
+                        Text("Speaker analysis: \(engine.displayName)")
+                    }
+                } label: {
+                    Image(systemName: "textformat.size")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("Transcript appearance")
+                .help("Change transcript text size")
+            }
+            if let warning = model.finalizationWarnings[session.id] {
+                Label {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Review this transcript").font(.callout.weight(.semibold))
+                        Text(warning).font(.callout).textSelection(.enabled)
+                    }
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     private func speakerName(_ speakerID: String) -> String {
@@ -745,7 +801,7 @@ private struct MainWindow: View {
                 Text(message).foregroundStyle(.red).lineLimit(2)
             } else if case let .permissionRequired(message) = model.state {
                 Text(message).foregroundStyle(.orange).lineLimit(2)
-                Button("Open Permissions") { model.requestPermissions() }
+                SettingsLink { Text("Recording Settings…") }
             } else if case let .modelUnavailable(message) = model.state {
                 Text(message).foregroundStyle(.orange).lineLimit(2)
                 Button("Download Model") { model.downloadModel() }
@@ -773,15 +829,7 @@ private struct MainWindow: View {
             }
             .disabled(!model.canExport)
             Button("Copy") { model.copyTranscript() }
-                .disabled(!model.canInsert || model.isTranscriptActionInProgress)
-            Button("Insert…") {
-                insertionRequest = InsertionRequest(
-                    destinations: model.insertionDestinations,
-                    suggested: model.suggestedInsertionDestination
-                )
-            }
-                .buttonStyle(.borderedProminent)
-                .disabled(!model.canInsert || model.isTranscriptActionInProgress)
+                .disabled(!model.canCopy || model.isTranscriptActionInProgress)
         }
         .padding()
     }
@@ -1159,77 +1207,9 @@ private struct SpeakerRenameRequest: Identifiable {
     var id: String { speakerID }
 }
 
-private struct InsertionRequest: Identifiable {
-    let id = UUID()
-    let destinations: [InsertionDestination]
-    let suggested: InsertionDestination?
-}
-
 private struct ViewedCallContextRequest: Identifiable {
     let id = UUID()
     let appliedContext: AppliedCallContext
-}
-
-private struct InsertionDestinationSheet: View {
-    let request: InsertionRequest
-    let onInsert: (InsertionDestination) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var selectedID: InsertionDestination.ID?
-
-    init(request: InsertionRequest, onInsert: @escaping (InsertionDestination) -> Void) {
-        self.request = request
-        self.onInsert = onInsert
-        let initial = InsertionDestinationCatalog.preselectedID(
-            in: request.destinations,
-            suggested: request.suggested
-        )
-        _selectedID = State(initialValue: initial)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Choose Insertion Destination").font(.headline)
-            Text("Ears will activate the app you confirm and insert the current editor contents.")
-                .foregroundStyle(.secondary)
-            if request.destinations.isEmpty {
-                ContentUnavailableView(
-                    "No Eligible Applications",
-                    systemImage: "macwindow.badge.xmark",
-                    description: Text("Open the foreground application where you want to insert this transcript, then try again.")
-                )
-            } else {
-                List(request.destinations, selection: $selectedID) { destination in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(destination.name)
-                        Text(destination.bundleIdentifier)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .tag(destination.id)
-                }
-                .frame(minHeight: 180)
-                .accessibilityLabel("Eligible insertion destinations")
-            }
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                Button("Insert") {
-                    guard let selectedDestination else { return }
-                    onInsert(selectedDestination)
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(selectedDestination == nil)
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(20)
-        .frame(width: 480, height: request.destinations.isEmpty ? 330 : 360)
-    }
-
-    private var selectedDestination: InsertionDestination? {
-        request.destinations.first { $0.id == selectedID }
-    }
 }
 
 private struct RenameSessionSheet: View {
@@ -1843,28 +1823,10 @@ private struct SettingsView: View {
     var body: some View {
         Form {
             Section("Local model") {
-                Text(LocalTranscriptionService.modelName).font(.body.monospaced())
-                Text("FluidAudio speaker diarization 0.15.5 (approximately 129 MB) and NVIDIA Sortformer high-context speaker model (approximately 252 MB)")
-                    .font(.caption)
-                if let progress = model.modelProgress {
-                    ProgressView(value: progress) { Text("Downloading…") }
-                } else {
-                    Button("Download and Verify Model") { model.downloadModel() }
-                }
-                Text("Once installed, transcription and speaker analysis run offline. Audio is never uploaded.")
-                    .foregroundStyle(.secondary)
-                Picker("Speaker analysis engine", selection: $model.preferredDiarizationEngine) {
-                    ForEach(DiarizationEngine.allCases, id: \.self) { engine in
-                        Text(engine.displayName).tag(engine)
-                    }
-                }
-                .disabled(model.modelProgress != nil)
-                Text("Sortformer hybrid (default) uses Sortformer speech boundaries with WeSpeaker clustering and treats the in-person speaker count as an upper limit. Standard VBx is FluidAudio's offline clusterer and separates exactly that count. If Sortformer is unavailable, fails, or finds no speech, Ears uses Standard VBx automatically. The choice applies to the next recording.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("Speaker labels can be shown or hidden for each finished transcript without rerunning inference. Transcript body edits are preserved.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                ModelSetupView(model: model)
+            }
+            Section("Recording permissions") {
+                RecordingPermissionsView(model: model)
             }
             if model.coachingFeatureEnabled {
                 Section("Claude coaching") {
@@ -1890,13 +1852,6 @@ private struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            }
-            Section("Permissions") {
-                LabeledContent("Microphone", value: PermissionManager.hasMicrophonePermission ? "Granted" : "Required")
-                LabeledContent("Accessibility", value: PermissionManager.hasAccessibilityPermission ? "Granted" : "Required")
-                Button("Request Required Permissions") { model.requestPermissions() }
-                Text("System Audio Recording permission is checked by macOS when capture starts.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Synced transcript folder") {
                 if let path = model.transcriptSyncFolderPath {
@@ -1931,22 +1886,7 @@ private struct SettingsView: View {
             Section("Shortcut") {
                 LabeledContent("Start / Stop", value: "⌥⌘R")
             }
-            Section("Diagnostics") {
-                Toggle("Save local transcription diagnostics", isOn: $model.diagnosticsEnabled)
-                Text("When enabled, Ears saves candidate text, confidence metrics, channel, and processing latency beside the session. This setting does not retain audio.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("~/Library/Application Support/Ears/Sessions/*.diagnostics.json")
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-                Toggle("Retain all captured audio", isOn: $model.retainAllCapturedAudio)
-                Text("Keeps both the microphone and the system audio track for every session, which may contain sensitive speech. Keeping both means a session can be re-analyzed later even when the wrong capture mode was selected while recording it. Audio stays until you delete the session. Nothing is uploaded.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("~/Library/Application Support/Ears/Sessions/*.diarization.caf\n~/Library/Application Support/Ears/Sessions/*.microphone.caf\n~/Library/Application Support/Ears/Sessions/*.diarization.json")
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-            }
+            AdvancedSettingsView(model: model)
         }
         .formStyle(.grouped)
         .padding()
@@ -1963,8 +1903,8 @@ private struct GoogleAccountSettingsView: View {
         Section("Google Docs") {
             switch account.state {
             case let .unconfigured(message):
-                Label("Not configured", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                Label("Unavailable in this build", systemImage: "info.circle")
+                    .foregroundStyle(.secondary)
                 Text(message).font(.caption).foregroundStyle(.secondary)
             case .signedOut:
                 LabeledContent("Account", value: "Not connected")

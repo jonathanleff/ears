@@ -469,7 +469,7 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
     #expect(!AppModel.allowsTranscriptInteraction(isRenamingSpeaker: true))
 }
 
-// TS-55-39: Copy/insert cannot export stale prefixes during an atomic rename.
+// TS-55-39: Copy/export cannot export stale prefixes during an atomic rename.
 @Test @MainActor func speakerRenameTemporarilyLocksTranscriptExport() {
     #expect(AppModel.allowsTranscriptExport(isReady: true, hasText: true, isRenamingSpeaker: false))
     #expect(!AppModel.allowsTranscriptExport(isReady: true, hasText: true, isRenamingSpeaker: true))

@@ -21,7 +21,7 @@ enum GoogleAccountError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingConfiguration:
-            "Google Docs export is not configured. Rebuild with GOOGLE_CLIENT_ID, GOOGLE_REVERSED_CLIENT_ID, APPLE_TEAM_ID, and an Apple CODE_SIGN_IDENTITY."
+            "Google Docs export is unavailable in this build. You can still copy or export a transcript, or choose a synced transcript folder in Settings to save copies through Google Drive for desktop."
         case .missingPresentingWindow:
             "Google Sign-In needs an active Ears window. Open the transcript window and try again."
         case .cancelled:

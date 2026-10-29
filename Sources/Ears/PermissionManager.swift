@@ -1,6 +1,5 @@
 import AppKit
 import AVFoundation
-import ApplicationServices
 import Foundation
 
 @MainActor
@@ -13,16 +12,18 @@ enum PermissionManager {
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
 
-    static func requestMicrophonePermission() async -> Bool {
-        await AVCaptureDevice.requestAccess(for: .audio)
+    static var microphonePermissionDenied: Bool {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        return status == .denied || status == .restricted
     }
 
-    static var hasAccessibilityPermission: Bool { AXIsProcessTrusted() }
+    static func openMicrophoneSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") else { return }
+        NSWorkspace.shared.open(url)
+    }
 
-    @discardableResult
-    static func requestAccessibilityPermission() -> Bool {
-        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        return AXIsProcessTrustedWithOptions(options)
+    static func requestMicrophonePermission() async -> Bool {
+        await AVCaptureDevice.requestAccess(for: .audio)
     }
 
     static func openSystemAudioRecordingSettings() {

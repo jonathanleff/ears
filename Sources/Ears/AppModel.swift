@@ -113,6 +113,35 @@ final class AppModel: ObservableObject {
     @Published private(set) var isStoppingCapture = false
     @Published var recoveries: [RecoveryRecord] = []
     @Published var modelProgress: Double?
+    @Published private(set) var modelSetupStage: ModelSetupStage?
+    @Published private(set) var microphonePermissionGranted = PermissionManager.hasMicrophonePermission
+
+    enum ModelSetupStage: Equatable {
+        case downloadingTranscription, verifyingTranscription, preparingSpeakers, preparingSpeakerSeparation
+
+        var title: String {
+            switch self {
+            case .downloadingTranscription: "Downloading transcription model…"
+            case .verifyingTranscription: "Verifying transcription model…"
+            case .preparingSpeakers: "Downloading and verifying speaker models…"
+            case .preparingSpeakerSeparation: "Downloading and verifying speaker separation model…"
+            }
+        }
+
+        var showsDownloadFraction: Bool { self == .downloadingTranscription }
+    }
+
+    var modelsInstalled: Bool { modelFolder != nil }
+    var needsRecordingSetup: Bool { !modelsInstalled || !microphonePermissionGranted }
+    var canStartRecording: Bool { canStart && modelsInstalled }
+    var shouldShowRecordingSetup: Bool {
+        guard needsRecordingSetup, recoveringSessionID == nil else { return false }
+        switch state {
+        case .idle, .permissionRequired, .modelUnavailable, .failed: return true
+        case .preparing, .recording, .finalizing, .ready: return false
+        }
+    }
+
     @Published var statusMessage = "Local model not installed"
     @Published var elapsed: TimeInterval = 0
     @Published var searchQuery = "" {
@@ -178,7 +207,6 @@ final class AppModel: ObservableObject {
     private let persistTranscriptEdits: @Sendable (UUID, String) async throws -> TranscriptSession
     let store: SessionStore
     private let contextTemplateStore: CallContextTemplateStore
-    let tracker = FrontmostApplicationTracker()
     let googleAccount = GoogleAccountService()
     private let capture: any AudioCapturing
     private let hotkey = GlobalHotkey()
@@ -261,7 +289,7 @@ final class AppModel: ObservableObject {
             && !isContextEditorPresented
             && !isClearingCoaching
     }
-    var canInsert: Bool {
+    var canCopy: Bool {
         Self.allowsTranscriptExport(
             isReady: state == .ready,
             hasText: !editedTranscript.isEmpty,
@@ -316,8 +344,6 @@ final class AppModel: ObservableObject {
         }
         searchResults = sessionSearcher.search(query: searchQuery, sessions: titledHistory)
     }
-    var insertionDestinations: [InsertionDestination] { tracker.availableDestinations }
-    var suggestedInsertionDestination: InsertionDestination? { tracker.suggestedDestination }
     var coachingMode: CoachingMode { coachingCoordinator?.mode ?? .disabled }
     var coachingIsWorking: Bool { coachingCoordinator?.isWorking ?? false }
     var coachingPersistenceError: String? {
@@ -709,18 +735,26 @@ final class AppModel: ObservableObject {
         guard modelProgress == nil, canStart, finalizingSessions.isEmpty else { return }
         recordingResourceGeneration &+= 1
         modelProgress = 0
-        statusMessage = "Downloading local model…"
+        modelSetupStage = .downloadingTranscription
+        statusMessage = modelSetupStage!.title
         Task {
             do {
                 let folder = try await LocalTranscriptionService.downloadModel(to: modelRoot) { [weak self] progress in
-                    Task { @MainActor in self?.modelProgress = progress }
+                    Task { @MainActor in
+                        guard self?.modelSetupStage == .downloadingTranscription else { return }
+                        self?.modelProgress = progress
+                    }
                 }
+                modelSetupStage = .verifyingTranscription
+                statusMessage = modelSetupStage!.title
                 try await transcriber.load(modelFolder: folder)
                 await transcriber.reset()
-                statusMessage = "Installing local speaker model…"
+                modelSetupStage = .preparingSpeakers
+                statusMessage = modelSetupStage!.title
                 try await vbxDiarizer.prepareModels(allowDownload: true)
                 await vbxDiarizer.reset()
-                statusMessage = "Installing Sortformer speaker model…"
+                modelSetupStage = .preparingSpeakerSeparation
+                statusMessage = modelSetupStage!.title
                 try await sortformerDiarizer.prepareModels(allowDownload: true)
                 await sortformerDiarizer.reset()
                 sortformerModelInstalled = true
@@ -728,10 +762,13 @@ final class AppModel: ObservableObject {
                 UserDefaults.standard.set(folder.path, forKey: "EarsModelFolder")
                 UserDefaults.standard.set(true, forKey: "EarsDiarizationModelInstalled")
                 modelProgress = nil
-                state = .permissionRequired("Grant Microphone, System Audio Recording, and Accessibility permissions.")
-                statusMessage = "Local model verified"
+                modelSetupStage = nil
+                refreshRecordingPermissions()
+                state = microphonePermissionGranted ? .idle : .permissionRequired("Allow microphone access to record your voice.")
+                statusMessage = "Models ready — audio stays on this Mac"
             } catch {
                 modelProgress = nil
+                modelSetupStage = nil
                 state = .modelUnavailable(error.localizedDescription)
                 statusMessage = "Model download failed"
             }
@@ -793,16 +830,23 @@ final class AppModel: ObservableObject {
         return preparation
     }
 
-    func requestPermissions() {
+    func refreshRecordingPermissions() {
+        microphonePermissionGranted = hasMicrophonePermission()
+    }
+
+    func requestMicrophonePermission() {
         Task {
-            _ = await PermissionManager.requestMicrophonePermission()
-            _ = PermissionManager.requestAccessibilityPermission()
-            PermissionManager.openSystemAudioRecordingSettings()
+            if PermissionManager.microphonePermissionDenied {
+                PermissionManager.openMicrophoneSettings()
+            } else {
+                _ = await PermissionManager.requestMicrophonePermission()
+            }
+            refreshRecordingPermissions()
         }
     }
 
     func toggleRecording() {
-        if isRecording { stopRecording() } else if canStart { startRecording() }
+        if isRecording { stopRecording() } else if canStartRecording { startRecording() }
     }
 
     func applyOneSessionContext(_ context: CallContext) {
@@ -1015,7 +1059,7 @@ final class AppModel: ObservableObject {
         }
         guard hasMicrophonePermission() else {
             state = .permissionRequired("Microphone permission is required. System Audio Recording permission is also required by macOS.")
-            requestPermissions()
+            requestMicrophonePermission()
             return
         }
 
@@ -1326,7 +1370,7 @@ final class AppModel: ObservableObject {
                     transcriptSyncWarning,
                 ].compactMap { $0 }
                 if !warnings.isEmpty {
-                    finalizationWarnings[session.id] = "\(title(for: session)): \(warnings.joined(separator: " "))"
+                    finalizationWarnings[session.id] = warnings.joined(separator: " ")
                 }
                 let completionMessage = (warnings + [finalizationMetrics]).joined(separator: " ")
                 if retainedCoachingCoordinators[session.id] != nil {
@@ -1337,7 +1381,7 @@ final class AppModel: ObservableObject {
                     visibleSegments = segments
                     editedTranscript = processed
                     state = .ready
-                    statusMessage = completionMessage.isEmpty ? "Review, edit, then insert" : completionMessage
+                    statusMessage = completionMessage.isEmpty ? "Review, edit, then copy or export" : completionMessage
                 }
                 generatePostCallCoaching(for: session)
                 if retainedCoachingCoordinators[session.id]?.mode == .disabled {
@@ -1544,27 +1588,11 @@ final class AppModel: ObservableObject {
     }
 
     func copyTranscript() {
-        guard canInsert else { return }
+        guard canCopy else { return }
         lastGoogleDocumentURL = nil
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(editedTranscript, forType: .string)
         showSuccess("Transcript copied")
-    }
-
-    func insertTranscript(into destination: InsertionDestination) {
-        guard canInsert else { return }
-        let text = editedTranscript
-        beginAction("Inserting into \(destination.name)…")
-        Task {
-            do {
-                try await TextInsertionService.insert(text, into: destination, using: tracker)
-                finishAction(success: "Inserted into \(destination.name)")
-            } catch {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-                finishAction(failure: "\(error.localizedDescription) The transcript was copied instead.")
-            }
-        }
     }
 
     func exportLocally(format: TranscriptExportFormat) {
@@ -2145,6 +2173,7 @@ final class AppModel: ObservableObject {
                 ]
                     .compactMap { $0 }
                     .joined(separator: " ")
+                finalizationWarnings[session.id] = statusMessage.isEmpty ? nil : statusMessage
                 if statusMessage.isEmpty { statusMessage = "Recovered transcript ready for review" }
             } catch {
                 var failedRecord = record

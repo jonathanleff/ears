@@ -1315,9 +1315,14 @@ private func ciede2000(_ lhs: (l: Double, a: Double, b: Double), _ rhs: (l: Doub
         let highlight = SpeakerHighlight(name: "Robin", color: palette.color(at: index))
         #expect(highlight.selectedColor === palette.selectedColors[index])
     }
-    let foreign = NSColor(srgbRed: 0.8, green: 0.9, blue: 0.7, alpha: 1)
-    let foreignShade = try #require(palette.selectedColor(for: foreign).usingColorSpace(.sRGB))
-    #expect(contrastRatio(foreignShade, foreign) > 1.2)
+    // This fixed pale tint is a light-appearance fixture. Do not inherit the
+    // host Mac's appearance; the dynamic palette is checked in both modes above.
+    let lightAppearance = try #require(NSAppearance(named: .aqua))
+    lightAppearance.performAsCurrentDrawingAppearance {
+        let foreign = NSColor(srgbRed: 0.8, green: 0.9, blue: 0.7, alpha: 1)
+        let foreignShade = palette.selectedColor(for: foreign).usingColorSpace(.sRGB)!
+        #expect(contrastRatio(foreignShade, foreign) > 1.2)
+    }
 }
 
 private func composite(_ top: NSColor, over bottom: NSColor) -> NSColor {
@@ -1553,4 +1558,30 @@ func preservingFindPasteboard(_ body: () throws -> Void) rethrows {
     let grown = NSRange(location: firstLine.location, length: firstLine.length + 2)
     #expect(harness.editor.highlightedRanges.first?.range == grown)
     try await eventually { harness.log.texts.last?.hasPrefix("[00:01] Robin: Shall we start with the garden plan? か") == true }
+}
+
+@MainActor
+@Test func transcriptTextSizeChangesPresentationWithoutEditingOrResettingUndo() {
+    let harness = EditorHarness()
+    harness.type(" Added note.", at: sampleTranscript.utf16.count)
+    let edited = harness.text
+    let selection = NSRange(location: 4, length: 8)
+    harness.editor.textView.setSelectedRange(selection)
+    let editCount = harness.log.texts.count
+
+    harness.editor.update(
+        text: edited, documentID: harness.documentID, isEditable: true,
+        speakerNames: sampleNames, highlights: [], fontSize: 20
+    )
+    #expect(harness.text == edited)
+    #expect(harness.editor.textView.selectedRange() == selection)
+    #expect(harness.log.texts.count == editCount)
+    #expect((harness.editor.textView.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize == 20)
+    harness.editor.undoManager.undo()
+    #expect(harness.text == sampleTranscript)
+    harness.type("\nA new paragraph.", at: sampleTranscript.utf16.count)
+    let storage = harness.editor.textView.textStorage
+    let newCharacter = sampleTranscript.utf16.count + 1
+    #expect((storage?.attribute(.font, at: newCharacter, effectiveRange: nil) as? NSFont)?.pointSize == 20)
+    #expect((storage?.attribute(.paragraphStyle, at: newCharacter, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing == 5)
 }
