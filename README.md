@@ -28,7 +28,7 @@ to see the installed app's version, build number, and source revision, for examp
 
 `Resources/Info.plist` is the source of truth: `CFBundleShortVersionString`
 is the release version (currently `0.2.1`), and `CFBundleVersion` is the build
-number (currently `3`). Update the release version for a new release and
+number (currently `4`, the `0.2.1-dev.1` prerelease). Update the release version for a new release and
 increment the build number for each distributed build, including rebuilds of
 the same release. Commit those changes before building. The packaging script
 copies this metadata into the app before signing; never edit a signed app's plist.

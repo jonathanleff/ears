@@ -60,6 +60,14 @@ swift build -c "$configuration"
 binary_dir="$(swift build -c "$configuration" --show-bin-path)"
 binary_path="$binary_dir/Ears"
 
+# Newer SDKs allow this API for macOS 15, but macOS 15.5 lacks its symbols.
+# Check the linked executable: source tests alone cannot catch launch failures.
+undefined_symbols="$(/usr/bin/nm -u "$binary_path")"
+if [[ "$undefined_symbols" == *'9CoreAudio0B13HardwareError'* ]]; then
+    echo "Ears references AudioHardwareError, which prevents launch on macOS 15.5." >&2
+    exit 1
+fi
+
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary_path" "$app/Contents/MacOS/Ears"
 cp "$repo_root/Resources/Info.plist" "$app/Contents/Info.plist"

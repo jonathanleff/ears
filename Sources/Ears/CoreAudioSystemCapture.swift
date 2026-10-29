@@ -18,9 +18,10 @@ struct CoreAudioHALFailure: LocalizedError {
         if status == kAudioDevicePermissionsError {
             return .systemAudioPermissionDenied
         }
-        let hardwareDescription = AudioHardwareError(status).errorDescription
-        let suffix = hardwareDescription.map { ": \($0)" } ?? " (OSStatus \(status))"
-        return .systemAudioCaptureFailed("\(operation) failed\(suffix)")
+        // AudioHardwareError is marked macOS 15 in newer SDKs, but its Swift
+        // symbols are absent on macOS 15.5. Even an error-only reference causes
+        // dyld to abort at launch. Preserve the raw status without that overlay.
+        return .systemAudioCaptureFailed("\(operation) failed (OSStatus \(status))")
     }
 
     var errorDescription: String? { captureError.errorDescription }
