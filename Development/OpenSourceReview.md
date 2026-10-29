@@ -14,6 +14,12 @@ is complete.** The owner authorized the history-preserving cleanup. On October 2
 - Sanitized PR #16's description and synchronized all five local worktrees.
 - Left signed release assets unchanged; retained a private backup and revision map
   outside the repository.
+- Submitted GitHub Support ticket #4926701 for retained PR refs, cached commit
+  views, unreachable objects, and prior versions of the PR #16 description.
+- Verified stale branch work was merged or integrated, then removed eight remote
+  branches, fourteen local branches, and four clean temporary worktrees. Only
+  `main` remains; all four release tags are preserved. A private bundle preserves
+  the sanitized branch tips for recovery.
 
 **Publication is blocked on GitHub-held copies:** all 32 read-only PR-head refs
 still point to their old commits, and GitHub's API still serves the original
