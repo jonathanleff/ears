@@ -15,26 +15,30 @@ struct EarsApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuContent(model: model)
-        } label: {
-            Image(systemName: model.isRecording ? "waveform.circle.fill" : "waveform.circle")
-        }
-
         Window("Ears", id: "transcript") {
             MainWindow(model: model)
                 .frame(minWidth: 720, minHeight: 540)
                 .onOpenURL { model.handleGoogleSignInURL($0) }
                 .background {
-                    TranscriptWindowRegistration(appDelegate: appDelegate)
+                    ConsoleWindowRegistration(appDelegate: appDelegate)
                 }
         }
         .defaultSize(width: 860, height: 680)
+        // The console is the primary launch scene, even though recording can
+        // continue with only the menu-bar extra visible.
+        .defaultLaunchBehavior(.presented)
         .commands {
             TranscriptFindCommands()
+            ConsoleWindowCommands()
             CommandGroup(replacing: .appInfo) {
                 Button("About Ears", action: showAboutEars)
             }
+        }
+
+        MenuBarExtra {
+            MenuContent(model: model)
+        } label: {
+            Image(systemName: model.isRecording ? "waveform.circle.fill" : "waveform.circle")
         }
 
         Settings {
@@ -68,7 +72,7 @@ private func showAboutEars() {
 
 @MainActor
 private final class EarsAppDelegate: NSObject, NSApplicationDelegate {
-    var openTranscriptWindow: (() -> Void)?
+    var openConsoleWindow: (() -> Void)?
     var prepareToQuit: (() async -> Bool)?
     private var terminationPending = false
 
@@ -80,7 +84,7 @@ private final class EarsAppDelegate: NSObject, NSApplicationDelegate {
             let saved = await prepareToQuit()
             terminationPending = false
             if !saved {
-                openTranscriptWindow?()
+                openConsoleWindow?()
                 sender.activate()
             }
             sender.reply(toApplicationShouldTerminate: saved)
@@ -96,17 +100,35 @@ private final class EarsAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // Closing the console must not stop an ongoing recording.
+        false
+    }
+
     func applicationShouldHandleReopen(
         _ sender: NSApplication,
         hasVisibleWindows flag: Bool
     ) -> Bool {
-        openTranscriptWindow?()
+        openConsoleWindow?()
         sender.activate()
         return true
     }
 }
 
-private struct TranscriptWindowRegistration: View {
+private struct ConsoleWindowCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(before: .windowList) {
+            Button("Show Console") {
+                openWindow(id: "transcript")
+                NSApplication.shared.activate()
+            }
+        }
+    }
+}
+
+private struct ConsoleWindowRegistration: View {
     @Environment(\.openWindow) private var openWindow
     let appDelegate: EarsAppDelegate
 
@@ -115,11 +137,11 @@ private struct TranscriptWindowRegistration: View {
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
             .onAppear {
-                appDelegate.openTranscriptWindow = showTranscriptWindow
+                appDelegate.openConsoleWindow = showConsoleWindow
             }
     }
 
-    private func showTranscriptWindow() {
+    private func showConsoleWindow() {
         openWindow(id: "transcript")
         NSApplication.shared.activate()
     }
@@ -132,12 +154,12 @@ private struct MenuContent: View {
     var body: some View {
         Button(model.isRecording ? "Stop Recording" : "Start Recording") {
             model.toggleRecording()
-            showTranscriptWindow()
+            showConsoleWindow()
         }
         .keyboardShortcut("r", modifiers: [.command, .option])
         .disabled(!model.isRecording && !model.canStartRecording)
 
-        Button("Show Transcript") { showTranscriptWindow() }
+        Button("Show Console") { showConsoleWindow() }
         Divider()
         Text(model.statusMessage)
         if model.isRecording {
@@ -150,7 +172,7 @@ private struct MenuContent: View {
             .keyboardShortcut("q")
     }
 
-    private func showTranscriptWindow() {
+    private func showConsoleWindow() {
         openWindow(id: "transcript")
         NSApplication.shared.activate()
     }

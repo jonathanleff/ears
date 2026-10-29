@@ -24,11 +24,11 @@ The default build uses ordinary hash-bound ad-hoc signing. Rebuilding changes th
 
 Choose **Ears → About Ears**, or **About Ears** from the menu-bar icon menu,
 to see the installed app's version, build number, and source revision, for example
-`0.2.0 (2, abc1234)`.
+`0.2.1 (3, abc1234)`.
 
 `Resources/Info.plist` is the source of truth: `CFBundleShortVersionString`
-is the release version (currently `0.2.0`), and `CFBundleVersion` is the build
-number (currently `2`). Update the release version for a new release and
+is the release version (currently `0.2.1`), and `CFBundleVersion` is the build
+number (currently `3`). Update the release version for a new release and
 increment the build number for each distributed build, including rebuilds of
 the same release. Commit those changes before building. The packaging script
 copies this metadata into the app before signing; never edit a signed app's plist.
@@ -105,7 +105,7 @@ If the Apple account’s App Identifier Prefix differs from its Team ID, also se
 
 ## Usage
 
-- Click the Ears Dock icon or choose **Show Transcript** from the menu bar to bring the transcript window forward.
+- Opening Ears shows the console with History and the transcript workspace (or first-run setup). Click the Ears Dock icon, choose **Window → Show Console**, or choose **Show Console** from the waveform menu to reopen it. Closing the console leaves Ears running and does not stop a recording; use **Quit Ears** to exit.
 - Press `⌥⌘R` or choose **Start Recording** from the menu bar. Capture starts right away, before the local model has finished loading. While it loads, the status line says so; live hypotheses for what was said meanwhile appear once it is ready, and the finished transcript covers everything from the moment capture started. If the model fails to load, capture stops, the error is shown, and the audio recorded so far is kept as an interrupted session.
 - There is no capture mode to choose. At finalization Ears separates speakers on each track that carried at least a few seconds of speech: remote participants on the system-audio track, and everyone near the Mac on the microphone. When the microphone carried a single voice it is labeled **Me**; when it carried several, each is a numbered speaker you can rename, and one of them can be renamed **Me**. Numbers are shared across both tracks, so every `Speaker N` is a different person. Microphone lines without a speaker read **Me** only when the microphone carried one voice, and an anonymous **Speaker** otherwise. A `?` after a name marks a line worth checking: another voice competes for some of its words, or Ears could not place a word with confidence.
 - Laptop speakers and conference speakerphones are supported. On speakers, the microphone also hears the remote participants; Ears finds runs of microphone words that repeat the system-audio transcript in order and at a consistent delay, and removes them. It drops a microphone speaker only when nearly all of their speech is such echo and another microphone speaker remains. The filter errs toward keeping speech: backchannels, replies in the same breath as the echo, and short echoed phrases stay in the transcript. Headphones and speakerphones that cancel their own echo leave nothing to remove.
