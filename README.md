@@ -20,6 +20,31 @@ The model download is the only required network-backed operation for recording. 
 
 The default build uses ordinary hash-bound ad-hoc signing. Rebuilding changes this identity and may require granting macOS privacy permissions again. For a stable certificate-bound development identity, set `CODE_SIGN_IDENTITY` to an installed development certificate's name when building. The build never creates certificates or changes the TCC database.
 
+### App version
+
+Choose **Ears → About Ears**, or **About Ears** from the menu-bar icon menu,
+to see the installed app's version, build number, and source revision, for example
+`0.1.0 (1, ba4688b)`.
+
+`Resources/Info.plist` is the source of truth: `CFBundleShortVersionString`
+is the release version (currently `0.1.0`), and `CFBundleVersion` is the build
+number (currently `1`). Update the release version for a new release and
+increment the build number for each distributed build, including rebuilds of
+the same release. Commit those changes before building. The packaging script
+copies this metadata into the app before signing; never edit a signed app's plist.
+
+The build script also stamps the full Git commit hash into `EarsSourceRevision`.
+About shows its first seven characters, with `-dirty` when tracked changes or
+untracked files were present at build time (ignored build output does not count).
+A dirty revision identifies the base commit but cannot reproduce the uncommitted
+changes; distribute clean, committed builds. Source archives without Git metadata
+record `unknown` and omit the revision from About. The hash is kept separate from
+Apple's numeric version/build fields. A checksum of the final distribution ZIP,
+if needed, is a separate artifact checksum rather than a source version.
+
+Running the unpackaged Swift executable shows “Development” because it has no
+app bundle version metadata.
+
 ### Synced transcript folder
 
 Choose a folder in Settings to keep external Markdown copies of completed transcripts. Ears writes a copy when a transcript is finalized and updates the same copy as edits are saved. Copies are named `YYYY-MM-DD Title.md` from the session's start date and title, and renaming a transcript in Ears moves its existing file rather than leaving a stale copy behind. Selecting a folder managed by Google Drive for desktop syncs those files to Drive without Google OAuth or Apple Developer signing. Stopping sync leaves existing copies untouched.

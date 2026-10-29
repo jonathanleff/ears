@@ -30,7 +30,12 @@ struct EarsApp: App {
                 }
         }
         .defaultSize(width: 860, height: 680)
-        .commands { TranscriptFindCommands() }
+        .commands {
+            TranscriptFindCommands()
+            CommandGroup(replacing: .appInfo) {
+                Button("About Ears", action: showAboutEars)
+            }
+        }
 
         Settings {
             SettingsView(model: model)
@@ -38,6 +43,27 @@ struct EarsApp: App {
                 .onOpenURL { model.handleGoogleSignInURL($0) }
         }
     }
+}
+
+/// Read the packaged metadata so the About panel always identifies this build.
+@MainActor
+private func showAboutEars() {
+    let bundle = Bundle.main
+    let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+    let revision = bundle.object(forInfoDictionaryKey: "EarsSourceRevision") as? String
+    let buildDescription: String
+    if let revision, revision != "unknown" {
+        let shortRevision = String(revision.prefix(7)) + (revision.hasSuffix("-dirty") ? "-dirty" : "")
+        buildDescription = [build, shortRevision].filter { !$0.isEmpty }.joined(separator: ", ")
+    } else {
+        buildDescription = build
+    }
+    NSApplication.shared.activate()
+    NSApplication.shared.orderFrontStandardAboutPanel(options: [
+        .applicationName: "Ears",
+        .applicationVersion: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development",
+        .version: buildDescription,
+    ])
 }
 
 @MainActor
@@ -118,6 +144,7 @@ private struct MenuContent: View {
             Text(TranscriptFormatter.timestamp(model.elapsed))
         }
         Divider()
+        Button("About Ears", action: showAboutEars)
         SettingsLink { Text("Settings…") }
         Button("Quit Ears") { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")

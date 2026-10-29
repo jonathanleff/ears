@@ -49,6 +49,13 @@ if [[ -n "$google_client_id" || -n "$google_reversed_client_id" ]]; then
 fi
 
 cd "$repo_root"
+# Capture source identity before building; keep Apple's numeric version fields intact.
+source_revision="$(git rev-parse --verify HEAD 2>/dev/null || true)"
+if [[ -z "$source_revision" ]]; then
+    source_revision="unknown"
+elif [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+    source_revision="$source_revision-dirty"
+fi
 swift build -c "$configuration"
 binary_dir="$(swift build -c "$configuration" --show-bin-path)"
 binary_path="$binary_dir/Ears"
@@ -56,6 +63,7 @@ binary_path="$binary_dir/Ears"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary_path" "$app/Contents/MacOS/Ears"
 cp "$repo_root/Resources/Info.plist" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :EarsSourceRevision string $source_revision" "$app/Contents/Info.plist"
 cp "$repo_root/Resources/Ears.icns" "$app/Contents/Resources/Ears.icns"
 for resource_bundle in "$binary_dir"/*.bundle(N); do
     rm -rf "$app/Contents/Resources/${resource_bundle:t}"
