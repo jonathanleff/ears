@@ -24,11 +24,11 @@ The default build uses ordinary hash-bound ad-hoc signing. Rebuilding changes th
 
 Choose **Ears → About Ears**, or **About Ears** from the menu-bar icon menu,
 to see the installed app's version, build number, and source revision, for example
-`0.2.1 (3, abc1234)`.
+`0.2.2 (5, abc1234)`.
 
 `Resources/Info.plist` is the source of truth: `CFBundleShortVersionString`
-is the release version (currently `0.2.1`), and `CFBundleVersion` is the build
-number (currently `3`). Update the release version for a new release and
+is the release version (currently `0.2.2`), and `CFBundleVersion` is the build
+number (currently `5`). Update the release version for a new release and
 increment the build number for each distributed build, including rebuilds of
 the same release. Commit those changes before building. The packaging script
 copies this metadata into the app before signing; never edit a signed app's plist.

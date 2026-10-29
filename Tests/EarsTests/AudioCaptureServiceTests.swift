@@ -204,6 +204,16 @@ private func failedSystemCaptureCleanupCanBeRetried(failingOnceAt operation: Tes
     }
 }
 
+@Test(arguments: [kAudioHardwareUnspecifiedError, OSStatus(-50), OSStatus(12345)])
+func coreAudioFailurePreservesOperationAndStatus(status: OSStatus) {
+    let error = CoreAudioHALFailure(operation: "Start system audio capture", status: status).captureError
+    guard case .systemAudioCaptureFailed(let message) = error else {
+        Issue.record("Expected system-audio capture failure, got \(error)")
+        return
+    }
+    #expect(message == "Start system audio capture failed (OSStatus \(status))")
+}
+
 @Test @MainActor func permissionRecoveryLinksToSystemAudioRecordingSettings() {
     #expect(PermissionManager.systemAudioRecordingSettingsURL.absoluteString.contains("Privacy_AudioCapture"))
     #expect(!PermissionManager.systemAudioRecordingSettingsURL.absoluteString.contains("Privacy_ScreenCapture"))

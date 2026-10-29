@@ -64,7 +64,9 @@ struct RecordingPermissionsView: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text("System Audio Recording")
-                Text("Records other participants from your meeting app. macOS checks this permission when recording starts.")
+                Text("Records audio from your meeting app, not your screen. macOS requests access when you first start recording.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("If Ears isn’t listed in System Settings, click + and choose Ears from Applications.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("Open System Audio Settings…") {
                     PermissionManager.openSystemAudioRecordingSettings()
