@@ -58,7 +58,7 @@ The long-recording gate tiles the fixture to `EARS_LONG_FIXTURE_MINUTES` (defaul
 - Timings: every Sortformer finalization logs `SORTFORMER_DIARIZATION_METRICS` (inference, window count, embedding extraction, clustering, total, real-time factor) and records the same fields under `timings` in `<session-id>.diarization.json` when debug retention is on.
 - UI: the engine is selected in Settings before recording, while the saved session's labels can be hidden or restored afterward without inference or audio retention.
 
-The retained first and second benchmark experiments scored 96.48% and 89.96% respectively on monotonically matched remote-word attribution proxies. second benchmark still split one real participant into two substantial identities; this is why Standard VBx remains selectable, why in-person sessions can pass a speaker cap, and why each finished transcript exposes a speaker-label switch.
+Two retained-session experiments scored 96.48% and 89.96% respectively on monotonically matched remote-word attribution proxies. The second experiment still split one real participant into two substantial identities; this is why Standard VBx remains selectable, why in-person sessions can pass a speaker cap, and why each finished transcript exposes a speaker-label switch.
 
 ## TSK-71 scaling record
 

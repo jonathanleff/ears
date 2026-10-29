@@ -9,7 +9,7 @@ import Foundation
 /// pauses between its segments or a candidate it rejected, and only where
 /// another decode has not already placed the same word. Word-level alignment
 /// of the two passes was tried before and interleaved their wording whenever
-/// they disagreed ("Overlapping hypotheses interleaved the same words.").
+/// they disagreed, duplicating or interleaving words.
 public struct TranscriptReconciler: Sendable {
     /// Authoritative spans are widened by this much on each side before live
     /// words are tested against them. Whisper's segment boundaries jitter by a

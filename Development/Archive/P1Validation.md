@@ -1,5 +1,7 @@
 # September 2026 P1 fixes
 
+Historical development record; dates, implementation plans, and validation results describe the work at that time. See [current development documentation](../README.md) for present workflows.
+
 Implemented TSK-182 through TSK-188. TSK-70 and TSK-71 are excluded.
 
 ## Automated validation — September 8, 2026

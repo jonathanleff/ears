@@ -1,5 +1,7 @@
 # UI/UX development recommendations
 
+Historical development record; dates, implementation plans, and validation results describe the work at that time. See [current development documentation](../README.md) for present workflows.
+
 Recorded October 28, 2026 from a review of the UI source and the running app's accessibility tree. The lower Settings pane was visually inspected; main-window screenshots were blank. First-run rendering, light/dark readability, VoiceOver navigation, and live capture still need hands-on validation.
 
 ## Agreed direction

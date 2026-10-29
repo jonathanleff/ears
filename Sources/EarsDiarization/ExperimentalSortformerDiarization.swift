@@ -18,7 +18,7 @@ public final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationB
     /// is refused before inference rather than explored blind. Windows are disjoint and at
     /// least 0.8 s, so a 60-minute call yields at most 4,500 and typically 500–2,000; 6,000
     /// needs more than 80 minutes of clean speech and bounds the distance matrix at 144 MB.
-    /// See Docs/DiarizationValidation.md for the measured clustering times behind the value.
+    /// See Development/DiarizationValidation.md for the measured clustering times behind the value.
     static let maximumAudioDuration: TimeInterval = 3 * 3600
     static let maximumEmbeddingWindowCount = 6000
 

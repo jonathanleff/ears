@@ -1,5 +1,7 @@
 # Background finalization smoke test
 
+Historical development record; dates, implementation plans, and validation results describe the work at that time. See [current development documentation](../README.md) for present workflows.
+
 Run on September 5, 2026, using the installed local Whisper large-v3 and FluidAudio models.
 
 ## Results

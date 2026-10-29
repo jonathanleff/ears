@@ -25,7 +25,7 @@ private func twoSpeakerFixtureSamples() throws -> [Float] {
 // TSK-71: A 30–60 minute recording finalizes faster than real time end to end (opt-in).
 // Tiles the two-speaker fixture to EARS_LONG_FIXTURE_MINUTES (default 45), or diarizes a
 // real retained track when EARS_LONG_FIXTURE_AUDIO points at one. Wrap the command in
-// `/usr/bin/time -l` to capture peak RSS for Docs/DiarizationValidation.md.
+// `/usr/bin/time -l` to capture peak RSS for Development/DiarizationValidation.md.
 @Test func realExperimentalSortformerLongRecordingStaysUnderRealTime() async throws {
     let environment = ProcessInfo.processInfo.environment
     guard environment["EARS_RUN_SORTFORMER_LONG_BENCHMARK"] == "1" else { return }
