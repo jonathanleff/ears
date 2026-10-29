@@ -24,11 +24,11 @@ The default build uses ordinary hash-bound ad-hoc signing. Rebuilding changes th
 
 Choose **Ears → About Ears**, or **About Ears** from the menu-bar icon menu,
 to see the installed app's version, build number, and source revision, for example
-`0.1.0 (1, ba4688b)`.
+`0.2.0 (2, abc1234)`.
 
 `Resources/Info.plist` is the source of truth: `CFBundleShortVersionString`
-is the release version (currently `0.1.0`), and `CFBundleVersion` is the build
-number (currently `1`). Update the release version for a new release and
+is the release version (currently `0.2.0`), and `CFBundleVersion` is the build
+number (currently `2`). Update the release version for a new release and
 increment the build number for each distributed build, including rebuilds of
 the same release. Commit those changes before building. The packaging script
 copies this metadata into the app before signing; never edit a signed app's plist.
@@ -44,6 +44,44 @@ if needed, is a separate artifact checksum rather than a source version.
 
 Running the unpackaged Swift executable shows “Development” because it has no
 app bundle version metadata.
+### Signed and notarized releases
+
+Create a **Developer ID Application** certificate through Xcode's account settings.
+The certificate and its private key must be available in your local Keychain.
+Developer ID builds enable Hardened Runtime, secure timestamping, and audio-input
+access. The optional Google keychain access group is included only when Google
+Sign-In is configured.
+
+For the one-time notarization login, generate an app-specific password at
+[Apple Account](https://account.apple.com/) under **Sign-In and Security → App-Specific Passwords**.
+Run the following in Terminal, replacing the email and team ID with your own:
+
+```sh
+xcrun notarytool store-credentials ears-notary \
+  --apple-id "YOUR_APPLE_ACCOUNT_EMAIL" \
+  --team-id "YOUR_TEAM_ID"
+```
+
+Enter the app-specific password at the secure prompt. The command validates and
+stores it in Keychain; do not put the password in the repository or command arguments.
+
+To build, sign, notarize, staple Apple's ticket, and create the distribution ZIP:
+
+```sh
+CODE_SIGN_IDENTITY="Developer ID Application: Your Name (YOUR_TEAM_ID)" \
+NOTARY_PROFILE="ears-notary" \
+./Scripts/release-app.sh
+```
+
+Share `dist/Ears-notarized.zip` only after the command succeeds. It contains the
+stapled app and is created after signature, ticket, and Gatekeeper verification.
+Each changed build needs its own notarization. The last successful ZIP remains
+in place if a later release fails; it is not the failed build.
+The submission status and ID are saved to `dist/notarization-result.plist`.
+If rejected, retrieve Apple's diagnostic log with
+`xcrun notarytool log SUBMISSION_ID --keychain-profile ears-notary`.
+Before sharing a first signed release, check model loading, microphone/system
+capture, and transcript editing/export on a fresh account or another Mac.
 
 ### Synced transcript folder
 

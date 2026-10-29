@@ -87,15 +87,21 @@ if [[ "$signing_identity" == "-" ]]; then
         --sign - \
         "$app"
 else
-    codesign_args=(--force --deep --sign "$signing_identity")
-    if [[ -n "$app_identifier_prefix" ]]; then
-        entitlements_file="$(mktemp -t ears-entitlements).plist"
-        trap 'rm -f "$entitlements_file"' EXIT
-        cp "$repo_root/Resources/Ears.entitlements" "$entitlements_file"
-        /usr/libexec/PlistBuddy -c "Set :keychain-access-groups:0 $app_identifier_prefix.com.jonathan.ears" "$entitlements_file"
-        codesign_args+=(--entitlements "$entitlements_file")
+    codesign_args=(--force --sign "$signing_identity")
+    entitlements_file="$(mktemp -t ears-entitlements).plist"
+    trap 'rm -f "$entitlements_file"' EXIT
+    cp "$repo_root/Resources/Ears.entitlements" "$entitlements_file"
+    if [[ "$signing_identity" == "Developer ID Application:"* ]]; then
+        codesign_args+=(--options runtime --timestamp)
     fi
+    if [[ -n "$google_client_id" ]]; then
+        /usr/libexec/PlistBuddy -c "Set :keychain-access-groups:0 $app_identifier_prefix.com.jonathan.ears" "$entitlements_file"
+    else
+        /usr/libexec/PlistBuddy -c "Delete :keychain-access-groups" "$entitlements_file"
+    fi
+    codesign_args+=(--entitlements "$entitlements_file")
     codesign "${codesign_args[@]}" "$app"
 fi
 
+codesign --verify --deep --strict "$app"
 echo "$app"

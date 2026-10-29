@@ -9,8 +9,8 @@
     <key>CFBundleName</key><string>Ears</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>Ears.icns</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.2.0</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSMicrophoneUsageDescription</key><string>Ears captures your microphone so your side of a call can be transcribed locally.</string>
     <key>NSAudioCaptureUsageDescription</key><string>Ears captures system audio so remote participants in calls can be transcribed locally.</string>
