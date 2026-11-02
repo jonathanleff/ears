@@ -317,6 +317,36 @@ import Testing
     #expect(decoded == record)
 }
 
+// A window that decodes no tokens reports a NaN log probability; one such record must
+// not make the whole diagnostics file unwritable.
+@Test func segmentDiagnosticsWithNonFiniteMetricsStillPersist() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(baseURL: root)
+    let session = TranscriptSession(status: .ready, userEdits: "Transcript")
+    let record = SegmentDiagnostics(
+        source: .me,
+        startOffset: 1,
+        endOffset: 2,
+        candidateText: "",
+        rms: .nan,
+        noSpeechProbability: .infinity,
+        averageLogProbability: .nan,
+        processingLatency: -.infinity,
+        decision: .rejected,
+        activeAudioDuration: .nan
+    )
+
+    try await store.save(session)
+    try await store.saveDiagnostics([record], for: session.id)
+    let saved = try #require(try await store.diagnostics(for: session.id)?.first)
+    #expect(saved.averageLogProbability == 0)
+    #expect(saved.noSpeechProbability == 0)
+    #expect(saved.rms == 0)
+    #expect(saved.processingLatency == 0)
+    #expect(saved.activeAudioDuration == 0)
+}
+
 // TS-52-1: A candidate whose padded span lacks enough gate activity for its words is rejected regardless of decoder confidence.
 @Test func confidencePolicyRejectsCandidatesWithoutAudioActivity() {
     let policy = TranscriptionConfidencePolicy()

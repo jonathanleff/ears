@@ -130,11 +130,11 @@ private final class SlowDiarizationBackend: SpeakerDiarizationBackend, @unchecke
 @Test func sortformerBackendRejectsWorkloadsBeyondSafeBound() async {
     let audioLimit = ExperimentalSortformerDiarizationBackend.maximumAudioDuration
     let windowLimit = ExperimentalSortformerDiarizationBackend.maximumEmbeddingWindowCount
-    #expect(throws: ExperimentalSortformerError.audioTooLong(duration: 4 * 3600, limit: audioLimit)) {
-        try ExperimentalSortformerDiarizationBackend.validateWorkload(audioDuration: 4 * 3600)
+    #expect(throws: ExperimentalSortformerError.audioTooLong(duration: 5 * 3600, limit: audioLimit)) {
+        try ExperimentalSortformerDiarizationBackend.validateWorkload(audioDuration: 5 * 3600)
     }
     #expect(throws: Never.self) {
-        try ExperimentalSortformerDiarizationBackend.validateWorkload(audioDuration: 3600)
+        try ExperimentalSortformerDiarizationBackend.validateWorkload(audioDuration: 193 * 60)
     }
     #expect(throws: ExperimentalSortformerError.tooManyEmbeddingWindows(count: windowLimit + 1, limit: windowLimit)) {
         try ExperimentalSortformerDiarizationBackend.validateWorkload(windowCount: windowLimit + 1)
