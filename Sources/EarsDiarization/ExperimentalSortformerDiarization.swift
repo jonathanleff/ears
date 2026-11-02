@@ -14,12 +14,15 @@ public final class ExperimentalSortformerDiarizationBackend: SpeakerDiarizationB
     static let minimumVotingDuration: TimeInterval = 2
     static let sortformerConfig = SortformerConfig.highContextV2_1
 
-    /// TSK-71 safe bounds. Ears validates 30–60 minute recordings; anything past three hours
-    /// is refused before inference rather than explored blind. Windows are disjoint and at
+    /// TSK-71 safe bounds. Ears validates 30–60 minute recordings; anything past four hours
+    /// is refused before inference rather than explored blind. Inference memory grows only
+    /// linearly with duration (6.2 GB peak footprint measured on a 193-minute track); the
+    /// clustering cost is bounded by the window cap below, not by duration. Three hours cut
+    /// off a 193-minute leadership meeting by 13 minutes. Windows are disjoint and at
     /// least 0.8 s, so a 60-minute call yields at most 4,500 and typically 500–2,000; 6,000
     /// needs more than 80 minutes of clean speech and bounds the distance matrix at 144 MB.
     /// See Development/DiarizationValidation.md for the measured clustering times behind the value.
-    static let maximumAudioDuration: TimeInterval = 3 * 3600
+    static let maximumAudioDuration: TimeInterval = 4 * 3600
     static let maximumEmbeddingWindowCount = 6000
 
     private static let logger = Logger(subsystem: "com.jonathan.ears", category: "diarization")

@@ -375,12 +375,19 @@ public struct SegmentDiagnostics: Codable, Hashable, Sendable {
         self.startOffset = startOffset
         self.endOffset = endOffset
         self.candidateText = TranscriptSanitizer.clean(candidateText)
-        self.rms = rms
-        self.noSpeechProbability = noSpeechProbability
-        self.averageLogProbability = averageLogProbability
-        self.processingLatency = processingLatency
+        // JSONEncoder refuses NaN and infinity, and one such value fails the whole
+        // diagnostics file. WhisperKit reports NaN log probabilities for windows that
+        // decode no tokens, so non-finite values are stored as 0.
+        self.rms = Self.finite(rms)
+        self.noSpeechProbability = Self.finite(noSpeechProbability)
+        self.averageLogProbability = Self.finite(averageLogProbability)
+        self.processingLatency = Self.finite(processingLatency)
         self.decision = decision
         self.rejectionReason = rejectionReason
-        self.activeAudioDuration = activeAudioDuration
+        self.activeAudioDuration = activeAudioDuration.map(Self.finite)
+    }
+
+    private static func finite<Value: BinaryFloatingPoint>(_ value: Value) -> Value {
+        value.isFinite ? value : 0
     }
 }
