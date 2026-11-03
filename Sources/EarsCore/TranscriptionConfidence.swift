@@ -376,8 +376,8 @@ public struct SegmentDiagnostics: Codable, Hashable, Sendable {
         self.endOffset = endOffset
         self.candidateText = TranscriptSanitizer.clean(candidateText)
         // JSONEncoder refuses NaN and infinity, and one such value fails the whole
-        // diagnostics file. WhisperKit reports NaN log probabilities for windows that
-        // decode no tokens, so non-finite values are stored as 0.
+        // diagnostics file, so non-finite metrics are stored as 0. Decoder metrics are
+        // passed through from WhisperKit unchecked, which is where such values come from.
         self.rms = Self.finite(rms)
         self.noSpeechProbability = Self.finite(noSpeechProbability)
         self.averageLogProbability = Self.finite(averageLogProbability)

@@ -54,7 +54,7 @@ The long-recording gate tiles the fixture to `EARS_LONG_FIXTURE_MINUTES` (defaul
 - Clustering: duration-weighted centroid agglomeration, cosine-distance threshold 0.55, over a cached distance matrix with per-cluster nearest-neighbour tracking (TSK-71).
 - Cleanup: clusters with under 3 seconds of clean speech merge into their nearest centroid. The earlier 10 s rule erased any participant who mostly listened.
 - Speaker cap: an in-person `expectedSpeakerCount` is applied after cleanup as a maximum cluster count; the closest clusters keep merging until at most that many remain.
-- Safe bounds: audio over four hours (three until 2026-11-02, which refused a 193-minute meeting) or more than 6,000 embedding windows is refused before the expensive stage, and finalization falls back to Standard VBx with the refusal reason in the warning. The diarized track is retained whenever Sortformer fell back so the session can be re-run.
+- Safe bounds: audio over four hours (three until 2026-11-02) or more than 6,000 embedding windows is refused before the expensive stage, and finalization falls back to Standard VBx with the refusal reason in the warning. The diarized track is retained whenever Sortformer fell back so the session can be re-run.
 - Timings: every Sortformer finalization logs `SORTFORMER_DIARIZATION_METRICS` (inference, window count, embedding extraction, clustering, total, real-time factor) and records the same fields under `timings` in `<session-id>.diarization.json` when debug retention is on.
 - UI: the engine is selected in Settings before recording, while the saved session's labels can be hidden or restored afterward without inference or audio retention.
 
