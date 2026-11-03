@@ -4,7 +4,7 @@ These tools can expose meeting content or overwrite edited transcripts. Use synt
 
 ## Local transcription diagnostics
 
-Settings → **Advanced** can enable an opt-in diagnostic report for each session. Reports are stored beside saved sessions as `*.diagnostics.json` and contain sanitized candidate text, source channel, RMS, Whisper no-speech probability, average log probability, processing latency, and the accept/reject decision. They never contain audio. Deleting a session also deletes its report.
+Settings → **Advanced** can enable an opt-in diagnostic report for each session. Reports are stored beside saved sessions as `*.diagnostics.json` and contain sanitized candidate text, source channel, RMS, Whisper no-speech probability, average log probability, processing latency, and the accept/reject decision. A metric that was NaN or infinite is written as 0, so a 0 log probability or no-speech probability may stand for a missing value rather than full confidence. They never contain audio. Deleting a session also deletes its report.
 
 ## Diarization debugging
 
