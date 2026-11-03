@@ -16,10 +16,7 @@ private final class SuspendedFinalization {
     }
 
     func waitForRequests(_ count: Int) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while pending.count < count, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil { self.pending.count >= count }
         #expect(pending.count == count)
     }
 
@@ -102,10 +99,7 @@ private func writeRecovery(_ session: TranscriptSession, to store: SessionStore)
     #expect(model.canStart)
 
     inference.succeed(0, text: "Finished meeting")
-    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-    while !model.finalizingSessions.isEmpty, ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { model.finalizingSessions.isEmpty }
     #expect(model.finalizingSessions.isEmpty)
     #expect(model.state == .ready)
     #expect(model.currentSession?.endedAt != nil)
@@ -322,18 +316,12 @@ private actor SuspendedPostCallProvider: CoachingProviding {
 
     inference.succeed(0, text: "First meeting transcript")
     await finishing.value
-    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-    while await provider.requests.isEmpty, ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { await !provider.requests.isEmpty }
     let request = try #require(await provider.requests.first)
     #expect(request.context == first.appliedCallContext?.context)
     #expect(request.moments.first?.text.contains("First meeting transcript") == true)
     await provider.complete()
-    while try await store.session(id: first.id)?.coaching?.postCallAnalysis == nil,
-          ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { try await store.session(id: first.id)?.coaching?.postCallAnalysis != nil }
     #expect(try await store.session(id: first.id)?.coaching?.postCallAnalysis != nil)
     #expect(model.currentSession == next)
     #expect(model.coachingMode == .disabled)
@@ -369,19 +357,14 @@ func clearingOrDeletingBackgroundCoachingRejectsLateProviderResult(delete: Bool)
     model.state = .ready
     inference.succeed(0, text: "First meeting transcript")
     await finishing.value
-    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-    while await provider.requests.isEmpty, ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { await !provider.requests.isEmpty }
     #expect(await provider.requests.count == 1)
     let saved = try #require(try await store.session(id: first.id))
     model.selectHistory(saved)
     #expect(model.coachingIsWorking)
     if delete {
         #expect(model.delete(sessionIDs: [first.id], recoveryIDs: []))
-        while try await store.session(id: first.id) != nil, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil { try await store.session(id: first.id) == nil }
     } else {
         await model.clearCoaching()
     }
@@ -423,10 +406,7 @@ func clearingOrDeletingBackgroundCoachingRejectsLateProviderResult(delete: Bool)
     model.selectHistory(try #require(try await store.session(id: first.id)))
     let warningBeforeRename = try #require(model.finalizationWarnings[first.id])
     model.renameSession(try #require(model.currentSession), to: "Renamed meeting")
-    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-    while model.statusMessage != "Session renamed", ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { model.statusMessage == "Session renamed" }
     #expect(model.title(for: try #require(model.currentSession)) == "Renamed meeting")
     #expect(model.finalizationWarnings[first.id] == warningBeforeRename)
     #expect(!warningBeforeRename.contains("First:"))
@@ -462,10 +442,7 @@ func clearingOrDeletingBackgroundCoachingRejectsLateProviderResult(delete: Bool)
     await finishing.value
     let staleHistory = try #require(try await store.session(id: first.id))
     #expect(staleHistory.coaching?.postCallAnalysis == nil)
-    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-    while await provider.requests.isEmpty, ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { await !provider.requests.isEmpty }
     #expect(await provider.requests.count == 1)
     var observation: AnyCancellable?
     var selectedDuringUpdate = false
@@ -477,16 +454,11 @@ func clearingOrDeletingBackgroundCoachingRejectsLateProviderResult(delete: Bool)
         model.selectHistory(staleHistory)
     }
     await provider.complete()
-    while !selectedDuringUpdate, ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { selectedDuringUpdate }
     observation?.cancel()
     #expect(selectedDuringUpdate)
     #expect(model.currentSession?.id == first.id)
     #expect(model.coachingRecord?.postCallAnalysis != nil)
-    while try await store.session(id: first.id)?.coaching?.postCallAnalysis == nil,
-          ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { try await store.session(id: first.id)?.coaching?.postCallAnalysis != nil }
     #expect(try await store.session(id: first.id)?.coaching?.postCallAnalysis != nil)
 }

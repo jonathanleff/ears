@@ -200,14 +200,6 @@ private func chunk(_ source: AudioSource, at timestamp: TimeInterval, level: Flo
     AudioChunk(source: source, samples: Array(repeating: level, count: 8_000), timestamp: timestamp)
 }
 
-@MainActor
-private func waitUntil(_ condition: @MainActor () async -> Bool) async throws {
-    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-    while !(await condition()), ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
-}
-
 /// Starts a recording and waits until capture runs while the model load is still held.
 @MainActor
 private func startWhileModelLoads(
