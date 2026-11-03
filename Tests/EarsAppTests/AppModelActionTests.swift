@@ -166,11 +166,7 @@ import Testing
     model.state = .recording
     model.visibleSegments = first.segments
     model.enableCoaching()
-    let clock = ContinuousClock()
-    let deadline = clock.now.advanced(by: .seconds(1))
-    while await provider.requestCount == 0, clock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { await provider.requestCount > 0 }
     #expect(await provider.requestCount == 1)
 
     let second = TranscriptSession(status: .ready)

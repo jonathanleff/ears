@@ -119,10 +119,7 @@ private func finalize(_ model: AppModel, _ session: TranscriptSession, recovery:
     model.currentSession = session
     model.state = .finalizing
     await model.finalizeStoppedRecording(session, recovery: recovery).value
-    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-    while !model.finalizingSessions.isEmpty, ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await waitUntil { model.finalizingSessions.isEmpty }
 }
 
 // A headphones call recorded automatically: remote speakers are separated on system
